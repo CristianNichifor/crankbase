@@ -20,7 +20,7 @@ Report kernel timings and storage I/O separately.
 [The page builder](column.md#building-pages) transposes bounded tiles and
 preserves unused lanes. [Verified zone maps](column.md#verified-zone-maps) restrict skipping to
 queries where an excluded page cannot contribute to any requested result.
-The all-cell checksum always needs every live cell. Next, compare 128-bit SIMD
+The all-cell checksum always needs every live cell. Compare [the isolated 128-bit trial](column.md#two-lane-trial)
 with scalar scans and measure codecs individually. Bulk ingest
 belongs in a separate writer. Sync immutable segments and their directory
 entries before atomic manifest replacement, sync the directory again before
