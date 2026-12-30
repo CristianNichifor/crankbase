@@ -148,6 +148,10 @@ jobs:
           python3 benchmarks/test_row_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
           python3 benchmarks/test_row_schedule.py "$out/faults" "$reader" > "$out/schedule.json"
           python3 -m json.tool "$out/schedule.json" > /dev/null
+      - name: Record fresh-process Row latency
+        if: env.PROFILE == 'chunk'
+        run: |
+          python3 benchmarks/row.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile sample > "$RUNNER_TEMP/row-store/latency.json"
       - name: Build freestanding exports and record object sizes
         run: |
           for entry in freestanding pack rle tail dictionary bitpack; do
@@ -268,6 +272,7 @@ jobs:
             ${{ runner.temp }}/loader/recovery.txt
             ${{ runner.temp }}/row-store/recovery.txt
             ${{ runner.temp }}/row-store/schedule.json
+            ${{ runner.temp }}/row-store/latency.json
             ${{ runner.temp }}/vector/host.txt
             ${{ runner.temp }}/vector/disassembly.txt
             ${{ runner.temp }}/vector/samples.csv

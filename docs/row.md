@@ -136,3 +136,18 @@ together. Define the oldest supported snapshot and the retry retention
 window before removing any history. Retain the exact batch bytes needed
 to resolve supported retries. Reclaim old generations only after their
 readers finish. Checkpoint failure must preserve every acknowledged batch.
+
+## Latency receipt
+
+Run `python3 benchmarks/row.py --compiler ../crank-column --profile sample`
+on Linux for 128 single-key commits drawn from 16 keys. Use `smoke` for
+eight commits without percentiles. The driver starts a new process per
+operation and checks each acknowledgement and query against the model.
+It verifies the final WAL byte for byte. The receipt includes toolchain,
+host, build and store hashes, raw nanoseconds and nearest-rank p50, p95
+and p99 for each operation in the sample profile.
+
+A write includes process startup, replay of prior history, syncs and exit.
+The first write includes initialization. A fresh reader rebuilds the index
+after each write. An exact retry follows that read with a warm filesystem
+cache. Keep these observations separate from in-process index latency.
