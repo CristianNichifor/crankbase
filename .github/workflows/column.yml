@@ -117,7 +117,7 @@ jobs:
           python3 tools/check_zone_borrows.py ../crank-lang/crank
       - name: Build freestanding exports and record object sizes
         run: |
-          for entry in freestanding pack rle tail; do
+          for entry in freestanding pack rle tail dictionary bitpack; do
             src="engine/column/$entry.crk"
             out="$RUNNER_TEMP/$entry"
             ../crank-lang/crank build "$src" --profile freestanding --target native --release -o "$out"
@@ -172,6 +172,17 @@ jobs:
           clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/rle.c "$out/module.so" -o "$out/trial"
           "$out/trial" > "$out/decode.csv"
           test "$(wc -l < "$out/decode.csv")" -eq 61
+      - name: Verify dictionary and packed columns against independent models
+        run: |
+          for codec in dictionary bitpack; do
+            out="$RUNNER_TEMP/$codec"
+            python3 "benchmarks/test_$codec.py" "$out" > "$out/sizes.json"
+            python3 -m json.tool "$out/sizes.json" > /dev/null
+          done
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$RUNNER_TEMP" benchmarks/codecs.c \
+            "$RUNNER_TEMP"/{rle,dictionary,bitpack}/module.so -o "$RUNNER_TEMP/codecs"
+          "$RUNNER_TEMP/codecs" > "$RUNNER_TEMP/codecs.csv"
+          test "$(wc -l < "$RUNNER_TEMP/codecs.csv")" -eq 193
       - name: Check compact page tails and measure both conversions
         run: |
           out="$RUNNER_TEMP/tail"
@@ -227,6 +238,9 @@ jobs:
             ${{ runner.temp }}/vector/samples.csv
             ${{ runner.temp }}/rle/sizes.json
             ${{ runner.temp }}/rle/decode.csv
+            ${{ runner.temp }}/dictionary/sizes.json
+            ${{ runner.temp }}/bitpack/sizes.json
+            ${{ runner.temp }}/codecs.csv
             ${{ runner.temp }}/tail/lengths.json
             ${{ runner.temp }}/tail/conversions.csv
           if-no-files-found: error
