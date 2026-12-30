@@ -10,7 +10,7 @@ Keep the kernel independent of file I/O and the host runtime.
 Verify counts and weighted sums against an independent row model. Include
 empty slices, invalid dimensions, partial pages and chunk boundaries. Test
 projected scans separately from the all-column checksum workload.
-Measure before adding zone maps, SIMD or compression. Compare each change
+Measure before adopting SIMD or compression. Compare each change
 against the scalar result and report the cells read and skipped.
 
 The [CrankScope reference workload](https://github.com/CristianNichifor/crank-lang/tree/70307d3ef73463b34a3bc5c2e7c5908d40a5b1da/benchmarks/crankdb)
@@ -18,9 +18,9 @@ includes page generation. Its elapsed time cannot establish database throughput.
 Report kernel timings and storage I/O separately.
 
 [The page builder](column.md#building-pages) transposes bounded tiles and
-preserves unused lanes. Next, add verified zone maps. Restrict skipping to
+preserves unused lanes. [Verified zone maps](column.md#verified-zone-maps) restrict skipping to
 queries where an excluded page cannot contribute to any requested result.
-The all-cell checksum always needs every live cell. Compare 128-bit SIMD
+The all-cell checksum always needs every live cell. Next, compare 128-bit SIMD
 with scalar scans and measure codecs individually. Bulk ingest
 belongs in a separate writer. Sync immutable segments and their directory
 entries before atomic manifest replacement, sync the directory again before

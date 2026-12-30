@@ -40,7 +40,7 @@ requires all 1500 columns and reuses a single 384000-cell page across
 limit covers exactly 3,072,000 bytes of page data. The selection mask and
 scalar state are local to the call. Peak process RSS is recorded separately.
 
-[Freestanding exports](../engine/column/freestanding.crk) borrow five disjoint
+[cb_scan and cb_project](../engine/column/freestanding.crk) borrow five disjoint
 output slots for rows, columns aggregated, matches, total and weighted sum.
 A projection reads the predicate and one requested column, retaining its
 original weight. On invalid dimensions, invalid projection, wrong output
@@ -71,7 +71,7 @@ CI links the native objects individually and loads their compiler-generated
 Python bindings. [The seeded test](../benchmarks/test_pages.py) checks every
 coordinate and unused lane before asking the reader for a checksum or projection.
 This catches matching layout errors that could cancel in a round trip.
-The read-only object exports only the two scan operations and error metadata.
+The read-only object excludes the page builder.
 The builder has no file access or publication protocol.
 
 ## Scalar baseline
@@ -82,3 +82,48 @@ records 257 pages in two chunks, 16,385 matches, total 50,283,259,050 and
 weighted sum 9,403,402,473,070 for 65,537 rows. The process reached
 4,612 KiB RSS on that runner. This check covered generated data and preceded
 the separate page builder.
+
+## Verified zone maps
+
+[The filtered projection](../engine/column/zones.crk) sums one column on
+matching rows only. Its `cb_filtered` export returns four u64 values in order,
+the match count, unweighted sum, logical key reads and logical value reads.
+The caller selects scalar or verified mode. The checksum operations still
+process all live values in the requested columns.
+
+Crank callers can verify once with `verify_page` and reuse the resulting
+borrow with `query` for several columns. The minimum and maximum come from
+the live keys. The compiler rejects changes to the private fields and mutation
+of borrowed storage before the final query. Foreign callers get fresh bounds
+on each verified call and must keep the input immutable throughout the call.
+
+For R rows, M matches and Q projections over a shared borrow, the loops
+perform the following logical reads, including verification.
+
+| Strategy | Key reads | Value reads | Value reads skipped |
+| --- | ---: | ---: | ---: |
+| Scalar | Q × R | Q × M | Q × (R − M) |
+| Minimum ≥ 256 | R | 0 | Q × R |
+| Maximum < 256 | R | Q × R | 0 |
+| Mixed bounds | R + Q × R | Q × M | Q × (R − M) |
+
+These counts track roles even when projecting the key. A mixed page costs
+one extra key pass and a single projection never reduces key reads compared
+with scalar filtering. No timing advantage has been established.
+The [native tests](../benchmarks/test_pages.py) check both modes against
+the row model, including stale padding and overflow.
+
+## Artifact evidence
+
+The [scalar build](https://github.com/CristianNichifor/crankbase/actions/runs/52766382831)
+and [tiled build](https://github.com/CristianNichifor/crankbase/actions/runs/52766787470)
+reported the following raw sizes in bytes at the same compiler pin.
+
+| Entry | Native object | Clang Wasm | Direct Wasm |
+| --- | ---: | ---: | ---: |
+| Reader at 09884d1 | 2712 | 5006 | 3069 |
+| Reader at df4f778 | 2712 | 5006 | 3069 |
+| Builder at df4f778 | 2168 | 3428 | 978 |
+
+These measurements precede the filtered export. Equal sizes alone do not
+establish identical machine code.

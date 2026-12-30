@@ -10,7 +10,7 @@ pub error ScanError {
     BadPage = "invalid PAX dimensions",
     BadColumn = "projection outside page",
     Overflow = "aggregate exceeds u64",
-    BadOutput = "expected five result slots",
+    BadOutput = "invalid result slot count",
 }
 
 pub type PageStats {
@@ -23,7 +23,7 @@ pub type PageStats {
 
 // The physical stride stays fixed on a short final page. Only the empty
 // input has no columns. The hosted profile checks its exact schema width.
-fn page_width(cells: usize, rows: usize) -> ScanError!usize {
+pub fn page_width(cells: usize, rows: usize) -> ScanError!usize {
     if rows == 0 and cells == 0 { return 0 }
     if rows == 0 or rows > PAGE_ROWS { fail ScanError.BadPage }
     if cells == 0 or cells > PAGE_CELLS or cells % PAGE_ROWS != 0 {

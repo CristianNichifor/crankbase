@@ -71,6 +71,7 @@ jobs:
             fi
           done
           python3 -m unittest discover -s benchmarks
+          python3 tools/check_zone_borrows.py ../crank-lang/crank
       - name: Build freestanding exports and record object sizes
         run: |
           for entry in freestanding pack; do
@@ -87,7 +88,7 @@ jobs:
               wc -c "$out-$backend/module.wasm"
             done
           done
-          test "$(nm -g --defined-only "$RUNNER_TEMP/freestanding/module.o" | awk '/ T cb_/ {print $3}' | sort)" = "$(printf 'cb_project\ncb_scan')"
+          test "$(nm -g --defined-only "$RUNNER_TEMP/freestanding/module.o" | awk '/ T cb_/ {print $3}' | sort)" = "$(printf 'cb_filtered\ncb_project\ncb_scan')"
           test "$(nm -g --defined-only "$RUNNER_TEMP/pack/module.o" | awk '/ T cb_/ {print $3}')" = cb_transpose
       - name: Compare native page exports with seeded rows
         run: python3 benchmarks/test_pages.py "$RUNNER_TEMP/freestanding" "$RUNNER_TEMP/pack"

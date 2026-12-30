@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module zones
+import pax.{PAGE_ROWS, ScanError, page_width}
+
+// Count logical input loads by role, even when projecting column zero.
+// These counters describe the loops, independent of compiler load reuse.
+pub type Filtered {
+    selected: usize
+    total: u64
+    key_reads: usize
+    value_reads: usize
+}
+
+const LIMIT: u64 = 256
+
+fn scalar(keys: []u64, values: []u64) -> ScanError!Filtered {
+    mut selected: usize = 0
+    mut total: u64 = 0
+    for i in 0..keys.len {
+        if keys[i] < LIMIT {
+            total = int.checked_add(total, values[i]) catch fail ScanError.Overflow
+            selected += 1
+        }
+    }
+    return Filtered { selected: selected, total: total, key_reads: keys.len, value_reads: selected }
+}
+
+// The read-only borrow pins the data until the last query. Keeping every
+// field private ties these bounds to the exact slice and live row count.
+pub type VerifiedPage {
+    private page: []u64
+    private rows: usize
+    private low: u64
+    private high: u64
+}
+
+// Charge rows key reads once for this verification.
+pub fn verify_page(page: []u64, rows: usize) -> ScanError!VerifiedPage {
+    let width = try page_width(page.len, rows)
+    mut low = int.max_value(u64)
+    mut high: u64 = 0
+    for key in page[0..rows] {
+        if key < low { low = key }
+        if key > high { high = key }
+    }
+    return VerifiedPage { page: page, rows: rows, low: low, high: high }
+}
+
+// Query counters exclude verification so a caller can reuse the same bounds.
+pub fn query(viewed: VerifiedPage, column: usize) -> ScanError!Filtered {
+    if column >= viewed.page.len / PAGE_ROWS { fail ScanError.BadColumn }
+    if viewed.low >= LIMIT {
+        return Filtered { selected: 0, total: 0, key_reads: 0, value_reads: 0 }
+    }
+    let start = column * PAGE_ROWS
+    let values = viewed.page[start..start + viewed.rows]
+    if viewed.high < LIMIT {
+        mut total: u64 = 0
+        for value in values {
+            total = int.checked_add(total, value) catch fail ScanError.Overflow
+        }
+        return Filtered { selected: viewed.rows, total: total, key_reads: 0, value_reads: viewed.rows }
+    }
+    return try scalar(viewed.page[0..viewed.rows], values)
+}
+
+pub fn filtered(page: []u64, rows: usize, column: usize, use_zones: bool) -> ScanError!Filtered {
+    if use_zones {
+        let viewed = try verify_page(page, rows)
+        mut result = try query(viewed, column)
+        result.key_reads += rows
+        return result
+    }
+    let width = try page_width(page.len, rows)
+    if column >= width { fail ScanError.BadColumn }
+    let start = column * PAGE_ROWS
+    return try scalar(page[0..rows], page[start..start + rows])
+}
+
+test "two projections share verification until storage is reused" {
+    mut page = [768]u64 { repeat 256 }
+    page[0] = 1
+    page[1] = 255
+    page[256] = 20
+    page[512] = 3
+    let viewed = try verify_page(page, 2)
+    let first = try query(viewed, 1)
+    let second = try query(viewed, 2)
+    assert_equal(first.key_reads + second.key_reads, 0)
+    assert_equal(first.value_reads + second.value_reads, 4)
+    assert_equal(first.total, 276)
+    assert_equal(second.total, 259)
+    page[1] = 256
+    let updated = try verify_page(page, 2)
+    let mixed = try query(updated, 1)
+    assert_equal(mixed.total, 20)
+    assert_equal(mixed.key_reads, 2)
+    assert_equal(mixed.value_reads, 1)
+}
+
+fn verify(page: []u64, rows: usize, column: usize, selected: usize, total: u64, zone_reads: usize) -> ScanError!void {
+    let plain = try filtered(page, rows, column, false)
+    let zoned = try filtered(page, rows, column, true)
+    assert_equal(plain.selected, selected)
+    assert_equal(plain.total, total)
+    assert_equal(plain.key_reads, rows)
+    assert_equal(plain.value_reads, selected)
+    assert_equal(zoned.selected, selected)
+    assert_equal(zoned.total, total)
+    assert_equal(zoned.key_reads, zone_reads)
+    assert_equal(zoned.value_reads, selected)
+}
+
+test "page reuse recomputes bounds and ignores stale lanes" {
+    mut page = [512]u64 { repeat int.max_value(u64) }
+    page[0] = 256
+    page[1] = 257
+    page[2] = 0
+    try verify(page, 2, 1, 0, 0, 2)
+    page[1] = 255
+    page[257] = 15
+    try verify(page, 2, 1, 1, 15, 4)
+    page[0] = 0
+    page[256] = 4
+    try verify(page, 2, 1, 2, 19, 2)
+    try verify(page, 1, 1, 1, 4, 1)
+}
+
+test "last live key can change a full page from none to mixed" {
+    mut page = [256]u64 { repeat 256 }
+    try verify(page, 256, 0, 0, 0, 256)
+    page[255] = 255
+    try verify(page, 256, 0, 1, 255, 512)
+}
+
+fn fails_with(page: []u64, rows: usize, column: usize, zones_enabled: bool, expected: ScanError) -> bool {
+    let result = filtered(page, rows, column, zones_enabled) catch |why| { return why == expected }
+    return false
+}
+
+test "validate layout and projection even when no key qualifies" {
+    let page = [256]u64 { repeat 900 }
+    let modes = [2]bool { false, true }
+    for mode in modes {
+        assert(fails_with(page[0..0], 0, 0, mode, ScanError.BadColumn))
+        assert(fails_with(page[0..255], 3, 0, mode, ScanError.BadPage))
+        assert(fails_with(page, 257, 0, mode, ScanError.BadPage))
+        assert(fails_with(page, 1, int.max_value(usize), mode, ScanError.BadColumn))
+    }
+}
+
+test "only qualifying values contribute to overflow" {
+    mut page = [512]u64 { repeat 0 }
+    page[256] = int.max_value(u64)
+    page[257] = 1
+    try verify(page, 1, 1, 1, int.max_value(u64), 1)
+    assert(fails_with(page, 2, 1, false, ScanError.Overflow))
+    assert(fails_with(page, 2, 1, true, ScanError.Overflow))
+    page[2] = 256
+    assert(fails_with(page, 3, 1, true, ScanError.Overflow))
+    page[1] = 256
+    try verify(page, 3, 1, 1, int.max_value(u64), 6)
+}
