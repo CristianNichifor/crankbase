@@ -133,23 +133,33 @@ sync latency or storage throughput. Keep physical measurements separate.
 
 ## Experiment C · Compact only the final physical tail
 
-Start as an isolated codec experiment. A proposed tail writes only live
+The isolated [tail codec](../engine/column/tail.crk) packs only live
 lanes for each column. Full pages keep their existing order. For R rows
 and W columns the payload becomes exactly R × W × 8 bytes. In memory,
-decode into the same reusable PAX page and zero unused lanes. Full-page
+unpacking restores a reusable PAX page and clears unused lanes. Full-page
 bytes and the kernel stride stay unchanged.
 
-- Derive the last page length from validated rows and width. A multiple
-  of 256 has a full final page. Check products, offsets, exact EOF and
-  checksum coverage before using any decoded result.
-- First compare byte-for-byte reconstruction with an independent model.
-  Exercise 1, 2, 255, 256, 257, 511 and 512 rows, widths 1, 2 and 1,500,
-  stale padding, maximal values, truncation and trailing data.
-- Keep this experiment outside the writer. Persisting a new encoding
-  requires a separate proposal for an explicit layout tag, integrity
-  coverage, old-reader rejection, mixed generations and retry identity.
-  Never silently reinterpret existing tag 1 files. Do not rewrite old
-  segments while readers may hold them.
+The caller provides two disjoint word slices and a live count from 1 to
+256. The physical page length determines width. The compact length must
+equal width times live rows. Packing checks every unused lane before
+writing. Both functions return 1 on invalid input and preserve the
+destination. For one live row of 1,500 columns the compact buffer uses
+12,000 bytes. Both buffers together use at most 6,144,000 bytes. A reader
+with a 4 MiB heap would need a streaming decoder for large tails.
+
+The [independent model](../benchmarks/test_tail.py) exercises 1, 2, 255,
+256, 257, 511 and 512 rows at widths 1, 2 and 1,500. It verifies
+reconstruction with reused destinations, maximal words and rejection of
+incorrect lengths and stale padding. CI saves the size model in
+`tail/lengths.json`. The [native trial](../benchmarks/tail.c) warms each
+direction and records six rounds of eight calls per direction for each
+width-1,500 shape in `tail/conversions.csv`. It checks outputs between
+samples. Timings cover memory conversion only.
+
+Neither the loader nor reader imports this experiment. A persisted
+encoding would require an explicit tag, integrity coverage, exact byte
+length and EOF checks, mixed-generation and retry rules and rejection by
+old readers. Keep tag 1 unchanged.
 
 Promote a candidate only after measuring encode and decode work as well as
 space, comparing identical logical data and replaying the full fault corpus.

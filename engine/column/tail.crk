@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module tail
+import pax.{PAGE_ROWS, PAGE_CELLS, page_width}
+
+// Experimental in-memory representation. The caller supplies the live row
+// count and disjoint slices. Each compact column holds exactly rows words.
+fn width_for(cells: usize, rows: usize, words: usize) -> usize {
+    let width = page_width(cells, rows) catch return 0
+    if words != width * rows { return 0 }
+    return width
+}
+
+export extern "C" fn cb_tail_pack(page: []u64, rows: usize, compact: mut []u64) -> i32 {
+    let width = width_for(page.len, rows, compact.len)
+    if width == 0 { return 1 }
+    // Validate every omitted word before changing any caller output.
+    for column in 0..width {
+        let start = column * PAGE_ROWS
+        for i in rows..PAGE_ROWS {
+            if page[start + i] != 0 { return 1 }
+        }
+    }
+    for column in 0..width {
+        let src = column * PAGE_ROWS
+        let dest = column * rows
+        for i in 0..rows { compact[dest + i] = page[src + i] }
+    }
+    return 0
+}
+
+export extern "C" fn cb_tail_unpack(compact: []u64, rows: usize, page: mut []u64) -> i32 {
+    let width = width_for(page.len, rows, compact.len)
+    if width == 0 { return 1 }
+    for column in 0..width {
+        let src = column * rows
+        let dest = column * PAGE_ROWS
+        for i in 0..rows { page[dest + i] = compact[src + i] }
+        for i in rows..PAGE_ROWS { page[dest + i] = 0 }
+    }
+    return 0
+}
+
+test "compact columns stay in order and unpack clears stale lanes" {
+    mut page = [512]u64 { repeat 0 }
+    page[0] = 17
+    page[1] = int.max_value(u64)
+    page[256] = 31
+    page[257] = 9
+    mut compact = [4]u64 { repeat 0 }
+    assert_equal(cb_tail_pack(page, 2, mut compact), 0)
+    let expected = [4]u64 { 17, int.max_value(u64), 31, 9 }
+    assert_equal(compact, expected)
+    mut restored = [512]u64 { repeat 77 }
+    assert_equal(cb_tail_unpack(compact, 2, mut restored), 0)
+    assert_equal(restored, page)
+}
+
+test "one live row and full pages preserve the final word" {
+    mut page = [256]u64 { repeat 0 }
+    page[0] = 42
+    mut compact = [256]u64 { repeat 8 }
+    assert_equal(cb_tail_pack(page, 1, mut compact[0..1]), 0)
+    assert_equal(compact[0], 42)
+    assert_equal(compact[1], 8)
+    page[255] = 99
+    assert_equal(cb_tail_pack(page, 256, mut compact), 0)
+    assert_equal(compact, page)
+    page[255] = 0
+    assert_equal(cb_tail_unpack(compact, 256, mut page), 0)
+    assert_equal(page[255], 99)
+}
+
+test "last padding error and invalid dimensions leave both destinations intact" {
+    mut page = [512]u64 { repeat 0 }
+    page[511] = 1
+    let before = page
+    mut compact = [510]u64 { repeat 9 }
+    assert_equal(cb_tail_pack(page, 255, mut compact), 1)
+    assert_equal(cb_tail_pack(page, 255, mut compact[0..509]), 1)
+    assert_equal(cb_tail_pack(page[0..511], 255, mut compact), 1)
+    for word in compact { assert_equal(word, 9) }
+    assert_equal(cb_tail_unpack(compact, 254, mut page), 1)
+    assert_equal(cb_tail_unpack(compact, 255, mut page[0..511]), 1)
+    assert_equal(cb_tail_unpack(compact, int.max_value(usize), mut page), 1)
+    assert_equal(page, before)
+    assert_equal(width_for(0, 0, 0), 0)
+    assert_equal(width_for(PAGE_CELLS, 256, PAGE_CELLS), 1500)
+    assert_equal(width_for(PAGE_CELLS + PAGE_ROWS, 1, 1501), 0)
+}
