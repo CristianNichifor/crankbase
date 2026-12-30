@@ -155,11 +155,16 @@ jobs:
         run: |
           python3 benchmarks/column.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" > "$RUNNER_TEMP/evidence.json"
           python3 -m json.tool "$RUNNER_TEMP/evidence.json"
+      - name: Replay the persisted Column MVP across a logical chunk
+        run: |
+          python3 benchmarks/mvp.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile chunk > "$RUNNER_TEMP/mvp.json"
+          python3 -m json.tool "$RUNNER_TEMP/mvp.json"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
+            ${{ runner.temp }}/mvp.json
             ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/loader/recovery.txt
             ${{ runner.temp }}/vector/host.txt

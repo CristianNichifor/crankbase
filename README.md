@@ -4,8 +4,10 @@ An experimental database written in [Crank](https://github.com/CristianNichifor/
 The first question is how much work a scan can skip when only a few columns
 of a wide table matter.
 
-**Status** · Experimental [scalar Column scan](docs/column.md). [Bulk append and snapshot reads](docs/storage.md). No stable file format
-or production release yet.
+**Status** · Experimental Column MVP on Linux. Load a batch, reopen a
+snapshot and verify its projected sums. The file format is experimental.
+
+[Run the benchmark](docs/mvp.md) · [Storage and recovery](docs/storage.md)
 
 ## One kernel, three native profiles
 
