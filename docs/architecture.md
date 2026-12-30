@@ -68,7 +68,7 @@ allocation. Keep the existing 256-segment and 512-name-search limits.
 
 ## Experiment A · Find the dominant cost
 
-Build one replay driver around the existing loader and reader. Use a fresh
+[The append driver](../benchmarks/appends.py) uses the loader and reader with a fresh
 temporary directory per sample. Construct the prior snapshot outside the
 timed interval, pin the same input bytes across variants and track the total
 number of live rows separately from physical page count.
@@ -79,13 +79,20 @@ number of live rows separately from physical page count.
 | How much does opening segments cost? | 4,096 live rows, 1,500 columns, 16 full physical pages and a one-row append | Split prior data into 1, 2, 4, 8, 16 equal segments | Payload bytes stay constant. Attribute changes to per-segment work only after checking other counters. |
 | How does revalidation scale? | One prior segment, 1,500 columns and a one-row append | Prior rows 256, 1,024, 4,096, 16,384, 65,536 | Bytes examined should grow with the old snapshot. Run large cases on hosted infrastructure. |
 
-Record prepare, append, exact retry, reopen and query separately. Verify
-the manifest, physical lengths, row oracle and unchanged prior files before
-accepting a sample. Report elapsed time, logical and file bytes, per-process
-RSS and measured I/O separately. State which numbers are calculated.
-Use a representative subset in routine CI and a bounded manual matrix for
-repeated timings. Clean up between cases. Run the existing recovery and
-out-of-memory tests unchanged.
+Run `python3 benchmarks/appends.py --compiler ../crank-column` for the
+four smoke cases. Select `chunk` and enable `append_matrix` on a manual
+Column run for three rounds of all 16 cases. The order rotates within each
+axis. Each case records individual preparation processes, append, exact
+retry and a fresh reader after each operation. Each reader time combines
+reopening and querying because the public reader performs both in one call.
+File hashing warms the cache before measurement. GNU time reports peak
+RSS in KiB and filesystem input/output counts, which are distinct from
+file lengths. The harness writes a temporary input stream on disk.
+
+The driver checks manifest generation, file lengths, row-model answers
+and unchanged prior files before accepting a sample. Page counts and
+padding are calculated from the layout. Net growth uses measured file
+lengths. Each temporary store is removed before the next case.
 
 ## Experiment B · Validate once per writer operation
 

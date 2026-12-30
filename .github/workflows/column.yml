@@ -13,6 +13,10 @@ on:
         type: choice
         options: [chunk, full, scale-sim]
         default: chunk
+      append_matrix:
+        description: Run three rounds of persisted append measurements on the chunk profile
+        type: boolean
+        default: false
       upstream:
         description: Qualify the current crank-lang dev revision without changing the pin
         type: boolean
@@ -197,12 +201,18 @@ jobs:
         run: |
           python3 benchmarks/mvp.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile chunk > "$RUNNER_TEMP/mvp.json"
           python3 -m json.tool "$RUNNER_TEMP/mvp.json"
+      - name: Verify the physical cost of append and retry
+        if: env.PROFILE == 'chunk'
+        env:
+          APPENDS: ${{ github.event_name == 'workflow_dispatch' && inputs.append_matrix && 'matrix' || 'smoke' }}
+        run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
             ${{ runner.temp }}/mvp.json
+            ${{ runner.temp }}/appends.json
             ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/loader/recovery.txt
             ${{ runner.temp }}/vector/host.txt
