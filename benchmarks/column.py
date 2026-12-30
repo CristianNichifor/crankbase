@@ -11,10 +11,13 @@ import sys
 import tempfile
 import time
 
-from oracle import COLUMNS, INVALID_INPUTS, VALID_ROWS, expected
+if __package__:
+    from .oracle import COLUMNS, INVALID_INPUTS, SCALE_ROWS, VALID_ROWS, expected
+else:
+    from oracle import COLUMNS, INVALID_INPUTS, SCALE_ROWS, VALID_ROWS, expected
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILES = {"smoke": 257, "chunk": 65_537, "full": 100_000_000}
+PROFILES = {"smoke": 257, "chunk": 65_537, "full": 100_000_000, "scale-sim": SCALE_ROWS}
 PAGE_BYTES = 256 * COLUMNS * 8
 FLAGS = ["--target", "native", "--release", "--memory-limit", str(PAGE_BYTES)]
 
@@ -40,6 +43,62 @@ def verify(command, data, answer):
     return elapsed
 
 
+def metrics(logical_bytes, elapsed_ns, rss_kib):
+    if elapsed_ns <= 0 or rss_kib <= 0:
+        raise ValueError("elapsed time and peak RSS must be positive")
+    return {
+        "elapsed_ns": elapsed_ns,
+        "elapsed_ms": elapsed_ns / 1_000_000,
+        "effective_mb_s": logical_bytes * 1_000 / elapsed_ns,
+        "effective_gb_s": logical_bytes / elapsed_ns,
+        "peak_rss_kib": rss_kib,
+        "rss_below_5_mib": rss_kib < 5 * 1024,
+    }
+
+
+def request(rows):
+    if rows == SCALE_ROWS:
+        return b"scale-sim\n"
+    return f"{rows}\n".encode()
+
+
+def measure(binary, rows, answer, rss):
+    elapsed = verify(["/usr/bin/time", "-f", "%M", "-o", rss, binary], request(rows), answer)
+    return metrics(rows * COLUMNS * 8, elapsed, int(rss.read_text()))
+
+
+def compare_peers(checkout, folder, engine, rows, answer):
+    """Use unmodified CrankScope sources from a separately identified checkout."""
+    sources = checkout / "benchmarks" / "crankdb"
+    commands = {
+        "c": ["clang", "-std=c11", "-O3", "-Wall", "-Wextra"],
+        "rust": ["rustc", "--edition=2021", "-C", "opt-level=3", "-C", "overflow-checks=yes"],
+    }
+    programs = {"engine": engine}
+    builds = {}
+    for key, command in commands.items():
+        src = sources / ("bench_wide_htap.c" if key == "c" else "bench_wide_htap.rs")
+        binary = programs[key] = folder / key
+        subprocess.run([*command, src, "-o", binary], check=True, timeout=180, stdout=sys.stderr)
+        builds[key] = {
+            "compiler": subprocess.check_output([command[0], "--version"], text=True).splitlines()[0],
+            "flags": command[1:], "source_sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
+            "bytes": binary.stat().st_size, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        }
+    for binary in programs.values():
+        for count in VALID_ROWS:
+            if count <= rows:
+                verify([binary], request(count), expected(count))
+    order = list(programs)
+    rounds = []
+    for _ in range(3):
+        rounds.append([{"build": key, **measure(programs[key], rows, answer, folder / "rss")}
+                       for key in order])
+        order = order[1:] + order[:1]
+    return {"source": revision(checkout), "builds": builds, "rounds": rounds,
+            "scope": "equal generated workload and output, Crank heap limit applies only to engine"}
+
+
 def run(args, folder):
     rows = PROFILES[args.profile]
     roots = {"engine": ROOT}
@@ -57,6 +116,15 @@ def run(args, folder):
         "profile": args.profile, "rows": rows, "logical_bytes": rows * COLUMNS * 8,
         "verified": {n: output.decode().splitlines() for n, output in answers.items()},
         "invalid_cases": len(INVALID_INPUTS), "builds": {},
+        "chunks": (rows + 65_535) // 65_536, "pages": (rows + 255) // 256,
+        "page_bytes": PAGE_BYTES, "heap_limit_bytes": PAGE_BYTES,
+        "scope": "whole native process including startup, allocation, generation, "
+                 "predicate, scan, aggregation, output and GNU time wrapper",
+        "clock": "perf_counter_ns", "engine_threads": 1,
+        "dataset": "(17 * row + 31 * column + 7) % 1024",
+        "cache": "uncontrolled, smaller boundary cases run first",
+        "cpu": next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                     if line.startswith("model name")), platform.processor()),
     }
     binaries = {}
     for label, root in roots.items():
@@ -69,16 +137,27 @@ def run(args, folder):
         for data in INVALID_INPUTS:
             verify([binary], data, None)
         for count, answer in answers.items():
-            command = [binary]
-            if count == rows:
-                command = ["/usr/bin/time", "-f", "%M", "-o", out / "rss", binary]
-            verify(command, f"{count}\n".encode(), answer)
+            if count != rows:
+                verify([binary], request(count), answer)
+        measured = measure(binary, rows, answers[rows], out / "rss")
         result["builds"][label] = {
             **source, "bytes": binary.stat().st_size,
             "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-            "peak_rss_kib": int((out / "rss").read_text()),
+            **measured,
         }
 
+    # Same source and flags with one byte less must reject a valid request.
+    limited = folder / "below-page"
+    subprocess.run([sys.executable, args.compiler / "crank", "build", "engine/column/main.crk",
+                    *FLAGS[:-1], str(PAGE_BYTES - 1), "-o", limited], cwd=ROOT, check=True,
+                   stdout=sys.stderr, timeout=180)
+    verify([limited / "program"], request(1), None)
+    result["heap_control"] = {"limit_bytes": PAGE_BYTES - 1, "rows": 1, "exit": 1,
+                              "sha256": hashlib.sha256((limited / "program").read_bytes()).hexdigest()}
+
+    if args.peers:
+        result["peers"] = compare_peers(args.peers.resolve(), folder, binaries["engine"], rows,
+                                         answers[rows])
     if args.baseline:
         samples = []
         order = list(binaries)
@@ -87,7 +166,7 @@ def run(args, folder):
                                                         answers[rows])} for key in order])
             order.reverse()
         result["paired_process_ns"] = samples
-        result["scope"] = "startup, page allocation, generation, scan, filter and output"
+        result["paired_scope"] = "whole native process without GNU time wrapper"
     return result
 
 
@@ -95,12 +174,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--profile", choices=PROFILES, default="smoke")
+    parser.add_argument("--peers", type=Path, help="CrankScope checkout containing C and Rust sources")
     parser.add_argument("--baseline", type=Path, help="second CrankBase checkout for paired timing")
     parser.add_argument("--pairs", type=int, choices=(2, 6, 12), default=6)
     args = parser.parse_args()
     args.compiler = args.compiler.resolve()
-    if args.profile == "full" and args.baseline:
-        parser.error("full is a single scale check")
+    if platform.system() != "Linux":
+        parser.error("requires Linux and GNU time")
+    if args.profile in ("full", "scale-sim") and (args.baseline or args.peers):
+        parser.error("scale profiles run once, without a baseline or peers")
     with tempfile.TemporaryDirectory() as work:
         print(json.dumps(run(args, Path(work)), indent=2))
 

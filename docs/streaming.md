@@ -1,0 +1,70 @@
+# Generated Column benchmark receipts
+
+Use [the pinned compiler setup](column.md#reproduce-the-check) and GNU time.
+The small smoke check is suitable for local development.
+
+```sh
+python3 benchmarks/column.py --compiler ../crank-column --profile smoke > /tmp/column-smoke.json
+```
+
+The Column workflow runs `chunk` on PRs. Select `full` or `scale-sim`
+through manual dispatch for a single hosted scale run. The two large profiles
+skip the persisted snapshot tests. The generated engine reads a short request
+from stdin and prints seven decimal lines. It never writes the table to disk.
+Build products, logs and JSON receipts still use storage.
+
+| Profile | Rows | Logical chunks | Last chunk rows | Pages | Logical bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| smoke | 257 | 1 | 257 | 2 | 3,084,000 |
+| chunk | 65,537 | 2 | 1 | 257 | 786,444,000 |
+| full | 100,000,000 | 1,526 | 57,600 | 390,625 | 1,200,000,000,000 |
+| scale-sim | 100,007,936 | 1,526 | 65,536 | 390,656 | 1,200,095,232,000 |
+
+A logical chunk represents 786,432,000 bytes. Allocate a single 256-row
+page of 3,072,000 bytes, refill it with values derived from the global row
+and column indices and consume it before reuse. The input formula repeats
+every 1,024 rows. Repeating the work preserves the CrankScope reference
+distribution. It does not simulate independent random telemetry.
+
+## Reading evidence.json
+
+All pre-existing receipt fields remain available. The additions under
+`builds.engine` describe one output-verified invocation. `elapsed_ns` uses
+a monotonic clock around GNU time and the executable. `elapsed_ms` divides
+that value by 1,000,000. The effective decimal rates are calculated as
+
+```text
+logical_bytes = rows × 1500 × 8
+effective_gb_s = logical_bytes / elapsed_ns
+effective_mb_s = effective_gb_s × 1000
+```
+
+The interval includes launch, allocation, generation, predicate evaluation,
+checked aggregation and output. It does not isolate scan latency, count
+instructions or measure memory bus or disk bandwidth. For separate timed
+stages see [the prebuilt-page benchmark](column.md#prebuilt-page-runner).
+For persistence use [the restart and retry replay](mvp.md).
+
+`peak_rss_kib` is the child's maximum resident set from GNU time.
+`rss_below_5_mib` compares the observation against 5,120 KiB. The
+`--memory-limit 3072000` flag constrains live Crank heap allocations.
+The same source built with 3,071,999 bytes must reject a valid one-row
+request with status 1 and empty stdout. The control binary digest and
+outcome appear under `heap_control`. Process RSS includes code, stack
+and other resident pages. An RSS miss remains visible in the report.
+
+## Equal-work references
+
+For smoke or chunk, pass `--peers PATH` pointing to a Crank checkout
+containing the [C and Rust sources](https://github.com/CristianNichifor/crank-lang/tree/4c2ab07d8df92d5a29aba873db8167ba6960bb0c/benchmarks/crankdb).
+CI checks those sources out separately from the pinned compiler. The
+three executables receive the same decimal request. The driver checks
+stdout against the independent row model before recording three rounds,
+rotating who goes first. Peer compiler versions, flags, source digests,
+binary hashes and raw process observations are in `peers`.
+
+Use those rounds for like-for-like workload observations. Only the engine
+uses Crank heap accounting. The programs have different safety checks.
+Three rounds on a shared host do not establish a repeatable advantage.
+The scale profiles run the engine alone. The extra whole-chunk preset is
+outside the C and Rust reference input range.

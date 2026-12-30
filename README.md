@@ -7,7 +7,7 @@ of a wide table matter.
 **Status** · Experimental Column MVP on Linux. Load a batch, reopen a
 snapshot and verify its projected sums. The file format is experimental.
 
-[Run the benchmark](docs/mvp.md) · [Storage and recovery](docs/storage.md)
+[Persisted benchmark](docs/mvp.md) · [Streaming receipts](docs/streaming.md) · [Storage and recovery](docs/storage.md)
 
 ## One kernel, three native profiles
 

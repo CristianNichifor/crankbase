@@ -95,7 +95,7 @@ the input seed, manifest generation and result bytes for replay.
 | Hosted correctness | 65,535, 65,536 and 65,537 rows, seeded widths and tails, invalid dimensions, overflow, exhausted buffers, corrupt segments and fault schedules | Require exact results and unchanged output on rejection. Run portable tests on all four backends and native sanitizer checks. |
 | Kernel comparison | Prebuilt pages, 0/25/50/75/100% selectivity, clustered and shuffled keys, narrow and wide projections | Compare scalar, verified bounds and each supported vector variant. Separate map construction from reuse. |
 | Storage comparison | Identical persisted snapshots with warm and cold cache conditions recorded separately | Report load, sync, reopen, first query and repeated query times, actual I/O, rows/s and logical bytes/s. Record syscall and device measurements separately if available. |
-| Manual scale | 100 million generated rows, 1.2 TB logical payload | Hosted dispatch only. A streaming generation run gives no disk-throughput result. Budget disk space separately before a persisted trial. |
+| Manual scale | [Full or scale-sim](streaming.md), about 1.2 TB logical payload | Hosted dispatch only. A streaming generation run gives no disk-throughput result. Budget disk space separately before a persisted trial. |
 
 Use the [CrankScope workload](https://github.com/CristianNichifor/crank-lang/tree/70307d3ef73463b34a3bc5c2e7c5908d40a5b1da/benchmarks/crankdb)
 for equal-work generated comparisons with C and Rust. A kernel or storage
@@ -147,6 +147,8 @@ compiler reproducers to crank-lang and keep compiler fixes there.
 
 ## After the Column MVP
 
+See [proposed profile interfaces and scale tests](architecture.md#interfaces-beyond-the-mvp) for the adapter, WAL and flush boundaries.
+
 1. **Column extensions.** Measure dictionary, RLE and bit packing separately
    on clustered, random, skewed and incompressible data. Include metadata,
    validation and decode cost. Retain plain fallback and reject malformed
@@ -164,3 +166,20 @@ Keep one modular engine in Crank with explicit imports and no third-party
 runtime dependencies. Follow Crank's [layering and count rules](https://github.com/CristianNichifor/crank-lang/blob/a32a05e834ef83b2b9887477b8a5840905c6c753/ROADMAP.md#standing-rules).
 Defer protocol adapters, compatibility promises, a stable release and
 self-hosted compiler qualification until separate evidence supports them.
+
+## Following Crank development
+
+The Column workflow runs an upstream compatibility check daily at 04:23
+UTC and on manual dispatch with `upstream` enabled. The scheduled job
+resolves the CrankBase and crank-lang `dev` branches to immutable commits
+before building. It runs the chunk checks, four-backend tests, fault sweep
+and persisted MVP replay. Each run records the two revisions. Pushes and
+PRs continue to use the qualified compiler pin.
+
+On divergence, rerun with the pinned compiler on the same engine commit.
+Reduce a compiler-specific failure to a small Crank reproducer with the
+failing target and flags. Compare output bytes, diagnostics, memory,
+artifact sizes and generated operations. Report regressions upstream.
+When a candidate passes, propose a signed pin-only PR from the latest
+CrankBase `dev` and rerun checks before building features that depend on
+it. A scheduled run cannot change the pin, open a PR or merge code.

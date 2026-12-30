@@ -156,3 +156,31 @@ fails the predicate. Bound retained snapshots and compaction space. Test
 readers spanning publication and compaction before permitting reclamation.
 No background deletion, new protocol, distributed execution or stable
 compatibility promise follows from these experiments.
+
+## Interfaces beyond the MVP
+
+Build adapters at explicit boundaries. Start each with an independent
+round-trip test and retain a way to build the reader without the adapter.
+
+| Profile | Proposed boundary | Evidence before enabling |
+| --- | --- | --- |
+| Column | Map a supported Arrow record batch to borrowed columns. Decode bounded Parquet row groups into the same validated page builder. Keep HTTP request handling outside the kernel. Expose a fixed-memory Wasm query over caller-provided slices. | Reject unsupported schemas, null representations and codecs before publishing. Cross-read fixtures with an independent implementation. Bound HTTP input, response size, cancellation and memory. Inspect Wasm imports and both emitters. |
+| Row | Keep a bounded hot arena behind an index. Assign one monotonically increasing sequence to each atomic batch. Sync the write-ahead log before acknowledgement. | Recover the acknowledged prefix after torn writes and failed syncs. Record durable point-write p50, p95 and p99 separately from batched writes. Treat sub-millisecond latency as a target. |
+| Hybrid | Pin a cold generation and hot sequence together. Use 65,536 live rows as a target flush boundary. Stream to 256-row pages and publish a complete generation before retiring versions. | Test 65,535, 65,536 and 65,537 rows. Flush earlier or apply backpressure on byte limits. Record reader age, compaction space and commit p99 while scanning. |
+
+A 65,536-row hot set of full-width records needs 750 MiB of payload
+before indexing. Size the arena by bytes and account for variable record
+width. A row-count trigger cannot override a memory cap.
+
+### What scale tests can establish
+
+The [generated receipt](streaming.md) measures a formula-driven stream.
+Add a separate, explicitly seeded random or clustered workload for zone-map
+and compression trials. Record value distribution, selectivity and the cost
+of generation. The all-cell checksum cannot skip pages.
+
+Sparse fixtures can test large offsets, holes, exact reads and truncation.
+Record logical file length and allocated blocks. Holes do not exercise
+sustained physical reads. Before a large persisted trial, measure actual
+encoded sizes, workspace, retained generations, WAL and recovery headroom
+on representative inputs. Keep paid infrastructure outside routine CI.

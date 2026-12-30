@@ -2,15 +2,21 @@
 name: Column
 on:
   pull_request:
+  schedule:
+    - cron: "23 4 * * *"
   push:
     branches: [main, dev]
   workflow_dispatch:
     inputs:
       profile:
-        description: Native scan size (full processes 100 million rows)
+        description: Generated scan (full is 100M rows, scale-sim is 1526 whole chunks)
         type: choice
-        options: [chunk, full]
+        options: [chunk, full, scale-sim]
         default: chunk
+      upstream:
+        description: Qualify the current crank-lang dev revision without changing the pin
+        type: boolean
+        default: false
 
 # One shared PR slot across branches. Push and manual runs have separate groups.
 concurrency:
@@ -22,16 +28,34 @@ permissions:
 
 jobs:
   check:
+    outputs:
+      engine: ${{ steps.resolve.outputs.engine }}
+      compiler: ${{ steps.resolve.outputs.compiler }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event_name == 'schedule' && 'refs/heads/dev' || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: python3 tools/check_licenses.py
+      - name: Resolve immutable revisions
+        id: resolve
+        env:
+          UPSTREAM: ${{ github.event_name == 'schedule' || inputs.upstream == true }}
+          PIN: 6057e1315eb661cef838f783994c6f9b3f2bf5d3
+        run: |
+          set -euo pipefail
+          engine=$(git rev-parse HEAD)
+          compiler=$PIN
+          if [[ "$UPSTREAM" == true ]]; then
+            compiler=$(git ls-remote --exit-code https://github.com/CristianNichifor/crank-lang.git refs/heads/dev | cut -f1)
+          fi
+          [[ "$compiler" =~ ^[0-9a-f]{40}$ ]]
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
+          echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
+          echo "CrankBase $engine · compiler $compiler · default pin $PIN" >> "$GITHUB_STEP_SUMMARY"
   verify:
     needs: check
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -40,8 +64,8 @@ jobs:
         shell: bash
     env:
       PYTHONDONTWRITEBYTECODE: '1'
-      ENGINE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
-      COMPILER_REV: 6057e1315eb661cef838f783994c6f9b3f2bf5d3
+      ENGINE_REV: ${{ needs.check.outputs.engine }}
+      COMPILER_REV: ${{ needs.check.outputs.compiler }}
       PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chunk' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -117,11 +141,13 @@ jobs:
           "$out/stages" > "$out/stages.csv"
           test "$(wc -l < "$out/stages.csv")" -eq 13
       - name: Reopen immutable snapshots and reject corrupt files
+        if: env.PROFILE == 'chunk'
         run: |
           out="$RUNNER_TEMP/reader"
           ../crank-lang/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out"
           python3 benchmarks/test_store.py "$out/program"
       - name: Publish batches and exercise crash recovery
+        if: env.PROFILE == 'chunk'
         run: |
           out="$RUNNER_TEMP/loader"
           reader="$RUNNER_TEMP/reader/program"
@@ -151,17 +177,29 @@ jobs:
           printf '257\n' | "$out/scan" > "$out/actual"
           PYTHONPATH=benchmarks python3 -c 'import oracle, sys; sys.stdout.buffer.write(oracle.expected(257))' > "$out/expected"
           diff -u "$out/expected" "$out/actual"
+      - name: Check out the public CrankScope C and Rust sources
+        if: env.PROFILE == 'chunk'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: CristianNichifor/crank-lang
+          ref: 4c2ab07d8df92d5a29aba873db8167ba6960bb0c
+          path: peers
+          sparse-checkout: benchmarks/crankdb
+          persist-credentials: false
       - name: Verify release executable against the row model
         run: |
-          python3 benchmarks/column.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" > "$RUNNER_TEMP/evidence.json"
+          peers=()
+          if [[ "$PROFILE" == chunk ]]; then peers=(--peers "$GITHUB_WORKSPACE/peers"); fi
+          python3 benchmarks/column.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" "${peers[@]}" > "$RUNNER_TEMP/evidence.json"
           python3 -m json.tool "$RUNNER_TEMP/evidence.json"
       - name: Replay the persisted Column MVP across a logical chunk
+        if: env.PROFILE == 'chunk'
         run: |
           python3 benchmarks/mvp.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile chunk > "$RUNNER_TEMP/mvp.json"
           python3 -m json.tool "$RUNNER_TEMP/mvp.json"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ github.run_attempt }}
+          name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
             ${{ runner.temp }}/mvp.json

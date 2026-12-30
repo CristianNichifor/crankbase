@@ -2,7 +2,8 @@
 
 The hosted [entry point](../engine/column/main.crk) generates a deterministic
 table one page at a time. It takes one decimal count from 1 through 100000000
-followed by LF and EOF. It rejects leading zeros, signs and extra bytes before
+followed by LF and EOF, or the exact preset `scale-sim` followed by LF and EOF.
+It rejects leading zeros, signs and extra bytes before
 allocating the page. Errors return status 1 with empty stdout.
 
 ## Reproduce the check
@@ -19,8 +20,8 @@ python3 benchmarks/column.py --compiler ../crank-column --profile smoke
 
 Smoke compares the release executable with an [independent row model](../benchmarks/oracle.py)
 on 1, 255, 256 and 257 rows. Hosted CI adds 65,537 rows and runs inline
-tests on the interpreter, native, Clang Wasm and Direct Wasm. Reserve the
-100-million-row profile for manual hosted dispatch.
+tests on the interpreter, native, Clang Wasm and Direct Wasm. See [generated receipts](streaming.md) for
+manual hosted scale profiles and paired C and Rust observations.
 
 ## Data and results
 
@@ -54,8 +55,8 @@ host details, raw output fields and peak RSS. Supply a second CrankBase
 checkout with `--baseline PATH` to alternate verified whole-process timings
 after correctness checks. Each sample includes startup, generation, filtering,
 aggregation and output. Record cache state and machine load when comparing
-samples. Instruction counts, isolated kernel timing and storage throughput
-remain unmeasured. Logical bytes describe the generated table.
+samples. These whole-process samples do not measure instruction counts, isolated
+kernel time or storage throughput. Logical bytes describe the generated table.
 
 ## Building pages
 
