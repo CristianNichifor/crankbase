@@ -3,7 +3,7 @@ name: Column
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       profile:
@@ -12,11 +12,26 @@ on:
         options: [chunk, full]
         default: chunk
 
+# One shared PR slot across branches. Push and manual runs have separate groups.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && 'crankbase-pr' || github.run_id }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: python3 tools/check_licenses.py
   verify:
+    needs: check
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:

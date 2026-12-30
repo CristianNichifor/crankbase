@@ -1,0 +1,48 @@
+{
+  "seed": 51972,
+  "rows": 256,
+  "distributions": {
+    "constant": {
+      "runs": 1,
+      "encoding": "rle",
+      "raw_bytes": 2048,
+      "tagged_plain_bytes": 2056,
+      "encoded_bytes": 24
+    },
+    "runs_8": {
+      "runs": 32,
+      "encoding": "rle",
+      "raw_bytes": 2048,
+      "tagged_plain_bytes": 2056,
+      "encoded_bytes": 520
+    },
+    "runs_2": {
+      "runs": 128,
+      "encoding": "plain",
+      "raw_bytes": 2048,
+      "tagged_plain_bytes": 2056,
+      "encoded_bytes": 2056
+    },
+    "alternating": {
+      "runs": 256,
+      "encoding": "plain",
+      "raw_bytes": 2048,
+      "tagged_plain_bytes": 2056,
+      "encoded_bytes": 2056
+    },
+    "random_u64": {
+      "runs": 256,
+      "encoding": "plain",
+      "raw_bytes": 2048,
+      "tagged_plain_bytes": 2056,
+      "encoded_bytes": 2056
+    },
+    "mixed": {
+      "runs": 41,
+      "encoding": "rle",
+      "raw_bytes": 2048,
+      "tagged_plain_bytes": 2056,
+      "encoded_bytes": 664
+    }
+  }
+}

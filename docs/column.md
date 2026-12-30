@@ -197,3 +197,11 @@ The two-column input used 4,096 bytes. The sample range across all pairs
 was 2.579–5.456. This single hosted experiment does not isolate the cost of
 mask extraction, checked arithmetic or extra loads. It gives no reason to
 expand vector width or change the reader.
+
+[Run 52769539874](https://github.com/CristianNichifor/crankbase/actions/runs/52769539874)
+at engine `287b7a5` and compiler `6057e13` recorded [encoded sizes](evidence/rle-287b7a5.json)
+and [raw paired decode times](evidence/decode-287b7a5.csv). With 256 rows,
+a constant column took 24 bytes and runs of eight took 520 bytes. Runs of
+two tied at 2,056 bytes including the tag and used plain encoding. These
+fixtures establish the fallback rule. Real column distributions and sustained
+decode costs still need evaluation.
