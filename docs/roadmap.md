@@ -1,41 +1,147 @@
-# CrankBase implementation plan
+# CrankBase implementation roadmap
 
-## 1. Column
+**First MVP — CrankBase-Col on one Linux machine.** A user can load a
+bounded stream of rows, close the writer, restart a read-only process and
+query the published snapshot. A separate benchmark compares the results
+with an independent row model and reports where the time and memory went.
+The scalar implementation must pass on its own. Planned wider SIMD can
+proceed in parallel without delaying this milestone.
 
-The [scalar scan](column.md) operates on caller-owned data. Store each column together
-within a page (PAX). A page holds up to 256 rows of 1,500 unsigned 64-bit
-values in 3,072,000 bytes. Reuse the page across a 65,536-row logical chunk.
-Keep the kernel independent of file I/O and the host runtime.
+## What runs today
 
-Verify counts and weighted sums against an independent row model. Include
-empty slices, invalid dimensions, partial pages and chunk boundaries. Test
-projected scans separately from the all-column checksum workload.
-Measure before adopting SIMD or compression. Compare each change
-against the scalar result and report the cells read and skipped.
+The [Column guide](column.md) explains how to run the generated scan and
+reproduce the experiments. The scalar PAX reader, tiled page builder and
+verified min/max queries work in memory. The [65,537-row result](evidence/column-09884d1.json)
+covers a partial second chunk. The [128-bit trial](column.md#trial-decision-at-a811332)
+lost all 60 timing pairs on one hosted x86-64 runner. Keep scalar as the
+reference and default. Run-length encoding remains an isolated experiment.
+There is no persistent store yet.
 
-The [CrankScope reference workload](https://github.com/CristianNichifor/crank-lang/tree/70307d3ef73463b34a3bc5c2e7c5908d40a5b1da/benchmarks/crankdb)
-includes page generation. Its elapsed time cannot establish database throughput.
-Report kernel timings and storage I/O separately.
+With a separate checkout at the compiler pin below, run the current smoke
+check from the repository root on Linux with Python 3.14, Clang 22 and GNU time.
 
-[The page builder](column.md#building-pages) transposes bounded tiles and
-preserves unused lanes. [Verified zone maps](column.md#verified-zone-maps) restrict skipping to
-queries where an excluded page cannot contribute to any requested result.
-The all-cell checksum always needs every live cell. Compare [the isolated 128-bit trial](column.md#two-lane-trial)
-with scalar scans. Measure [run-length encoding](column.md#run-length-trial),
-dictionary codes and bit packing independently before selecting any codec. Bulk ingest
-belongs in a separate writer. Sync immutable segments and their directory
-entries before atomic manifest replacement, sync the directory again before
-acknowledgement and test crash recovery at every boundary.
+```sh
+python3 -m unittest discover -s benchmarks
+python3 benchmarks/column.py --compiler ../crank-column --profile smoke
+```
 
-## 2. Row
+This checks generated data. The storage and end-to-end commands below are
+proposed deliverables. SQL, a network server, concurrent writes, general
+schemas and stable file compatibility are outside this MVP.
 
-Build a bounded arena, primary index, write-ahead log and checkpoints.
-Use deterministic failure schedules for partial writes, failed syncs,
-allocation failures and crashes. Check replay against a simple model.
-Verify that all acknowledged batches survive before claiming durability.
+## Delivery sequence
 
-## 3. Hybrid
+Each row is a proposed independently testable PR batch. Work can be prepared
+in parallel. Integrate in order, one CI PR at a time.
 
-Pin a snapshot, merge row versions with column segments and resolve deletes
-before filtering. Compare each query with the model at its snapshot while
-compaction runs. Measure memory use, commit latency and scan throughput together.
+| Batch | Deliverable | Evidence required to advance |
+| --- | --- | --- |
+| M1 · Repeatable queries | Extract a hosted runner for prebuilt pages. Keep the existing seven-line workload. Add a selected-only count and checked sum for a requested column. | Both query paths match row-by-row answers. Time generation, transpose and scan separately. Report live, read and skipped cells. |
+| M2 · Immutable segments | Define an experimental plain-u64 segment and bounded manifest. Add a read-only opener, streaming page reader and deterministic fixture writer for tests. | Reopen fixtures in a fresh process. Reject unknown versions, wrong schema or layout, bad lengths, corrupt checksums, truncation and stale metadata before serving results. |
+| M3 · Bulk publication | Implement a separate single-writer loader with unique batch IDs, fresh immutable segment names and atomic manifest publication. Give the reader only read access. | Append two batches, reopen and retry the last ID without duplicating rows. An existing reader retains its original generation. Enforce the crash contract below. |
+| M4 · Benchmarkable MVP | Ship one documented command to generate, load, close, reopen, query and verify, plus a replayable seed and machine-readable report. | A clean checkout reproduces boundary and chunk results. A fault run proves recovery for the declared host assumptions. Publish raw timings, counts or explicit gaps, memory and artifact sizes. |
+
+**MVP exit test.** Load 65,536 deterministic rows and append one more. A
+reader opened before publication sees 65,536 rows. A fresh reader sees
+65,537 rows, 1,500 columns, two chunks, 257 pages, 16,385 matches, total
+50,283,259,050 and weighted sum 9,403,402,473,070. Repeat with a lost
+acknowledgement and an identical retry. Independently check projections of
+columns 0, 1 and 1499, including mixed and entirely excluded pages. Save
+the input seed, manifest generation and result bytes for replay.
+
+### Storage and failure contract
+
+- Start with 1,500 u64 columns, fixed 256-row physical stride and 65,536-row
+  logical chunks. The page payload is 3,072,000 bytes. A row input page plus
+  its PAX destination needs 6,144,000 bytes. A 750 MiB chunk cannot be one
+  allocation under Crank's [64 MiB ceiling](https://github.com/CristianNichifor/crank-lang/blob/6057e1315eb661cef838f783994c6f9b3f2bf5d3/SPEC.md#memory-limit).
+  Bound metadata, input, output and scratch separately. Test the declared
+  heap budget and one allocation below it. Record stack and peak RSS separately.
+- Specify byte order, version, table and schema IDs, layout tag, required
+  features, generation, batch identity, live rows, offsets, lengths and
+  checksums. Never persist pointers, uninitialized padding or borrowed IDs.
+  Validate all arithmetic before slicing. Treat zone maps as untrusted until
+  recomputed from validated data. The all-cell checksum always visits live cells.
+- Sync each segment with `fs.sync`, then sync its directory entries. Publish
+  the complete next manifest with `dir.replace_file` and confirm directory
+  sync before acknowledging. Refuse durable mode when directory sync is
+  unsupported. After an uncertain rename or sync, stop writes and reopen,
+  resolving the batch ID before retry. Retain all referenced generations.
+- Inject short writes, failed syncs, allocation failure and process death at
+  each publication boundary. Reopen twice. Recovery must yield the entire
+  old or new generation, preserve every acknowledged batch and ignore
+  unpublished files. Reject the same batch ID with different contents.
+  Record filesystem and device assumptions. Process kills alone cannot
+  establish power-loss safety.
+
+## Benchmark and test matrix
+
+| Run | Inputs | Decision |
+| --- | --- | --- |
+| Local smoke | Empty kernel, 1, 255, 256, 257 rows, malformed inputs and focused tests | Fast feedback on a changed module |
+| Hosted correctness | 65,535, 65,536 and 65,537 rows, seeded widths and tails, invalid dimensions, overflow, exhausted buffers, corrupt segments and fault schedules | Require exact results and unchanged output on rejection. Run portable tests on all four backends and native sanitizer checks. |
+| Kernel comparison | Prebuilt pages, 0/25/50/75/100% selectivity, clustered and shuffled keys, narrow and wide projections | Compare scalar, verified bounds and each supported vector variant. Separate map construction from reuse. |
+| Storage comparison | Identical persisted snapshots with warm and cold cache conditions recorded separately | Report load, sync, reopen, first query and repeated query times, actual I/O, rows/s and logical bytes/s. Record syscall and device measurements separately if available. |
+| Manual scale | 100 million generated rows, 1.2 TB logical payload | Hosted dispatch only. A streaming generation run gives no disk-throughput result. Budget disk space separately before a persisted trial. |
+
+Use the [CrankScope workload](https://github.com/CristianNichifor/crank-lang/tree/70307d3ef73463b34a3bc5c2e7c5908d40a5b1da/benchmarks/crankdb)
+for equal-work generated comparisons with C and Rust. A kernel or storage
+comparison needs peers doing the same work and checks. Follow Crank's
+[application performance rules](https://github.com/CristianNichifor/crank-lang/blob/a32a05e834ef83b2b9887477b8a5840905c6c753/ROADMAP.md#application-performance).
+Track the target of at most 1.0× C for instructions and elapsed time per
+workload separately from MVP correctness.
+
+Record engine and compiler SHAs, seed, flags, CPU features, OS, cache state,
+threads, build time, binary size and memory. Verify outputs before timing.
+Alternate paired runs, keep raw observations and report ratios with uncertainty.
+Claim a win only when the interval is below 1.0 and it repeats on a quiet host.
+Measure native instructions and executed Wasm costs separately for each
+emitter. Label unavailable counts unmeasured. Include regressions and keep
+safety checks enabled.
+
+## Crank alignment and wider SIMD
+
+CI pins [6057e13](https://github.com/CristianNichifor/crank-lang/tree/6057e1315eb661cef838f783994c6f9b3f2bf5d3).
+The reviewed Crank dev revision [a32a05e](https://github.com/CristianNichifor/crank-lang/tree/a32a05e834ef83b2b9887477b8a5840905c6c753)
+has the same [explicit SIMD specification](https://github.com/CristianNichifor/crank-lang/blob/a32a05e834ef83b2b9887477b8a5840905c6c753/SPEC.md#explicit-simd).
+Only the 128-bit shape is implemented there. Update the compiler pin in
+a dedicated qualification PR after a new revision passes the unchanged
+scalar corpus. Never depend on a moving compiler branch.
+
+| Variant | u64 lanes | Qualification |
+| --- | ---: | --- |
+| Scalar | 1 | Always available. Keep a direct scalar call and checked arithmetic. |
+| 128-bit | 2 | Retain the isolated comparison. The current freestanding profile lowers vectors to scalar operations. Inspect hosted native code separately. |
+| Planned 256-bit | 4 | Once specified and implemented, compare against scalar and 128 on the same host. Test 3/4/5-row tails and every live length. |
+| Planned 512-bit | 8 | Qualify independently against scalar, 128 and 256 on capable hardware. Test 7/8/9-row tails, frequency effects and sustained bandwidth. |
+
+Keep vector types internal and the slice ABI unchanged. Choose the supported
+kernel before entering the scan loop. Until safe CPU and OS feature detection
+is available, use explicitly targeted trial binaries only on matching runners.
+Use scalar or smaller legal shapes elsewhere. Verify generated operations,
+misaligned starts relative to vector width, unsigned thresholds, inactive lanes,
+horizontal overflow and odd tails. Compare checked results on the interpreter,
+native, Clang Wasm and Direct Wasm. Document scalarization or exclusions
+explicitly. Never assume a native width maps to one Wasm instruction.
+Check unused-module elimination, imports and artifact sizes. Send minimal
+compiler reproducers to crank-lang and keep compiler fixes there.
+
+## After the Column MVP
+
+1. **Column extensions.** Measure dictionary, RLE and bit packing separately
+   on clustered, random, skewed and incompressible data. Include metadata,
+   validation and decode cost. Retain plain fallback and reject malformed
+   encodings. Require evidence before adding a layout to persisted segments.
+2. **Row.** Add `engine/row/main.crk`, a bounded arena, primary index, atomic
+   batches, WAL and checkpoints. Use seeded schedules, simulated time, torn
+   writes, OOM and failed syncs. Replay must match the model and retain
+   every acknowledged batch.
+3. **Hybrid.** Add `engine/hybrid/main.crk`. Pin a Column snapshot and merge
+   row versions and tombstones before filtering. Bound compaction and verify
+   concurrent queries against their original snapshot while measuring scan
+   throughput, commit latency and compaction backlog together.
+
+Keep one modular engine in Crank with explicit imports and no third-party
+runtime dependencies. Follow Crank's [layering and count rules](https://github.com/CristianNichifor/crank-lang/blob/a32a05e834ef83b2b9887477b8a5840905c6c753/ROADMAP.md#standing-rules).
+Defer protocol adapters, compatibility promises, a stable release and
+self-hosted compiler qualification until separate evidence supports them.
