@@ -107,6 +107,15 @@ jobs:
           test "$(nm -g --defined-only "$RUNNER_TEMP/pack/module.o" | awk '/ T cb_/ {print $3}')" = cb_transpose
       - name: Compare native page exports with seeded rows
         run: python3 benchmarks/test_pages.py "$RUNNER_TEMP/freestanding" "$RUNNER_TEMP/pack"
+      - name: Check prebuilt input and measure separate stages
+        run: |
+          out="$RUNNER_TEMP/query"
+          ../crank-lang/crank build engine/column/prebuilt.crk --target native --release --memory-limit 3072000 -o "$out"
+          python3 benchmarks/test_query.py "$out/program"
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$RUNNER_TEMP" benchmarks/stages.c \
+            "$RUNNER_TEMP/freestanding/module.so" "$RUNNER_TEMP/pack/module.so" -o "$out/stages"
+          "$out/stages" > "$out/stages.csv"
+          test "$(wc -l < "$out/stages.csv")" -eq 13
       - name: Check both vector builds and sample the hosted kernel
         run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
       - name: Check RLE encodings and time verified decodes
@@ -135,6 +144,7 @@ jobs:
           name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
+            ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/vector/host.txt
             ${{ runner.temp }}/vector/disassembly.txt
             ${{ runner.temp }}/vector/samples.csv
