@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module pack
+import pax.{ScanError}
+import transpose.{transpose}
+
+// Keep the page builder out of the read-only scan artifact.
+export extern "C" fn cb_transpose(input: []u64, rows: usize, columns: usize, page: mut []u64) -> ScanError!void {
+    try transpose(input, rows, columns, mut page)
+}
