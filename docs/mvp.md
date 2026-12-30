@@ -64,3 +64,29 @@ at engine `018f56c` and compiler `6057e13` passed 41 injected cases for
 first publication and 41 for append. The writer also preserved the previous
 snapshot when its two page buffers exceeded a 4 MiB heap cap. The workflow
 repeats these checks on the same revision as the end-to-end report.
+
+## Initial persisted result
+
+[Hosted run 52773881668](https://github.com/CristianNichifor/crankbase/actions/runs/52773881668)
+verified engine `3ef4fac` with Crank `6057e13`. The [raw report](evidence/mvp-3ef4fac.json)
+contains all 20 samples and the pinned reader's output. The [recovery trace](evidence/recovery-3ef4fac.txt)
+records 41 injected cases for each publication. The runner was Linux x86-64
+on an AMD EPYC 9V74 with Clang 22.1.8 and one engine thread.
+
+| Operation | Elapsed | Peak process RSS |
+| --- | ---: | ---: |
+| Load 65,536 rows | 5.031 s | 7,716 KiB |
+| Reopen and checksum generation 1 | 436 ms | 4,652 KiB |
+| Append one row and discard the reply | 413 ms | 7,616 KiB |
+| Reopen and checksum generation 2 | 427 ms | 4,600 KiB |
+| Retry the identical batch | 402 ms | 7,572 KiB |
+| Reopen and checksum after retry | 428 ms | 4,600 KiB |
+| Reopen and project column 1499 after retry | 388 ms | 4,600 KiB |
+
+The pinned reader returned 65,536 rows after the append. Both fresh reads
+returned 65,537 rows and the same checksum. Generation 2 occupied 789,504,296
+bytes for 786,444,000 logical bytes. One additional row required a whole
+padded page. The writer also reread the existing snapshot to validate it.
+These are concrete costs to investigate before optimizing small appends.
+A repeatable performance comparison still needs paired trials, instruction
+counts and controlled cache conditions.

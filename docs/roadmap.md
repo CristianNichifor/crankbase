@@ -33,6 +33,15 @@ schemas and stable file compatibility are outside this MVP.
 
 ## Delivery sequence
 
+The [persisted replay](mvp.md#initial-persisted-result) passed the initial
+Linux MVP gate. The four batches merged through [M1](https://github.com/CristianNichifor/crankbase/pull/7),
+[M2](https://github.com/CristianNichifor/crankbase/pull/8),
+[M3](https://github.com/CristianNichifor/crankbase/pull/9) and
+[M4](https://github.com/CristianNichifor/crankbase/pull/10).
+The next benchmark should vary batch size and the number of segments
+independently. Measure padding and snapshot revalidation before choosing
+how to optimize either. Preserve the crash and retry checks across changes.
+
 Each row is an independently testable PR batch. Work can be prepared
 in parallel. Integrate in order, one CI PR at a time.
 
