@@ -4,7 +4,7 @@ An experimental database written in [Crank](https://github.com/CristianNichifor/
 The first question is how much work a scan can skip when only a few columns
 of a wide table matter.
 
-**Status** · Design and repository setup. No runnable engine, stable file format
+**Status** · Experimental [scalar Column scan](docs/column.md). No persistent storage, stable file format
 or published performance results yet.
 
 ## One kernel, three native profiles
