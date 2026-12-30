@@ -121,6 +121,17 @@ jobs:
           out="$RUNNER_TEMP/reader"
           ../crank-lang/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out"
           python3 benchmarks/test_store.py "$out/program"
+      - name: Publish batches and exercise crash recovery
+        run: |
+          out="$RUNNER_TEMP/loader"
+          reader="$RUNNER_TEMP/reader/program"
+          ../crank-lang/crank build engine/column/loader.crk --target native --release --memory-limit 8MiB -o "$out"
+          python3 benchmarks/test_loader.py "$out/program" "$reader"
+          clang -std=gnu11 -O1 "$out/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
+          python3 benchmarks/test_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
+          ../crank-lang/crank build engine/column/loader.crk --target native --memory-limit 4MiB -o "$out/limited"
+          python3 benchmarks/check_oom.py "$out/program" "$out/limited/program" "$reader"
       - name: Check both vector builds and sample the hosted kernel
         run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
       - name: Check RLE encodings and time verified decodes
@@ -150,6 +161,7 @@ jobs:
           path: |
             ${{ runner.temp }}/evidence.json
             ${{ runner.temp }}/query/stages.csv
+            ${{ runner.temp }}/loader/recovery.txt
             ${{ runner.temp }}/vector/host.txt
             ${{ runner.temp }}/vector/disassembly.txt
             ${{ runner.temp }}/vector/samples.csv

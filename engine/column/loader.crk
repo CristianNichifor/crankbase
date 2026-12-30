@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import encode.{EncodeError, transfer}
+import layout.{Manifest, Segment, MAX_SEGMENTS}
+import pax.{COLUMNS, CHUNK_ROWS}
+import publication.{PublishError, fresh, publish}
+import store.{StoreError, read_manifest, read_snapshot, segment_name}
+
+error LoadError {
+    include EncodeError,
+    include PublishError,
+    InvalidRequest,
+    BatchConflict,
+    StoreFull,
+}
+
+type Request { width: usize, rows: usize, batch_id: u64 }
+
+fn parse_request(header: []u8) -> LoadError!Request {
+    if header.len != 20 or header[0] != 'C' or header[1] != 'B' or header[2] != 'L' or header[3] != '1' {
+        fail LoadError.InvalidRequest
+    }
+    let width = try binary.read_u16(header, 4, binary.Endian.Little)
+    let flags = try binary.read_u16(header, 6, binary.Endian.Little)
+    let rows = try binary.read_u32(header, 8, binary.Endian.Little)
+    let batch = try binary.read_u64(header, 12, binary.Endian.Little)
+    if flags != 0 or batch == 0 or width == 0 or width as usize > COLUMNS or rows == 0 or rows as usize > CHUNK_ROWS {
+        fail LoadError.InvalidRequest
+    }
+    return Request { width: width as usize, rows: rows as usize, batch_id: batch }
+}
+
+// The lock excludes replacement between metadata lookup and validation.
+// Project only the key so even maximal payload values cannot overflow a sum.
+fn current(folder: ref host.DirectoryAccess, entries: mut []Segment, width: usize) -> LoadError!Manifest {
+    let manifest = read_manifest(ref folder, mut entries) catch |why| {
+        if why == StoreError.NotFound { return Manifest { width: width, count: 0 } }
+        fail why
+    }
+    if manifest.width != width { fail LoadError.InvalidRequest }
+    let checked = try read_snapshot(ref folder, 0)
+    return manifest
+}
+
+fn write_segment(input: ref host.Stream, file: host.FileAccess, width: usize, entry: Segment) -> LoadError!u64 {
+    mut dest = move file
+    let hash = transfer(ref input, mut dest, width, entry, false) catch |why| {
+        fs.discard(move dest)
+        fail why
+    }
+    fs.sync(mut dest) catch |why| {
+        fs.discard(move dest)
+        fail why
+    }
+    try fs.close(move dest)
+    return hash
+}
+
+fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, request: Request) -> LoadError!usize {
+    mut heap = system_allocator()
+    let lock = try path.parse(mut heap, "WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    // Refuse hosts without directory sync before attempting publication.
+    try dir.sync(ref folder)
+    let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX_SEGMENTS]Segment { repeat blank }
+    let prior = try current(ref folder, mut entries, request.width)
+    for i in 0..prior.count {
+        let old = entries[i]
+        if old.batch_id == request.batch_id {
+            if old.rows != request.rows { fail LoadError.BatchConflict }
+            let name = try path.parse(mut heap, segment_name(old.segment_id))
+            mut existing = try dir.open_read(ref folder, ref name)
+            defer fs.discard(move existing)
+            let hash = try transfer(ref input, mut existing, prior.width, old, true)
+            return prior.count
+        }
+    }
+    if prior.count == MAX_SEGMENTS { fail LoadError.StoreFull }
+    mut id: u64 = 0
+    let file = try fresh(ref folder, entries[0..prior.count], mut id)
+    mut entry = Segment { batch_id: request.batch_id, segment_id: id, rows: request.rows, checksum: 0 }
+    let hash = write_segment(ref input, move file, request.width, entry) catch |why| {
+        // Only this pre-publication path knows the new name is unreferenced.
+        let name = try path.parse(mut heap, segment_name(id))
+        let _ = dir.delete_file(ref folder, ref name)
+        fail why
+    }
+    entry.checksum = hash
+    entries[prior.count] = entry
+    let generation = prior.count + 1
+    try publish(ref folder, request.width, entries[0..generation])
+    return generation
+}
+
+fn main(system: host.Host) -> i32 {
+    mut header = [20]u8 { repeat 0 }
+    mut received: usize = 0
+    io.read_exact(ref system.stdin, mut header, mut received) catch { return 1 }
+    let request = parse_request(header) catch { return 1 }
+    let generation = append_batch(ref system.files, ref system.stdin, request) catch { return 1 }
+    print(generation)
+    return 0
+}

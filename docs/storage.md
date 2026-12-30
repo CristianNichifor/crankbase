@@ -53,3 +53,43 @@ python3 benchmarks/test_store.py "$out/reader/program"
 [The independent fixture builder](../benchmarks/test_store.py) writes
 temporary stores and opens a fresh reader for every query. It is test
 tooling and makes no durability guarantee.
+
+## Bulk append
+
+The [loader](../engine/column/loader.crk) owns the write capability for a
+dedicated local directory. Its 20-byte stdin header contains ASCII `CBL1`,
+width (u16), zero flags (u16), row count (u32) and nonzero batch ID (u64).
+Follow it with exactly rows × width u64 cells in row-major order and EOF.
+All integers are little-endian. The first batch fixes the width. Append one
+batch of up to 65,536 rows per process. Each batch adds one immutable segment.
+
+On success stdout contains the current generation as decimal plus LF. A
+retry of an existing ID must reproduce the exact original bytes, including
+the row count. The loader compares bytes even when checksums match.
+A failed or lost acknowledgement can follow publication. Stop and reopen
+the store, then retry with the same ID and input. Never assume a failure
+means the old generation is still current.
+
+1. Acquire the exclusive `WRITER` marker. Require directory sync support.
+   Validate the existing snapshot, including every referenced segment.
+   The cost of this conservative check grows with the store.
+2. Claim a fresh name with exclusive creation. Skip existing names among
+   candidates 1 through 512. Refuse when no name is available. The loader
+   uses two page buffers (6,144,000 bytes at full width) and bounded scratch.
+   Transpose each page and write zeroes to all unused lanes.
+3. Sync and close the segment and sync the directory. Replace the manifest
+   with `dir.replace_file`, which syncs its temporary file before renaming.
+   Require a final directory sync before acknowledging. Never delete an
+   earlier published segment. An interrupted attempt can leave an orphan.
+4. Release the marker on normal exit. After a kill or restart, the marker
+   may remain. An operator must establish that no writer can still be active
+   before removing it. Readers do not require the marker.
+
+Assume exclusive control of the store, cooperating writers, atomic same-directory
+rename and a Linux filesystem and device that honor file and directory sync.
+The [test-only linker harness](../benchmarks/faults.c) injects short writes,
+torn writes, failed operations and process kills around writes, syncs and rename.
+[Recovery checks](../benchmarks/test_crashes.py) reopen twice, retry and reopen
+again. A separate [heap limit test](../benchmarks/check_oom.py) checks that a
+failed wide append preserves the preceding snapshot. These tests do not simulate
+power loss or establish durability on other filesystems.
