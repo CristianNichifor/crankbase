@@ -32,10 +32,10 @@ fn frame_bytes(count: usize) -> usize {
     return (FIXED_WORDS + count * CHANGE_WORDS) * 8
 }
 
-pub fn hash_bytes(data: []u8, length: usize) -> u64 {
+pub fn hash_bytes(data: []u8) -> u64 {
     mut hash = HASH_SEED
-    for i in 0..length {
-        hash = int.wrapping_mul(hash ^ data[i] as u64, HASH_PRIME)
+    for byte in data {
+        hash = int.wrapping_mul(hash ^ byte as u64, HASH_PRIME)
     }
     return hash
 }
@@ -66,7 +66,7 @@ pub fn encode(batch_id: u64, sequence: u64, changes: []Change, dest: mut []u8) -
         let end2 = try binary.write_u64(mut dest, offset + 16, deleted, binary.Endian.Little)
         offset += 24
     }
-    let checksum = hash_bytes(dest, total - 8)
+    let checksum = hash_bytes(dest[0..total - 8])
     let final_end = try binary.write_u64(mut dest, total - 8, checksum, binary.Endian.Little)
     return total
 }
@@ -88,7 +88,7 @@ pub fn decode(data: []u8, dest: mut []Change) -> FrameError!Header {
     if data.len != expected or total != expected as u64 { fail FrameError.InvalidLength }
     if dest.len < count { fail FrameError.ShortDestination }
     let stored_checksum = try binary.read_u64(data, expected - 8, binary.Endian.Little)
-    if hash_bytes(data, expected - 8) != stored_checksum { fail FrameError.ChecksumMismatch }
+    if hash_bytes(data[0..expected - 8]) != stored_checksum { fail FrameError.ChecksumMismatch }
 
     for i in 0..count {
         let offset = 48 + i * 24
@@ -156,7 +156,7 @@ test "reject malformed frames without partial destination writes" {
     assert(decode_error(corrupt, mut output, FrameError.ChecksumMismatch))
     for i in 0..used { corrupt[i] = bytes[i] }
     let bad_delete_end = try binary.write_u64(mut corrupt, 64, 2, binary.Endian.Little)
-    let checksum = hash_bytes(corrupt, used - 8)
+    let checksum = hash_bytes(corrupt[0..used - 8])
     let checksum_end = try binary.write_u64(mut corrupt, used - 8, checksum, binary.Endian.Little)
     assert(decode_error(corrupt[0..used], mut output, FrameError.InvalidChange))
     for item in output { assert_equal(item.key, 90) }

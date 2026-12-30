@@ -8,13 +8,13 @@ import json
 import os
 from pathlib import Path
 import platform
-import select
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 
+from reader_gate import pinned_reader
 from column import revision
 from oracle import COLUMNS, PERIOD, expected
 
@@ -115,27 +115,10 @@ def paused_reader(work, folder, rows, evidence):
     subprocess.run(["clang", "-std=gnu11", "-O3", work / "reader/module.c",
                     ROOT / "benchmarks/pause_reader.c", "-Wl,--wrap=read", "-lm",
                     "-o", binary], check=True, timeout=180)
-    gate, release = os.pipe()
-    with os.fdopen(gate, "rb") as control, os.fdopen(release, "wb", buffering=0) as go:
-        with subprocess.Popen([binary], cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, pass_fds=(control.fileno(),),
-                              env={**os.environ, "CB_TEST_GATE": str(gate)}) as reader:
-            try:
-                reader.stdin.write(struct.pack("<H", FULL))
-                reader.stdin.close()
-                reader.stdin = None
-                if not select.select([reader.stderr], [], [], 30)[0] or reader.stderr.read(1) != b"P":
-                    raise RuntimeError("reader did not reach manifest read")
-                yield
-                go.write(b"R")
-                data, error = reader.communicate(timeout=1800)
-                if reader.returncode or data != expected(rows):
-                    raise RuntimeError(f"pinned reader diverged: {data!r}, {error[:240]!r}")
-                evidence.update(generation=1, verified_rows_after_append=rows, stdout=data.decode("ascii"))
-            finally:
-                if reader.poll() is None:
-                    reader.kill()
-                    reader.wait()
+    answer = expected(rows)
+    with pinned_reader(binary, folder, struct.pack("<H", FULL), answer):
+        yield
+    evidence.update(generation=1, verified_rows_after_append=rows, stdout=answer.decode("ascii"))
 
 
 def benchmark(compiler, profile, work):

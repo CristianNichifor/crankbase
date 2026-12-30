@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module manifest
+import "core:binary"
+import frame.{hash_bytes}
+
+const MAGIC: u64 = 0x314d4252
+const VERSION: u64 = 1
+const BYTES: usize = 48
+const HASH_BYTES: usize = 40
+const HASH_SEED: u64 = 14695981039346656037
+const MAX_BATCHES: usize = 256
+const MIN_FRAME: usize = 80
+const MAX_FRAME: usize = 440
+const FIXED_PER_BATCH: usize = 56
+const CHANGE_BYTES: usize = 24
+
+pub type Head {
+    end: usize
+    sequence: u64
+    log_hash: u64
+}
+
+pub error ManifestError {
+    include binary.Error,
+    ManifestInvalidLength = "manifest must be exactly 48 bytes",
+    ManifestUnsupportedFormat = "manifest magic or version is unsupported",
+    InvalidHead = "manifest head is inconsistent with its sequence",
+    ManifestChecksumMismatch = "manifest checksum does not match",
+    ManifestShortDestination = "manifest destination is too short",
+}
+
+fn validate(head: Head) -> ManifestError!void {
+    if head.sequence == 0 {
+        if head.end != 0 or head.log_hash != HASH_SEED { fail ManifestError.InvalidHead }
+        return
+    }
+    if head.sequence > MAX_BATCHES as u64 { fail ManifestError.InvalidHead }
+    let batches = head.sequence as usize
+    let minimum = MIN_FRAME * batches
+    let maximum_total = FIXED_PER_BATCH * batches + CHANGE_BYTES * MAX_BATCHES
+    let per_batch_maximum = MAX_FRAME * batches
+    mut maximum = maximum_total
+    if per_batch_maximum < maximum { maximum = per_batch_maximum }
+    if head.end < minimum or head.end > maximum { fail ManifestError.InvalidHead }
+    if (head.end - FIXED_PER_BATCH * batches) % CHANGE_BYTES != 0 {
+        fail ManifestError.InvalidHead
+    }
+}
+
+pub fn encode_head(head: Head, dest: mut []u8) -> ManifestError!void {
+    try validate(head)
+    if dest.len < BYTES { fail ManifestError.ManifestShortDestination }
+    let words = [5]u64 { MAGIC, VERSION, head.end as u64, head.sequence, head.log_hash }
+    for i in 0..words.len {
+        let written = try binary.write_u64(mut dest, i * 8, words[i], binary.Endian.Little)
+    }
+    let checksum = hash_bytes(dest[0..HASH_BYTES])
+    let written = try binary.write_u64(mut dest, HASH_BYTES, checksum, binary.Endian.Little)
+}
+
+pub fn decode_head(data: []u8) -> ManifestError!Head {
+    if data.len != BYTES { fail ManifestError.ManifestInvalidLength }
+    let magic = try binary.read_u64(data, 0, binary.Endian.Little)
+    let version = try binary.read_u64(data, 8, binary.Endian.Little)
+    let end_word = try binary.read_u64(data, 16, binary.Endian.Little)
+    let sequence = try binary.read_u64(data, 24, binary.Endian.Little)
+    let log_hash = try binary.read_u64(data, 32, binary.Endian.Little)
+    let stored_checksum = try binary.read_u64(data, HASH_BYTES, binary.Endian.Little)
+    if magic != MAGIC or version != VERSION { fail ManifestError.ManifestUnsupportedFormat }
+    if hash_bytes(data[0..HASH_BYTES]) != stored_checksum { fail ManifestError.ManifestChecksumMismatch }
+    if end_word > 20480 { fail ManifestError.InvalidHead }
+    let head = Head { end: end_word as usize, sequence: sequence, log_hash: log_hash }
+    try validate(head)
+    return head
+}
+
+fn decode_error(data: []u8, expected: ManifestError) -> bool {
+    let head = decode_head(data) catch |why| { return why == expected }
+    return false
+}
+
+fn encode_error(head: Head, dest: mut []u8, expected: ManifestError) -> bool {
+    encode_head(head, mut dest) catch |why| { return why == expected }
+    return false
+}
+
+test "round trip empty and nonempty fixed manifests" {
+    let empty = Head { end: 0, sequence: 0, log_hash: HASH_SEED }
+    mut bytes = [49]u8 { repeat 0xA7 }
+    try encode_head(empty, mut bytes)
+    assert_equal(bytes[48], 0xA7)
+    let decoded_empty = try decode_head(bytes[0..48])
+    assert_equal(decoded_empty.end, 0)
+    assert_equal(decoded_empty.sequence, 0)
+    assert_equal(decoded_empty.log_hash, HASH_SEED)
+    let head = Head { end: 80, sequence: 1, log_hash: 12345 }
+    try encode_head(head, mut bytes)
+    let decoded = try decode_head(bytes[0..48])
+    assert_equal(decoded.end, head.end)
+    assert_equal(decoded.sequence, head.sequence)
+    assert_equal(decoded.log_hash, head.log_hash)
+}
+
+test "reject invalid shape fields and checksum" {
+    mut bytes = [48]u8 { repeat 0 }
+    let valid = Head { end: 80, sequence: 1, log_hash: 9 }
+    try encode_head(valid, mut bytes)
+    assert(decode_error(bytes[0..47], ManifestError.ManifestInvalidLength))
+    bytes[0] = bytes[0] ^ 1
+    assert(decode_error(bytes, ManifestError.ManifestUnsupportedFormat))
+    try encode_head(valid, mut bytes)
+    bytes[32] = bytes[32] ^ 1
+    assert(decode_error(bytes, ManifestError.ManifestChecksumMismatch))
+}
+
+test "reject inconsistent empty and bounded nonempty heads before writing" {
+    mut bytes = [49]u8 { repeat 0xB6 }
+    assert(encode_error(Head { end: 1, sequence: 0, log_hash: HASH_SEED }, mut bytes, ManifestError.InvalidHead))
+    assert(encode_error(Head { end: 79, sequence: 1, log_hash: 1 }, mut bytes, ManifestError.InvalidHead))
+    assert(encode_error(Head { end: 104, sequence: 1, log_hash: 1 }, mut bytes[0..47], ManifestError.ManifestShortDestination))
+    assert(encode_error(Head { end: 80, sequence: 257, log_hash: 1 }, mut bytes, ManifestError.InvalidHead))
+    assert_equal(bytes[0], 0xB6)
+}

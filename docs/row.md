@@ -1,9 +1,8 @@
 # Row replay kernel
 
-The first Row executable answers a point query over a supplied range
-of committed frames. It has no write or acknowledgement operation. The
-caller supplies the range. File publication, durable recovery and
-checkpoints remain separate gates. The format is experimental.
+The [replay executable](../engine/row/main.crk) answers a point query
+over a caller-supplied range of committed frames. Separate file-backed
+writer and reader programs exercise publication and recovery. Checkpoints remain a separate gate. The format is experimental.
 
 ## Bounded state
 
@@ -61,13 +60,79 @@ version array, batch and frame scratch are bounded independently.
 The [reference model](../benchmarks/test_row.py) builds requests in Python
 and checks the complete process reply.
 
-## Durability gate
+## File-backed writer and reader
 
-Before acknowledging a write, stage all index changes, sync the complete
-log frame, publish a checksummed manifest with the committed range and
-checkpoint identity, then sync the parent directory. On uncertainty after
-replacement, stop writes and reopen to reconcile the batch identity.
-Recovery must reject damaged committed data and discard unpublished
-suffixes before extending the log. Retain prior generations until readers
-can no longer use them. Compare simulated failures and real process
-interruptions at each publication step against the same ordered model.
+Run each program in a dedicated local directory. Use a filesystem that
+supports exclusive creation, atomic replacement of a regular file and
+directory sync. All participants must respect the single-writer marker.
+No external process may edit the log or replace a committed file.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+for entry in reader writer; do
+  ../crank-column/crank build "engine/row/$entry.crk" --target native --release --memory-limit 1MiB -o "$out/$entry"
+done
+python3 benchmarks/test_row_store.py "$out/writer/program" "$out/reader/program"
+```
+
+The [writer](../engine/row/writer.crk) takes one complete frame on stdin.
+On success it prints the current sequence followed by LF. A byte-identical
+retry of any committed frame returns the current sequence without appending.
+A changed retry or out-of-order frame fails. The [reader](../engine/row/reader.crk)
+takes exactly two little-endian u64 words, key and snapshot. Its reply
+matches the replay executable. Neither program writes a partial query
+result on a validation error. An interrupted or missing acknowledgement
+requires retrying the exact original frame.
+
+1. Acquire `ROW.WRITER` exclusively and sync the directory. This sync also
+   resolves a previous uncertain manifest rename before a retry succeeds.
+2. On first use, sync the empty `ROW.WAL` and its name. Publish a manifest
+   for the empty generation. A missing manifest beside a nonempty log
+   is an error. A manifest always requires an existing log.
+3. Validate the manifest and replay the entire committed prefix into
+   private state. Verify order, bounds, frame checksums and the complete
+   prefix checksum. Check capacity and stage the new index before writing.
+4. Discard any unpublished suffix, append the complete frame, sync and
+   close the log. Replace `ROW.MANIFEST` through a synced temporary file
+   and sync the directory before returning the new sequence. An error
+   after rename may leave the new generation visible. Reopen to resolve it.
+
+The [manifest](../engine/row/manifest.crk) has six little-endian u64 words.
+They hold magic 0x314d4252, version 1, committed byte length, sequence,
+FNV-1a 64 of the committed prefix, then FNV-1a 64 of the first 40 bytes.
+Readers keep their opened manifest and use only that immutable prefix.
+An append can replace the name while an earlier reader is running.
+
+A killed writer or a failed cleanup can strand the marker. Never
+automatically delete a marker. Tests remove it only after the child has
+terminated in their own disposable directory. Interrupted replacements
+can leave temporary files. Cleanup and total disk usage need operational
+limits before long-lived deployments.
+
+## Recovery evidence and limits
+
+The [fault sweep](../benchmarks/test_row_crashes.py) wraps file writes,
+syncs and renames in a test build. It exercises errors, short writes,
+torn writes and process termination around publication. Each case
+reopens twice and retries the original frame. The first commit includes
+empty initialization. The next commit starts with acknowledged data.
+A [separate test](../benchmarks/test_row_store.py) pauses a reader after
+opening the manifest, publishes a deletion and verifies both snapshots.
+The [seeded schedule](../benchmarks/test_row_schedule.py) runs 33 batches
+with logical ticks, historical queries and uncertain replies. The
+[allocation test](../benchmarks/test_row_oom.py) repeats append, retry
+and lookup under a 16 KiB heap cap and checks the published files.
+The hosted workflow retains the trace and seeded schedule. These tests
+do not establish device behavior on power loss.
+
+Each invocation rebuilds the index from at most 20,480 committed bytes.
+The writer and file reader each reserve a log buffer of that size in
+addition to the fixed index, versions and scratch. They refuse a batch
+that exceeds capacity. No background reclamation runs.
+
+A future checkpoint must publish a fresh log and immutable checkpoint
+together. Define the oldest supported snapshot and the retry retention
+window before removing any history. Retain the exact batch bytes needed
+to resolve supported retries. Reclaim old generations only after their
+readers finish. Checkpoint failure must preserve every acknowledged batch.

@@ -170,7 +170,6 @@ class NativeRow(unittest.TestCase):
 
     def test_bad_frames_and_input_shapes(self):
         good1 = frame(1, 1, [(3, 5, False)])
-        good2 = frame(2, 2, [(3, 0, True)])
         malformed = [
             request([], 0, 0, committed_bytes=1),               # short declared stream
             request([], 0, 0) + b"\x00",                        # bytes beyond committed area
