@@ -2,14 +2,14 @@
 import "base:mem"
 import "core:host"
 import "core:io"
-import pax.{COLUMNS, PAGE_ROWS, PAGE_CELLS, CHUNK_ROWS, ScanError, scan_page}
+import pax.{COLUMNS, PAGE_ROWS, PAGE_CELLS, ScanError}
+import query.{ALL_COLUMNS, begin, consume}
 
 error RunError {
     include mem.Error,
     include io.Error,
     include ScanError,
     InvalidCount,
-    UnexpectedShape,
 }
 
 fn parse_rows(data: []u8) -> RunError!usize {
@@ -54,32 +54,20 @@ fn run(system: host.Host) -> RunError!void {
     let count = try read_rows(ref system.stdin)
     mut heap = system_allocator()
     mut page = try buffer.fill(mut heap, PAGE_CELLS, 0 as u64)
-    mut rows: usize = 0
-    mut chunks: usize = 0
-    mut pages: usize = 0
-    mut selected: usize = 0
-    mut total: u64 = 0
-    mut weighted: u64 = 0
-    while rows < count {
-        if rows % CHUNK_ROWS == 0 { chunks += 1 }
-        mut live = count - rows
+    mut state = try begin(COLUMNS, ALL_COLUMNS)
+    while state.rows < count {
+        mut live = count - state.rows
         if live > PAGE_ROWS { live = PAGE_ROWS }
-        generate(mut page, rows, live)
-        let stats = try scan_page(page, live)
-        if stats.rows != live or stats.columns != COLUMNS { fail RunError.UnexpectedShape }
-        rows += stats.rows
-        pages += 1
-        selected += stats.selected
-        total += stats.total
-        weighted += stats.weighted
+        generate(mut page, state.rows, live)
+        try consume(mut state, page, live)
     }
-    print(rows)
-    print(COLUMNS)
-    print(chunks)
-    print(pages)
-    print(selected)
-    print(total)
-    print(weighted)
+    print(state.rows)
+    print(state.columns)
+    print(state.chunks)
+    print(state.pages)
+    print(state.selected)
+    print(state.total)
+    print(state.weighted)
 }
 
 test "canonical count endpoints" {

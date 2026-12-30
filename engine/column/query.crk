@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module query
+import pax.{COLUMNS, PAGE_ROWS, CHUNK_ROWS, ScanError, page_width, scan_page}
+import zones.{filtered}
+
+pub const ALL_COLUMNS: usize = 65535
+
+pub type Summary {
+    private projection: usize
+    rows: usize
+    columns: usize
+    chunks: usize
+    pages: usize
+    selected: usize
+    total: u64
+    weighted: u64
+    key_reads: u64
+    value_reads: u64
+    skipped: u64
+}
+
+pub fn begin(columns: usize, projection: usize) -> ScanError!Summary {
+    if columns == 0 or columns > COLUMNS { fail ScanError.BadPage }
+    if projection != ALL_COLUMNS and projection >= columns { fail ScanError.BadColumn }
+    return Summary {
+        projection: projection,
+        rows: 0,
+        columns: columns,
+        chunks: 0,
+        pages: 0,
+        selected: 0,
+        total: 0,
+        weighted: 0,
+        key_reads: 0,
+        value_reads: 0,
+        skipped: 0,
+    }
+}
+
+// A short page ends the stream. Commit only after the scan and every
+// checked addition succeed, so the caller can retry with a corrected page.
+pub fn consume(state: mut Summary, page: []u64, rows: usize) -> ScanError!void {
+    if state.rows % PAGE_ROWS != 0 { fail ScanError.BadPage }
+    try consume_segment(mut state, page, rows)
+}
+
+// Physical pages restart at each segment. Logical chunks span segments.
+pub fn consume_segment(state: mut Summary, page: []u64, rows: usize) -> ScanError!void {
+    if rows == 0 { fail ScanError.BadPage }
+    let width = try page_width(page.len, rows)
+    if width != state.columns { fail ScanError.BadPage }
+
+    mut next = state
+    next.pages = int.checked_add(state.pages, 1) catch fail ScanError.Overflow
+    next.rows = int.checked_add(state.rows, rows) catch fail ScanError.Overflow
+    next.chunks = 1 + (next.rows - 1) / CHUNK_ROWS
+    next.key_reads = int.checked_add(state.key_reads, rows as u64) catch fail ScanError.Overflow
+
+    if state.projection == ALL_COLUMNS {
+        let stats = try scan_page(page, rows)
+        next.selected = int.checked_add(state.selected, stats.selected) catch fail ScanError.Overflow
+        next.total = int.checked_add(state.total, stats.total) catch fail ScanError.Overflow
+        next.weighted = int.checked_add(state.weighted, stats.weighted) catch fail ScanError.Overflow
+        let live = (rows * width) as u64
+        next.value_reads = int.checked_add(state.value_reads, live) catch fail ScanError.Overflow
+    } else {
+        let stats = try filtered(page, rows, state.projection, false)
+        next.selected = int.checked_add(state.selected, stats.selected) catch fail ScanError.Overflow
+        next.total = int.checked_add(state.total, stats.total) catch fail ScanError.Overflow
+        next.value_reads = int.checked_add(state.value_reads, stats.value_reads as u64) catch fail ScanError.Overflow
+        // Reads count by role. Skips count distinct live cells, so a second
+        // read of a selected key cannot reduce the number of skipped cells.
+        mut skipped = rows * (width - 1)
+        if state.projection != 0 { skipped -= stats.selected }
+        next.skipped = int.checked_add(state.skipped, skipped as u64) catch fail ScanError.Overflow
+    }
+    state = next
+}
+
+fn bad_query(columns: usize, projection: usize, expected: ScanError) -> bool {
+    let result = begin(columns, projection) catch |why| { return why == expected }
+    return false
+}
+
+fn rejected(state: mut Summary, page: []u64, rows: usize, expected: ScanError) -> bool {
+    let before = state
+    consume(mut state, page, rows) catch |why| {
+        assert_equal(state, before)
+        return why == expected
+    }
+    return false
+}
+
+test "shape, projection and final page checks preserve state" {
+    assert(bad_query(0, ALL_COLUMNS, ScanError.BadPage))
+    assert(bad_query(COLUMNS + 1, 0, ScanError.BadPage))
+    assert(bad_query(1, 1, ScanError.BadColumn))
+    assert(bad_query(COLUMNS, int.max_value(usize), ScanError.BadColumn))
+    let page = [512]u64 { repeat 1 }
+    mut state = try begin(2, ALL_COLUMNS)
+    assert_equal(state.rows, 0)
+    assert_equal(state.columns, 2)
+    assert(rejected(mut state, page[0..0], 0, ScanError.BadPage))
+    assert(rejected(mut state, page[0..256], 1, ScanError.BadPage))
+    assert(rejected(mut state, page, 257, ScanError.BadPage))
+    try consume(mut state, page, 1)
+    assert(rejected(mut state, page, 256, ScanError.BadPage))
+}
+
+test "checksum includes all live values and weights only selected rows" {
+    mut page = [512]u64 { repeat 1 }
+    mut state = try begin(2, ALL_COLUMNS)
+    try consume(mut state, page, 256)
+    page[0] = 256
+    try consume(mut state, page, 1)
+    assert_equal(state.pages, 2)
+    assert_equal(state.chunks, 1)
+    assert_equal(state.rows, 257)
+    assert_equal(state.selected, 256)
+    assert_equal(state.total, 769)
+    assert_equal(state.weighted, 768)
+    assert_equal(state.key_reads, 257)
+    assert_equal(state.value_reads, 514)
+    assert_equal(state.skipped, 0)
+}
+
+test "key and value projections count distinct skipped cells" {
+    mut page = [768]u64 { repeat int.max_value(u64) }
+    page[0] = 7
+    page[512] = 99
+    mut keys = try begin(3, 0)
+    try consume(mut keys, page, 2)
+    assert_equal(keys.total, 7)
+    assert_equal(keys.selected, 1)
+    assert_equal(keys.key_reads, 2)
+    assert_equal(keys.value_reads, 1)
+    assert_equal(keys.skipped, 4)
+    mut projected = try begin(3, 2)
+    try consume(mut projected, page, 2)
+    assert_equal(projected.total, 99)
+    assert_equal(projected.weighted, 0)
+    assert_equal(projected.selected, 1)
+    assert_equal(projected.key_reads, 2)
+    assert_equal(projected.value_reads, 1)
+    assert_equal(projected.skipped, 3)
+}
+
+test "cross-page projection overflow permits retry" {
+    mut state = try begin(2, 1)
+    mut page = [512]u64 { repeat 0 }
+    page[256] = int.max_value(u64)
+    try consume(mut state, page, 256)
+    page[256] = 1
+    assert(rejected(mut state, page, 1, ScanError.Overflow))
+    page[256] = 0
+    try consume(mut state, page, 1)
+    assert_equal(state.total, int.max_value(u64))
+    assert_equal(state.selected, 257)
+}
+
+test "weighted sum can overflow across pages while total fits" {
+    mut state = try begin(2, ALL_COLUMNS)
+    mut page = [512]u64 { repeat 0 }
+    page[256] = int.max_value(u64) / 2
+    try consume(mut state, page, 256)
+    page[256] = 1
+    assert(rejected(mut state, page, 1, ScanError.Overflow))
+}
+
+test "logical chunks span short physical segments" {
+    let page = [256]u64 { repeat 1 }
+    mut state = try begin(1, 0)
+    try consume_segment(mut state, page, 1)
+    try consume_segment(mut state, page, 2)
+    assert_equal(state.rows, 3)
+    assert_equal(state.chunks, 1)
+    assert_equal(state.pages, 2)
+    assert_equal(state.total, 3)
+}

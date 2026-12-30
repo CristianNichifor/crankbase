@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "base:mem"
+import "core:binary"
+import "core:host"
+import "core:io"
+import pax.{PAGE_ROWS, ScanError}
+import query.{begin, consume}
+import report.{report}
+
+error InputError {
+    include ScanError,
+    include mem.Error,
+    include io.Error,
+    include binary.Error,
+    InvalidHeader,
+    ShortInput,
+    TrailingInput,
+}
+
+fn fill_bytes(input: ref host.Stream, dest: mut []u8) -> InputError!void {
+    mut at: usize = 0
+    while at < dest.len {
+        let n = try io.read(ref input, mut dest[at..])
+        if n == 0 { fail InputError.ShortInput }
+        at += n
+    }
+}
+
+// Decode one bounded block at a time. No alignment or host byte order
+// assumptions cross the stream boundary.
+fn read_page(input: ref host.Stream, page: mut []u64) -> InputError!void {
+    mut block = [4096]u8 { repeat 0 }
+    mut offset: usize = 0
+    while offset < page.len {
+        mut cells = page.len - offset
+        if cells > block.len / 8 { cells = block.len / 8 }
+        try fill_bytes(ref input, mut block[0..cells * 8])
+        for i in 0..cells {
+            page[offset + i] = try binary.read_u64(block, i * 8, binary.Endian.Little)
+        }
+        offset += cells
+    }
+}
+
+fn run(input: ref host.Stream) -> InputError!void {
+    mut header = [12]u8 { repeat 0 }
+    try fill_bytes(ref input, mut header)
+    if header[0] != 'C' or header[1] != 'B' or header[2] != 'Q' or header[3] != '1' {
+        fail InputError.InvalidHeader
+    }
+    let count = try binary.read_u32(header, 4, binary.Endian.Little)
+    if count == 0 or count > 100000000 { fail InputError.InvalidHeader }
+    let width = try binary.read_u16(header, 8, binary.Endian.Little)
+    let projection = try binary.read_u16(header, 10, binary.Endian.Little)
+    let mode = projection as usize
+    mut state = try begin(width as usize, mode)
+    mut heap = system_allocator()
+    mut page = try buffer.fill(mut heap, state.columns * PAGE_ROWS, 0 as u64)
+    while state.rows < count as usize {
+        mut live = (count as usize) - state.rows
+        if live > PAGE_ROWS { live = PAGE_ROWS }
+        try read_page(ref input, mut page)
+        try consume(mut state, page, live)
+    }
+    mut extra = [1]u8 { 0 }
+    if try io.read(ref input, mut extra) != 0 { fail InputError.TrailingInput }
+    report(state, mode)
+}
+
+fn main(system: host.Host) -> i32 {
+    run(ref system.stdin) catch { return 1 }
+    return 0
+}

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:dir"
+import "core:host"
+import "core:io"
+import store.{read_snapshot}
+import report.{report}
+
+fn main(system: host.Host) -> i32 {
+    // One little-endian u16 projection and EOF.
+    mut request = [3]u8 { repeat 0 }
+    mut used: usize = 0
+    while used < request.len {
+        let n = io.read(ref system.stdin, mut request[used..]) catch { return 1 }
+        if n == 0 { break }
+        used += n
+    }
+    if used != 2 { return 1 }
+    let mode = (request[0] as usize) + (request[1] as usize) * 256
+    let folder = dir.read_only(ref system.files) catch { return 1 }
+    defer dir.discard(move folder)
+    let result = read_snapshot(ref folder, mode) catch { return 1 }
+    report(result, mode)
+    return 0
+}

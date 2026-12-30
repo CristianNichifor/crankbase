@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module encode
+import "base:mem"
+import "core:binary"
+import "core:fs"
+import "core:host"
+import "core:io"
+import layout.{HEADER_BYTES, LayoutError, Segment, check_header, mix}
+import pax.{PAGE_ROWS, ScanError}
+import transpose.{transpose}
+
+pub error EncodeError {
+    include mem.Error,
+    include io.ExactReadError,
+    include fs.Error,
+    include LayoutError,
+    include ScanError,
+    TrailingRows = "unexpected bytes after batch",
+    RetryMismatch = "batch differs from the published segment",
+}
+
+const BLOCK_BYTES: usize = 4096
+
+// Validate the exact bytes with the reader's format checks before using
+// dimensions for allocation or committing any bytes to the new file.
+fn make_header(dest: mut []u8, width: usize, entry: Segment) -> EncodeError!u64 {
+    let words = [10]u64 {
+        0x31534243, 1, 1, 1, 1, 0, width as u64,
+        entry.batch_id, entry.segment_id, entry.rows as u64,
+    }
+    for i in 0..words.len {
+        let end = try binary.write_u64(mut dest, i * 8, words[i], binary.Endian.Little)
+    }
+    return try check_header(dest, width, entry)
+}
+
+fn read_rows(input: ref host.Stream, values: mut []u64) -> EncodeError!void {
+    mut block = [BLOCK_BYTES]u8 { repeat 0 }
+    mut offset: usize = 0
+    while offset < values.len {
+        mut cells = values.len - offset
+        if cells > block.len / 8 { cells = block.len / 8 }
+        mut received: usize = 0
+        try io.read_exact(ref input, mut block[0..cells * 8], mut received)
+        for i in 0..cells {
+            values[offset + i] = try binary.read_u64(block, i * 8, binary.Endian.Little)
+        }
+        offset += cells
+    }
+}
+
+fn prepare(values: []u64, rows: usize, width: usize, page: mut []u64) -> EncodeError!void {
+    try transpose(values, rows, width, mut page)
+    // Transpose preserves dead lanes, which may contain a previous page.
+    if rows < PAGE_ROWS {
+        for column in 0..width {
+            let start = column * PAGE_ROWS
+            for lane in rows..PAGE_ROWS { page[start + lane] = 0 }
+        }
+    }
+}
+
+fn emit(file: mut host.FileAccess, data: []u8, retry: bool) -> EncodeError!void {
+    if retry {
+        mut actual = [BLOCK_BYTES]u8 { repeat 0 }
+        try fs.read_exact(mut file, mut actual[0..data.len])
+        if actual[0..data.len] != data { fail EncodeError.RetryMismatch }
+    } else {
+        try fs.write(mut file, data)
+    }
+}
+
+fn pack(values: []u64, dest: mut []u8, seed: u64) -> EncodeError!u64 {
+    mut hash = seed
+    for i in 0..values.len {
+        let end = try binary.write_u64(mut dest, i * 8, values[i], binary.Endian.Little)
+        hash = mix(hash, values[i])
+    }
+    return hash
+}
+
+fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64) -> EncodeError!u64 {
+    mut block = [BLOCK_BYTES]u8 { repeat 0 }
+    mut hash = seed
+    mut offset: usize = 0
+    while offset < page.len {
+        mut cells = page.len - offset
+        if cells > block.len / 8 { cells = block.len / 8 }
+        hash = try pack(page[offset..offset + cells], mut block, hash)
+        try emit(mut file, block[0..cells * 8], retry)
+        offset += cells
+    }
+    return hash
+}
+
+// The caller starts at file offset zero. Fresh writes target an unpublished
+// file. Retries require only read access and compare every serialized byte.
+pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize, entry: Segment, retry: bool) -> EncodeError!u64 {
+    mut header = [HEADER_BYTES]u8 { repeat 0 }
+    mut hash = try make_header(mut header, width, entry)
+    mut heap = system_allocator()
+    mut values = try buffer.fill(mut heap, width * PAGE_ROWS, 0 as u64)
+    mut page = try buffer.fill(mut heap, width * PAGE_ROWS, 0 as u64)
+    try emit(mut file, header, retry)
+    mut remaining = entry.rows
+    while remaining > 0 {
+        mut rows = remaining
+        if rows > PAGE_ROWS { rows = PAGE_ROWS }
+        let cells = rows * width
+        try read_rows(ref input, mut values[0..cells])
+        try prepare(values[0..cells], rows, width, mut page)
+        hash = try emit_page(mut file, page, retry, hash)
+        remaining -= rows
+    }
+    mut extra = [1]u8 { 0 }
+    if try io.read(ref input, mut extra) != 0 { fail EncodeError.TrailingRows }
+    if retry {
+        if try fs.read(mut file, mut extra) != 0 { fail EncodeError.RetryMismatch }
+        if hash != entry.checksum { fail EncodeError.RetryMismatch }
+    }
+    return hash
+}
+
+test "header matches the reader checksum and little endian magic" {
+    let entry = Segment { batch_id: 2, segment_id: 1, rows: 65536, checksum: 0 }
+    mut header = [HEADER_BYTES]u8 { repeat 0 }
+    assert_equal(try make_header(mut header, 1500, entry), 0x67382269f6555f09)
+    assert(header[0..4] == "CBS1")
+}
+
+test "reused page clears every dead lane after transposition" {
+    let values = [4]u64 { 7, 42, 8, int.max_value(u64) }
+    mut page = [512]u64 { repeat 987 }
+    try prepare(values, 2, 2, mut page)
+    assert_equal(page[0], 7)
+    assert_equal(page[1], 8)
+    assert_equal(page[256], 42)
+    assert_equal(page[257], int.max_value(u64))
+    for i in 2..256 {
+        assert_equal(page[i], 0)
+        assert_equal(page[i + 256], 0)
+    }
+}
+
+test "word checksum includes zeros across block boundaries" {
+    let values = [3]u64 { 0x0102030405060708, 0, int.max_value(u64) }
+    mut data = [24]u8 { repeat 88 }
+    let h = try pack(values[0..1], mut data[0..8], 7)
+    let final = try pack(values[1..], mut data[8..], h)
+    assert_equal(final, mix(mix(mix(7, values[0]), 0), values[2]))
+    assert_equal(data[0], 8)
+    assert_equal(data[7], 1)
+    for i in 8..16 { assert_equal(data[i], 0) }
+    for i in 16..24 { assert_equal(data[i], 255) }
+}

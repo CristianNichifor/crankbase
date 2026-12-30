@@ -3,7 +3,7 @@ name: Column
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       profile:
@@ -12,11 +12,26 @@ on:
         options: [chunk, full]
         default: chunk
 
+# One shared PR slot across branches. Push and manual runs have separate groups.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && 'crankbase-pr' || github.run_id }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: python3 tools/check_licenses.py
   verify:
+    needs: check
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -92,6 +107,31 @@ jobs:
           test "$(nm -g --defined-only "$RUNNER_TEMP/pack/module.o" | awk '/ T cb_/ {print $3}')" = cb_transpose
       - name: Compare native page exports with seeded rows
         run: python3 benchmarks/test_pages.py "$RUNNER_TEMP/freestanding" "$RUNNER_TEMP/pack"
+      - name: Check prebuilt input and measure separate stages
+        run: |
+          out="$RUNNER_TEMP/query"
+          ../crank-lang/crank build engine/column/prebuilt.crk --target native --release --memory-limit 3072000 -o "$out"
+          python3 benchmarks/test_query.py "$out/program"
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$RUNNER_TEMP" benchmarks/stages.c \
+            "$RUNNER_TEMP/freestanding/module.so" "$RUNNER_TEMP/pack/module.so" -o "$out/stages"
+          "$out/stages" > "$out/stages.csv"
+          test "$(wc -l < "$out/stages.csv")" -eq 13
+      - name: Reopen immutable snapshots and reject corrupt files
+        run: |
+          out="$RUNNER_TEMP/reader"
+          ../crank-lang/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out"
+          python3 benchmarks/test_store.py "$out/program"
+      - name: Publish batches and exercise crash recovery
+        run: |
+          out="$RUNNER_TEMP/loader"
+          reader="$RUNNER_TEMP/reader/program"
+          ../crank-lang/crank build engine/column/loader.crk --target native --release --memory-limit 8MiB -o "$out"
+          python3 benchmarks/test_loader.py "$out/program" "$reader"
+          clang -std=gnu11 -O1 "$out/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
+          python3 benchmarks/test_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
+          ../crank-lang/crank build engine/column/loader.crk --target native --memory-limit 4MiB -o "$out/limited"
+          python3 benchmarks/check_oom.py "$out/program" "$out/limited/program" "$reader"
       - name: Check both vector builds and sample the hosted kernel
         run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
       - name: Check RLE encodings and time verified decodes
@@ -115,11 +155,18 @@ jobs:
         run: |
           python3 benchmarks/column.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" > "$RUNNER_TEMP/evidence.json"
           python3 -m json.tool "$RUNNER_TEMP/evidence.json"
+      - name: Replay the persisted Column MVP across a logical chunk
+        run: |
+          python3 benchmarks/mvp.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile chunk > "$RUNNER_TEMP/mvp.json"
+          python3 -m json.tool "$RUNNER_TEMP/mvp.json"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
+            ${{ runner.temp }}/mvp.json
+            ${{ runner.temp }}/query/stages.csv
+            ${{ runner.temp }}/loader/recovery.txt
             ${{ runner.temp }}/vector/host.txt
             ${{ runner.temp }}/vector/disassembly.txt
             ${{ runner.temp }}/vector/samples.csv

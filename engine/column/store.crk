@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module store
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import layout.{HEADER_BYTES, MANIFEST_BYTES, MAX_SEGMENTS, LayoutError, Manifest, Segment, check_header, mix, parse_manifest}
+import pax.{PAGE_ROWS, ScanError}
+import query.{Summary, begin, consume_segment}
+
+pub error StoreError {
+    include fs.Error,
+    include path.Error,
+    include LayoutError,
+    include ScanError,
+    WrongFileLength,
+    NonzeroPadding,
+    SegmentMismatch,
+}
+
+pub fn segment_name(id: u64) -> [17]u8 {
+    let digits = view("0123456789abcdef")
+    mut name = [17]u8 { repeat 's' }
+    mut rest = id
+    for i in 0..16 {
+        name[16 - i] = digits[(rest % 16) as usize]
+        rest /= 16
+    }
+    return name
+}
+
+fn require_end(file: mut host.FileAccess) -> StoreError!void {
+    mut extra = [1]u8 { 0 }
+    if try fs.read(mut file, mut extra) != 0 { fail StoreError.WrongFileLength }
+}
+
+// Keep the opened manifest until its entire contents have been read. A
+// concurrent rename can publish a new snapshot without changing this one.
+pub fn read_manifest(folder: ref host.DirectoryAccess, entries: mut []Segment) -> StoreError!Manifest {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "MANIFEST")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    let length = try fs.size(ref file)
+    if length > MANIFEST_BYTES as u64 { fail StoreError.WrongFileLength }
+    mut data = try buffer.fill(mut heap, length as usize, 0 as u8)
+    try fs.read_exact(mut file, mut data)
+    try require_end(mut file)
+    return try parse_manifest(data, mut entries)
+}
+
+fn read_page(file: mut host.FileAccess, page: mut []u64, rows: usize, seed: u64) -> StoreError!u64 {
+    mut block = [4096]u8 { repeat 0 }
+    mut hash = seed
+    mut offset: usize = 0
+    while offset < page.len {
+        mut cells = page.len - offset
+        if cells > block.len / 8 { cells = block.len / 8 }
+        try fs.read_exact(mut file, mut block[0..cells * 8])
+        for i in 0..cells {
+            let word = try binary.read_u64(block, i * 8, binary.Endian.Little)
+            if (offset + i) % PAGE_ROWS >= rows and word != 0 { fail StoreError.NonzeroPadding }
+            page[offset + i] = word
+            hash = mix(hash, word)
+        }
+        offset += cells
+    }
+    return hash
+}
+
+fn read_segment(folder: ref host.DirectoryAccess, entry: Segment, page: mut []u64, state: mut Summary) -> StoreError!void {
+    mut heap = system_allocator()
+    let bytes = segment_name(entry.segment_id)
+    let name = try path.parse(mut heap, bytes)
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    let pages = 1 + (entry.rows - 1) / PAGE_ROWS
+    let expected = (HEADER_BYTES as u64) + (pages as u64) * (page.len as u64) * 8
+    if try fs.size(ref file) != expected { fail StoreError.WrongFileLength }
+    mut header = [HEADER_BYTES]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut header)
+    mut hash = try check_header(header, state.columns, entry)
+    mut left = entry.rows
+    while left > 0 {
+        mut live = left
+        if live > PAGE_ROWS { live = PAGE_ROWS }
+        hash = try read_page(mut file, mut page, live, hash)
+        try consume_segment(mut state, page, live)
+        left -= live
+    }
+    try require_end(mut file)
+    if hash != entry.checksum { fail StoreError.SegmentMismatch }
+}
+
+// Keep partial results local until every segment, including unprojected
+// columns and padding, has passed validation.
+pub fn read_snapshot(folder: ref host.DirectoryAccess, projection: usize) -> StoreError!Summary {
+    let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX_SEGMENTS]Segment { repeat blank }
+    let manifest = try read_manifest(ref folder, mut entries)
+    mut state = try begin(manifest.width, projection)
+    mut heap = system_allocator()
+    mut page = try buffer.fill(mut heap, manifest.width * PAGE_ROWS, 0 as u64)
+    for i in 0..manifest.count {
+        try read_segment(ref folder, entries[i], mut page, mut state)
+    }
+    return state
+}
+
+test "segment names are fixed width and lowercase" {
+    let first = segment_name(1)
+    let last = segment_name(int.max_value(u64))
+    assert(view(first) == "s0000000000000001")
+    assert(view(last) == "sffffffffffffffff")
+}

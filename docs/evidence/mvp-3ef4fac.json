@@ -1,0 +1,274 @@
+{
+  "profile": "chunk",
+  "engine": {
+    "commit": "3ef4face90edd807e7e9c8d4a7269504350c765b",
+    "dirty": false
+  },
+  "compiler": {
+    "commit": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+    "dirty": false
+  },
+  "host": {
+    "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "features": "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid extd_apicid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy svm cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw topoext vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves user_shstk avx512_bf16 clzero xsaveerptr rdpru arat npt nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold v_vmsave_vmload avx512vbmi umip avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid fsrm",
+    "filesystem": "ext2/ext3",
+    "python": "3.14.0",
+    "clang": "Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+    "engine_threads": 1,
+    "cache": "uncontrolled, no eviction between stages"
+  },
+  "samples": [
+    {
+      "stage": "generate",
+      "elapsed_ns": 784211282,
+      "peak_rss_kib": 39268,
+      "fs_inputs": 0,
+      "fs_outputs": 1536032,
+      "stdout": ""
+    },
+    {
+      "stage": "load",
+      "elapsed_ns": 5031333969,
+      "peak_rss_kib": 7716,
+      "fs_inputs": 0,
+      "fs_outputs": 1536016,
+      "stdout": "1\n"
+    },
+    {
+      "stage": "reopen_65536_checksum",
+      "elapsed_ns": 436272197,
+      "peak_rss_kib": 4652,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65536\n1500\n1\n256\n16384\n50282496000\n9402827816960\n"
+    },
+    {
+      "stage": "reopen_65536_projection_0",
+      "elapsed_ns": 410632839,
+      "peak_rss_kib": 4592,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65536\n16384\n2088960\n65536\n16384\n98238464\n"
+    },
+    {
+      "stage": "reopen_65536_projection_1",
+      "elapsed_ns": 388281884,
+      "peak_rss_kib": 4636,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65536\n16384\n2596864\n65536\n16384\n98222080\n"
+    },
+    {
+      "stage": "reopen_65536_projection_1499",
+      "elapsed_ns": 387318475,
+      "peak_rss_kib": 4576,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65536\n16384\n8462336\n65536\n16384\n98222080\n"
+    },
+    {
+      "stage": "append_discard_ack",
+      "elapsed_ns": 412759050,
+      "peak_rss_kib": 7616,
+      "fs_inputs": 0,
+      "fs_outputs": 6016,
+      "stdout": null
+    },
+    {
+      "stage": "before_retry_65537_checksum",
+      "elapsed_ns": 427144214,
+      "peak_rss_kib": 4600,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n1500\n2\n257\n16385\n50283259050\n9403402473070\n"
+    },
+    {
+      "stage": "before_retry_65537_projection_0",
+      "elapsed_ns": 408561038,
+      "peak_rss_kib": 4600,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n2088967\n65537\n16385\n98239963\n"
+    },
+    {
+      "stage": "before_retry_65537_projection_1",
+      "elapsed_ns": 361992118,
+      "peak_rss_kib": 4644,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n2596902\n65537\n16385\n98223578\n"
+    },
+    {
+      "stage": "before_retry_65537_projection_1499",
+      "elapsed_ns": 366201216,
+      "peak_rss_kib": 4600,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n8462732\n65537\n16385\n98223578\n"
+    },
+    {
+      "stage": "retry_append",
+      "elapsed_ns": 402330382,
+      "peak_rss_kib": 7572,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "2\n"
+    },
+    {
+      "stage": "after_retry_65537_checksum",
+      "elapsed_ns": 428432121,
+      "peak_rss_kib": 4600,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n1500\n2\n257\n16385\n50283259050\n9403402473070\n"
+    },
+    {
+      "stage": "after_retry_65537_projection_0",
+      "elapsed_ns": 359053771,
+      "peak_rss_kib": 4660,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n2088967\n65537\n16385\n98239963\n"
+    },
+    {
+      "stage": "after_retry_65537_projection_1",
+      "elapsed_ns": 372263163,
+      "peak_rss_kib": 4652,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n2596902\n65537\n16385\n98223578\n"
+    },
+    {
+      "stage": "after_retry_65537_projection_1499",
+      "elapsed_ns": 388275835,
+      "peak_rss_kib": 4600,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n8462732\n65537\n16385\n98223578\n"
+    },
+    {
+      "stage": "excluded_load",
+      "elapsed_ns": 32782988,
+      "peak_rss_kib": 7688,
+      "fs_inputs": 0,
+      "fs_outputs": 6016,
+      "stdout": "1\n"
+    },
+    {
+      "stage": "excluded_projection_0",
+      "elapsed_ns": 4718298,
+      "peak_rss_kib": 4600,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "256\n0\n0\n256\n0\n383744\n"
+    },
+    {
+      "stage": "excluded_projection_1",
+      "elapsed_ns": 4443754,
+      "peak_rss_kib": 4648,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "256\n0\n0\n256\n0\n383744\n"
+    },
+    {
+      "stage": "excluded_projection_1499",
+      "elapsed_ns": 4340361,
+      "peak_rss_kib": 4660,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "256\n0\n0\n256\n0\n383744\n"
+    }
+  ],
+  "dataset": {
+    "seed": 7,
+    "formula": "(17*r + 31*c + 7) % 1024",
+    "columns": 1500,
+    "batch_rows": [
+      65536,
+      1
+    ],
+    "batch_ids": [
+      1,
+      2
+    ],
+    "logical_bytes": 786444000
+  },
+  "scope": "Wall time includes GNU time, process startup and exit. Generation writes input files. Load and append include validation, publication and sync. Each read includes reopen, snapshot verification, query and output.",
+  "unmeasured": [
+    "instructions",
+    "stack peak",
+    "device I/O",
+    "isolated sync latency"
+  ],
+  "builds": {
+    "loader": {
+      "flags": [
+        "--target",
+        "native",
+        "--release",
+        "--memory-limit",
+        "8MiB"
+      ],
+      "build_ns": 2426979921,
+      "bytes": 113104,
+      "sha256": "8e405077a3c86196a6806d821586a298d69f2122df88b32e2bf912ec4b0380eb"
+    },
+    "reader": {
+      "flags": [
+        "--target",
+        "native",
+        "--release",
+        "--memory-limit",
+        "4MiB"
+      ],
+      "build_ns": 2074397505,
+      "bytes": 70896,
+      "sha256": "9bac122c3be81c75d0ffcee1b479a1197d730550b7749d816a8f7c9a7323955a"
+    }
+  },
+  "input_bytes": 786444040,
+  "pinned_reader": {
+    "flags": [
+      "-std=gnu11",
+      "-O3",
+      "-Wl,--wrap=read",
+      "-lm"
+    ],
+    "generation": 1,
+    "verified_rows_after_append": 65536,
+    "stdout": "65536\n1500\n1\n256\n16384\n50282496000\n9402827816960\n"
+  },
+  "snapshots": {
+    "load": {
+      "generation": 1,
+      "manifest_sha256": "2dbadfc8ef6a63bf39e68a6afc4083ae6ecf73daa3affa94678a3b894ad3cd79",
+      "files": {
+        "MANIFEST": 104,
+        "s0000000000000001": 786432080
+      },
+      "snapshot_bytes": 786432184
+    },
+    "append": {
+      "generation": 2,
+      "manifest_sha256": "0b02b1e57ae71ddc25374ea23c90ea1881c412358ca5952dd04a856a497d71aa",
+      "files": {
+        "MANIFEST": 136,
+        "s0000000000000001": 786432080,
+        "s0000000000000002": 3072080
+      },
+      "snapshot_bytes": 789504296
+    },
+    "retry": {
+      "generation": 2,
+      "manifest_sha256": "0b02b1e57ae71ddc25374ea23c90ea1881c412358ca5952dd04a856a497d71aa",
+      "files": {
+        "MANIFEST": 136,
+        "s0000000000000001": 786432080,
+        "s0000000000000002": 3072080
+      },
+      "snapshot_bytes": 789504296
+    }
+  }
+}

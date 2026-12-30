@@ -4,8 +4,10 @@ An experimental database written in [Crank](https://github.com/CristianNichifor/
 The first question is how much work a scan can skip when only a few columns
 of a wide table matter.
 
-**Status** · Experimental [scalar Column scan](docs/column.md). No persistent storage, stable file format
-or published performance results yet.
+**Status** · Experimental Column MVP on Linux. Load a batch, reopen a
+snapshot and verify its projected sums. The file format is experimental.
+
+[Run the benchmark](docs/mvp.md) · [Storage and recovery](docs/storage.md)
 
 ## One kernel, three native profiles
 
@@ -19,7 +21,7 @@ The profiles share schema, predicate and aggregate logic. Separate entry points
 keep storage choices outside the scan loop. Each profile must demonstrate its
 cost in generated code and measurements.
 
-[Read the implementation plan](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
+[Column MVP roadmap and exit tests](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
 
 ## Licensing
 
