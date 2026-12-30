@@ -74,7 +74,7 @@ jobs:
           python3 tools/check_zone_borrows.py ../crank-lang/crank
       - name: Build freestanding exports and record object sizes
         run: |
-          for entry in freestanding pack; do
+          for entry in freestanding pack rle; do
             src="engine/column/$entry.crk"
             out="$RUNNER_TEMP/$entry"
             ../crank-lang/crank build "$src" --profile freestanding --target native --release -o "$out"
@@ -94,6 +94,14 @@ jobs:
         run: python3 benchmarks/test_pages.py "$RUNNER_TEMP/freestanding" "$RUNNER_TEMP/pack"
       - name: Check both vector builds and sample the hosted kernel
         run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
+      - name: Check RLE encodings and time verified decodes
+        run: |
+          out="$RUNNER_TEMP/rle"
+          python3 benchmarks/test_rle.py "$out" > "$out/sizes.json"
+          python3 -m json.tool "$out/sizes.json"
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/rle.c "$out/module.so" -o "$out/trial"
+          "$out/trial" > "$out/decode.csv"
+          test "$(wc -l < "$out/decode.csv")" -eq 61
       - name: Sanitize the hosted scan across a page boundary
         run: |
           out="$RUNNER_TEMP/sanitize"
@@ -115,5 +123,7 @@ jobs:
             ${{ runner.temp }}/vector/host.txt
             ${{ runner.temp }}/vector/disassembly.txt
             ${{ runner.temp }}/vector/samples.csv
+            ${{ runner.temp }}/rle/sizes.json
+            ${{ runner.temp }}/rle/decode.csv
           if-no-files-found: error
           retention-days: 14

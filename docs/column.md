@@ -150,3 +150,50 @@ deterministic permutation of the lane indices. Each variant warms up for
 page stays warm. The report includes host and build information. Runner
 contention and CPU frequency are uncontrolled. Elapsed time is descriptive,
 with no pass threshold. Instruction counts remain unmeasured.
+
+## Run-length trial
+
+The [single-column codec](../engine/column/rle.crk) operates on 1–256 live
+u64 cells with separate caller-owned input and output buffers. This is a
+temporary in-memory experiment. Encoded lengths count words including a
+leading tag. Tag 1 carries plain values. Tag 2 carries maximal pairs of run
+length and value. The encoder uses tag 2 only if twice the number of runs
+is strictly less than the row count. The required output capacity is the
+input length plus one word, at most 2,056 bytes.
+
+The decoder takes the live count from the destination length. It accepts
+plain input even for repeated values. For runs it validates the complete
+shape, rejects zero or excessive counts, checks that adjacent values differ
+and requires an exact total before writing. Unknown tags fail. Padding is
+outside the slices. No code path accepts external files.
+
+CI checks the native exports against [a Python model](../benchmarks/test_rle.py)
+and records sizes including the tag. A separate [warm decode trial](../benchmarks/rle.c)
+compares tagged plain input with the encoder's choice for constant, clustered,
+skewed, alternating and pseudorandom columns. Each sample covers 10,000 calls
+after a 100-call warmup. Six pairs alternate order. The driver validates every
+sample's final output outside the timed interval. Encoding and page generation
+are excluded. When the encoder chooses plain, both sides exercise the same
+layout. No codec is enabled in the reader.
+
+## Trial decision at a811332
+
+Keep the scalar filter. On [hosted run 52767707981](https://github.com/CristianNichifor/crankbase/actions/runs/52767707981)
+the two-lane loop contained an x86 `paddq` and took longer in all 60 pairs.
+The table reports the median of six paired vector/scalar elapsed-time ratios
+per condition, computed from the [120 raw samples](evidence/vector-a811332.csv).
+A ratio above one means the vector variant took longer.
+
+| Live rows | Cutoff 0 | 64 | 128 | 192 | 256 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 255 | 5.053 | 3.453 | 3.357 | 2.604 | 2.751 |
+| 256 | 5.089 | 3.424 | 3.373 | 2.655 | 2.767 |
+
+The runner reported an Intel Xeon 6975P-C, Linux 7.0.0-1018-aws x86_64,
+Clang 22.1.8 and compiler `6057e1315eb661cef838f783994c6f9b3f2bf5d3`.
+Both functions came from the same shared object built with
+`--target native --release --native-simd --native-artifact shared`.
+The two-column input used 4,096 bytes. The sample range across all pairs
+was 2.579–5.456. This single hosted experiment does not isolate the cost of
+mask extraction, checked arithmetic or extra loads. It gives no reason to
+expand vector width or change the reader.
