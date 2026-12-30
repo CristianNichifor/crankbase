@@ -93,3 +93,10 @@ torn writes, failed operations and process kills around writes, syncs and rename
 again. A separate [heap limit test](../benchmarks/check_oom.py) checks that a
 failed wide append preserves the preceding snapshot. These tests do not simulate
 power loss or establish durability on other filesystems.
+
+**Operational limits.** A missing manifest is treated as an uninitialized
+store so an interrupted first publication can be retried. Never run the
+loader against a previously published directory whose manifest has gone
+missing. Investigate the damage before any writes. A failed unlink of the
+writer marker can also leave it behind after a successful publication.
+The same exclusive recovery procedure applies.
