@@ -17,9 +17,11 @@ The [CrankScope reference workload](https://github.com/CristianNichifor/crank-la
 includes page generation. Its elapsed time cannot establish database throughput.
 Report kernel timings and storage I/O separately.
 
-Next, transpose row input into pages in bounded tiles. Verify each cell and
-check that padding stays untouched. Then add verified zone maps, compare
-128-bit SIMD with scalar scans and measure codecs individually. Bulk ingest
+[The page builder](column.md#building-pages) transposes bounded tiles and
+preserves unused lanes. Next, add verified zone maps. Restrict skipping to
+queries where an excluded page cannot contribute to any requested result.
+The all-cell checksum always needs every live cell. Compare 128-bit SIMD
+with scalar scans and measure codecs individually. Bulk ingest
 belongs in a separate writer. Sync immutable segments and their directory
 entries before atomic manifest replacement, sync the directory again before
 acknowledgement and test crash recovery at every boundary.

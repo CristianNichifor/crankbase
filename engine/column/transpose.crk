@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module transpose
+import pax.{COLUMNS, PAGE_ROWS, ScanError}
+
+// Each tile visits up to eight 8-cell input runs and writes up to eight columns.
+// The tile size is an experimental choice. No scratch page is required.
+const TILE: usize = 8
+
+fn tile_end(start: usize, limit: usize) -> usize {
+    if limit - start < TILE { return limit }
+    return start + TILE
+}
+
+// Validate both buffers before writing. There is no padding in the row
+// input. The output retains its full column stride even on a short page.
+pub fn transpose(input: []u64, rows: usize, columns: usize, page: mut []u64) -> ScanError!void {
+    if rows == 0 and columns == 0 and input.len == 0 and page.len == 0 { return }
+    if rows == 0 or rows > PAGE_ROWS or columns == 0 or columns > COLUMNS {
+        fail ScanError.BadPage
+    }
+    if input.len != rows * columns or page.len != PAGE_ROWS * columns {
+        fail ScanError.BadPage
+    }
+
+    mut top: usize = 0
+    while top < rows {
+        let bottom = tile_end(top, rows)
+        mut left: usize = 0
+        while left < columns {
+            let right = tile_end(left, columns)
+            for row in top..bottom {
+                let base = row * columns
+                for col in left..right {
+                    page[col * PAGE_ROWS + row] = input[base + col]
+                }
+            }
+            left = right
+        }
+        top = bottom
+    }
+}
+
+fn rejected(input: []u64, rows: usize, columns: usize, page: mut []u64) -> bool {
+    transpose(input, rows, columns, mut page) catch |why| { return why == ScanError.BadPage }
+    return false
+}
+
+test "empty transpose has no rows, columns or storage" {
+    let source = [1]u64 { 7 }
+    mut page = [PAGE_ROWS]u64 { repeat 98 }
+    try transpose(source[0..0], 0, 0, mut page[0..0])
+    assert(rejected(source, 0, 0, mut page[0..0]))
+    assert(rejected(source[0..0], 0, 0, mut page))
+    assert(rejected(source[0..0], 0, 1, mut page))
+    assert(rejected(source[0..0], 1, 0, mut page[0..0]))
+    assert_equal(page[0], 98)
+}
+
+test "bad dimensions or buffer lengths leave the destination untouched" {
+    let source = [3]u64 { 9, 8, 7 }
+    mut page = [257]u64 { repeat 41 }
+    assert(rejected(source[0..1], 2, 1, mut page[0..256]))
+    assert(rejected(source, 2, 1, mut page[0..256]))
+    assert(rejected(source, 3, 1, mut page[0..255]))
+    assert(rejected(source, 3, 1, mut page))
+    let too_many = [257]u64 { repeat 7 }
+    assert(rejected(too_many, PAGE_ROWS + 1, 1, mut page[0..256]))
+    assert(rejected(source, 1, COLUMNS + 1, mut page))
+    assert(rejected(source, int.max_value(usize), 2, mut page))
+    assert(rejected(source, 2, int.max_value(usize), mut page))
+    for value in page { assert_equal(value, 41) }
+}
+
+test "two full row tiles and both short edges preserve every coordinate and padding" {
+    mut source = [153]u64 { repeat 0 }
+    for i in 0..source.len { source[i] = i as u64 }
+    mut page = [2304]u64 { repeat int.max_value(u64) }
+    try transpose(source, 17, 9, mut page)
+    for col in 0..9 {
+        for row in 0..17 {
+            assert_equal(page[col * 256 + row], (row * 9 + col) as u64)
+        }
+        for row in 17..256 {
+            assert_equal(page[col * 256 + row], int.max_value(u64))
+        }
+    }
+}
+
+test "an exact tile boundary includes the last row of a full page" {
+    mut source = [PAGE_ROWS]u64 { repeat 0 }
+    source[PAGE_ROWS - 1] = int.max_value(u64)
+    mut page = [PAGE_ROWS]u64 { repeat 1 }
+    try transpose(source, PAGE_ROWS, 1, mut page)
+    for i in 0..source.len { assert_equal(page[i], source[i]) }
+}

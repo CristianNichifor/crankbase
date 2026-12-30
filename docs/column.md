@@ -56,3 +56,29 @@ after correctness checks. Each sample includes startup, generation, filtering,
 aggregation and output. Record cache state and machine load when comparing
 samples. Instruction counts, isolated kernel timing and storage throughput
 remain unmeasured. Logical bytes describe the generated table.
+
+## Building pages
+
+The separate [page builder](../engine/column/pack.crk) accepts a packed row-major
+slice and a disjoint mutable PAX destination. Both slices must have their exact
+lengths, rows × columns and 256 × columns. An empty call requires zero dimensions
+and empty slices. The implementation checks dimensions before multiplying and
+leaves the destination untouched on failure. At maximum size the two caller
+buffers occupy 6,144,000 bytes together. The experimental 8 × 8 tile needs
+no additional page. The generator in the hosted harness still writes PAX directly.
+
+CI links the native objects individually and loads their compiler-generated
+Python bindings. [The seeded test](../benchmarks/test_pages.py) checks every
+coordinate and unused lane before asking the reader for a checksum or projection.
+This catches matching layout errors that could cancel in a round trip.
+The read-only object exports only the two scan operations and error metadata.
+The builder has no file access or publication protocol.
+
+## Scalar baseline
+
+[Hosted run 52766382831](https://github.com/CristianNichifor/crankbase/actions/runs/52766382831)
+checked engine `09884d1` with compiler `6057e13`. The [raw report](evidence/column-09884d1.json)
+records 257 pages in two chunks, 16,385 matches, total 50,283,259,050 and
+weighted sum 9,403,402,473,070 for 65,537 rows. The process reached
+4,612 KiB RSS on that runner. This check covered generated data and preceded
+the separate page builder.

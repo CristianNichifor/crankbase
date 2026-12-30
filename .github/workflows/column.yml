@@ -73,15 +73,24 @@ jobs:
           python3 -m unittest discover -s benchmarks
       - name: Build freestanding exports and record object sizes
         run: |
-          src=engine/column/freestanding.crk
-          ../crank-lang/crank build "$src" --profile freestanding --target native --release -o "$RUNNER_TEMP/native"
-          nm -g "$RUNNER_TEMP/native/module.o"
-          wc -c "$RUNNER_TEMP/native/module.o"
-          for backend in clang direct; do
-            ../crank-lang/crank build "$src" --profile freestanding --target wasm \
-              --wasm-backend "$backend" --release -o "$RUNNER_TEMP/$backend"
-            wc -c "$RUNNER_TEMP/$backend/module.wasm"
+          for entry in freestanding pack; do
+            src="engine/column/$entry.crk"
+            out="$RUNNER_TEMP/$entry"
+            ../crank-lang/crank build "$src" --profile freestanding --target native --release -o "$out"
+            nm -g "$out/module.o"
+            wc -c "$out/module.o"
+            cat "$out/module.freestanding.json"
+            clang -shared "$out/module.o" -o "$out/module.so"
+            for backend in clang direct; do
+              ../crank-lang/crank build "$src" --profile freestanding --target wasm \
+                --wasm-backend "$backend" --release -o "$out-$backend"
+              wc -c "$out-$backend/module.wasm"
+            done
           done
+          test "$(nm -g --defined-only "$RUNNER_TEMP/freestanding/module.o" | awk '/ T cb_/ {print $3}' | sort)" = "$(printf 'cb_project\ncb_scan')"
+          test "$(nm -g --defined-only "$RUNNER_TEMP/pack/module.o" | awk '/ T cb_/ {print $3}')" = cb_transpose
+      - name: Compare native page exports with seeded rows
+        run: python3 benchmarks/test_pages.py "$RUNNER_TEMP/freestanding" "$RUNNER_TEMP/pack"
       - name: Sanitize the hosted scan across a page boundary
         run: |
           out="$RUNNER_TEMP/sanitize"
