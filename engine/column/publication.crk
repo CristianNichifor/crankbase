@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module publication
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import layout.{MAX_SEGMENTS, MANIFEST_BYTES, SEED, LayoutError, Segment, mix, parse_manifest}
+import store.{StoreError, segment_name}
+
+pub error PublishError {
+    include StoreError,
+    NoSegmentName = "segment name search exhausted",
+}
+
+fn referenced(entries: []Segment, candidate: u64) -> bool {
+    for entry in entries {
+        if entry.segment_id == candidate { return true }
+    }
+    return false
+}
+
+// Skip referenced names even if the corresponding file has disappeared.
+// Exclusive creation leaves interrupted writes and unrelated files untouched.
+pub fn fresh(folder: ref host.DirectoryAccess, entries: []Segment, id: mut u64) -> PublishError!host.FileAccess {
+    if entries.len >= MAX_SEGMENTS { fail PublishError.InvalidLength }
+    mut heap = system_allocator()
+    for i in 0..MAX_SEGMENTS * 2 {
+        let candidate = (i + 1) as u64
+        if referenced(entries, candidate) { continue }
+        let bytes = segment_name(candidate)
+        let name = try path.parse(mut heap, bytes)
+        let file = dir.create_new(ref folder, ref name) catch |why| {
+            if why == fs.Error.AlreadyExists { continue }
+            fail why
+        }
+        id = candidate
+        return move file
+    }
+    fail PublishError.NoSegmentName
+}
+
+// Encode into private scratch space. Use the reader's validation rules on
+// the exact bytes that will be published, including the final checksum.
+fn encode(width: usize, entries: []Segment, data: mut []u8) -> LayoutError!usize {
+    if entries.len == 0 or entries.len > MAX_SEGMENTS { fail LayoutError.InvalidLength }
+    let prefix = [8]u64 { 0x314d4243, 1, 1, 1, 1, 0, width as u64, entries.len as u64 }
+    mut hash = SEED
+    mut at: usize = 0
+    for word in prefix {
+        at = try binary.write_u64(mut data, at, word, binary.Endian.Little)
+        hash = mix(hash, word)
+    }
+    for entry in entries {
+        let fields = [4]u64 { entry.batch_id, entry.segment_id, entry.rows as u64, entry.checksum }
+        for word in fields {
+            at = try binary.write_u64(mut data, at, word, binary.Endian.Little)
+            hash = mix(hash, word)
+        }
+    }
+    at = try binary.write_u64(mut data, at, hash, binary.Endian.Little)
+    let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut decoded = [MAX_SEGMENTS]Segment { repeat blank }
+    let manifest = try parse_manifest(data[0..at], mut decoded)
+    return at
+}
+
+// The caller serializes writers and has synced and closed the segment.
+// Persist its name before the manifest can reference it. replace_file can
+// tolerate unsupported directory sync, so require a successful final sync.
+pub fn publish(folder: ref host.DirectoryAccess, width: usize, entries: []Segment) -> PublishError!void {
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, MANIFEST_BYTES, 0 as u8)
+    let used = try encode(width, entries, mut data)
+    let name = try path.parse(mut heap, "MANIFEST")
+    try dir.sync(ref folder)
+    try dir.replace_file(ref folder, ref name, data[0..used])
+    try dir.sync(ref folder)
+}
+
+test "manifest encoding matches the two-segment reader fixture" {
+    let entries = [2]Segment {
+        Segment { batch_id: 1, segment_id: 2, rows: 1, checksum: 0 },
+        Segment { batch_id: 2, segment_id: 1, rows: 65536, checksum: int.max_value(u64) },
+    }
+    mut data = [137]u8 { repeat 77 }
+    assert_equal(try encode(1500, entries, mut data), 136)
+    assert_equal(try binary.read_u64(data, 128, binary.Endian.Little), 0xee8f6a77ccf0c5b2)
+    assert_equal(data[136], 77)
+    assert(referenced(entries, 2))
+    assert(!referenced(entries, 3))
+}
+
+fn rejected(width: usize, entries: []Segment, expected: LayoutError) -> bool {
+    mut data = [136]u8 { repeat 0 }
+    let used = encode(width, entries, mut data) catch |why| { return why == expected }
+    return false
+}
+
+test "reject unpublished invalid widths, counts, rows and repeated IDs" {
+    let entry = Segment { batch_id: 9, segment_id: 1, rows: 256, checksum: 0 }
+    mut entries = [2]Segment { repeat entry }
+    assert(!referenced(entries, 9))
+    assert(rejected(0, entries[0..1], LayoutError.UnsupportedFormat))
+    assert(rejected(1, entries[0..0], LayoutError.InvalidLength))
+    assert(rejected(1, entries, LayoutError.DuplicateId))
+    entries[1].segment_id = 2
+    assert(rejected(1, entries, LayoutError.DuplicateId))
+    entries[1].batch_id = 10
+    entries[1].rows = 65537
+    assert(rejected(1, entries, LayoutError.InvalidEntry))
+}
