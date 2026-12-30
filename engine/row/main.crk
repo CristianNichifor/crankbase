@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Read-only replay of one explicitly bounded committed range.
+import "core:binary"
+import "core:host"
+import "core:io"
+import frame.{FrameError, decode}
+import index.{Change, RowError, empty, apply, get}
+
+error ReplayError {
+    include FrameError,
+    include RowError,
+    include io.ExactReadError,
+    include binary.Error,
+    InvalidRange,
+    BadOrder,
+    ExtraInput,
+}
+
+fn replay(input: ref host.Stream) -> ReplayError!void {
+    mut request = [24]u8 { repeat 0 }
+    mut received: usize = 0
+    try io.read_exact(ref input, mut request, mut received)
+    let key = try binary.read_u64(request, 0, binary.Endian.Little)
+    let snapshot = try binary.read_u64(request, 8, binary.Endian.Little)
+    mut remaining = try binary.read_u64(request, 16, binary.Endian.Little)
+    // At most 256 versions, each in a separate 80-byte frame.
+    if remaining > 20480 { fail ReplayError.InvalidRange }
+
+    mut state = empty()
+    mut last_batch: u64 = 0
+    mut data = [440]u8 { repeat 0 }
+    let blank = Change { key: 0, value: 0, deleted: false }
+    mut changes = [16]Change { repeat blank }
+    while remaining != 0 {
+        if remaining < 80 { fail ReplayError.InvalidRange }
+        try io.read_exact(ref input, mut data[0..24], mut received)
+        let size = try binary.read_u64(data, 16, binary.Endian.Little)
+        if size < 80 or size > data.len as u64 or size > remaining {
+            fail ReplayError.InvalidRange
+        }
+        try io.read_exact(ref input, mut data[24..size as usize], mut received)
+        let header = try decode(data[0..size as usize], mut changes)
+        if header.sequence != state.sequence + 1 or header.batch_id <= last_batch {
+            fail ReplayError.BadOrder
+        }
+        try apply(mut state, changes[0..header.count])
+        last_batch = header.batch_id
+        remaining -= size
+    }
+    mut extra = [1]u8 { 0 }
+    if try io.read(ref input, mut extra) != 0 { fail ReplayError.ExtraInput }
+    let result = try get(ref state, key, snapshot)
+    print(state.sequence)
+    print(state.used)
+    if result.found { print(1) } else { print(0) }
+    print(result.value)
+}
+
+fn main(system: host.Host) -> i32 {
+    replay(ref system.stdin) catch { return 1 }
+    return 0
+}

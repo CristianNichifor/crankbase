@@ -153,7 +153,7 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
    on clustered, random, skewed and incompressible data. Include metadata,
    validation and decode cost. Retain plain fallback and reject malformed
    encodings. Require evidence before adding a layout to persisted segments.
-2. **Row.** Add `engine/row/main.crk`, a bounded arena, primary index, atomic
+2. **Row.** Start with [bounded replay](row.md), then add durable atomic
    batches, WAL and checkpoints. Use seeded schedules, simulated time, torn
    writes, OOM and failed syncs. Replay must match the model and retain
    every acknowledged batch.

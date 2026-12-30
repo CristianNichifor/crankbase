@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module frame
+import "core:binary"
+import index.{Change}
+
+const MAGIC: u64 = 0x31574243
+const VERSION: u64 = 1
+const FIXED_WORDS: usize = 7
+const CHANGE_WORDS: usize = 3
+const MAX_CHANGES: usize = 16
+const HASH_SEED: u64 = 14695981039346656037
+const HASH_PRIME: u64 = 1099511628211
+
+pub type Header {
+    batch_id: u64
+    sequence: u64
+    count: usize
+}
+
+pub error FrameError {
+    include binary.Error,
+    InvalidLength = "frame length is invalid",
+    UnsupportedFormat = "frame magic or version is unsupported",
+    InvalidHeader = "batch, sequence, or count is invalid",
+    ShortDestination = "destination cannot hold every change",
+    InvalidChange = "change contains an invalid delete value",
+    DuplicateKey = "frame contains duplicate keys",
+    ChecksumMismatch = "frame checksum does not match",
+}
+
+fn frame_bytes(count: usize) -> usize {
+    return (FIXED_WORDS + count * CHANGE_WORDS) * 8
+}
+
+pub fn hash_bytes(data: []u8, length: usize) -> u64 {
+    mut hash = HASH_SEED
+    for i in 0..length {
+        hash = int.wrapping_mul(hash ^ data[i] as u64, HASH_PRIME)
+    }
+    return hash
+}
+
+fn check_changes(changes: []Change) -> FrameError!void {
+    if changes.len == 0 or changes.len > MAX_CHANGES { fail FrameError.InvalidHeader }
+    for i in 0..changes.len {
+        if changes[i].deleted and changes[i].value != 0 { fail FrameError.InvalidChange }
+        for j in 0..i {
+            if changes[i].key == changes[j].key { fail FrameError.DuplicateKey }
+        }
+    }
+}
+
+pub fn encode(batch_id: u64, sequence: u64, changes: []Change, dest: mut []u8) -> FrameError!usize {
+    if batch_id == 0 or sequence == 0 { fail FrameError.InvalidHeader }
+    try check_changes(changes)
+    let total = frame_bytes(changes.len)
+    if dest.len < total { fail FrameError.ShortDestination }
+    let words = [6]u64 { MAGIC, VERSION, total as u64, batch_id, sequence, changes.len as u64 }
+    for i in 0..words.len { let end = try binary.write_u64(mut dest, i * 8, words[i], binary.Endian.Little) }
+    mut offset: usize = 48
+    for change in changes {
+        mut deleted: u64 = 0
+        if change.deleted { deleted = 1 }
+        let end0 = try binary.write_u64(mut dest, offset, change.key, binary.Endian.Little)
+        let end1 = try binary.write_u64(mut dest, offset + 8, change.value, binary.Endian.Little)
+        let end2 = try binary.write_u64(mut dest, offset + 16, deleted, binary.Endian.Little)
+        offset += 24
+    }
+    let checksum = hash_bytes(dest, total - 8)
+    let final_end = try binary.write_u64(mut dest, total - 8, checksum, binary.Endian.Little)
+    return total
+}
+
+pub fn decode(data: []u8, dest: mut []Change) -> FrameError!Header {
+    if data.len < frame_bytes(1) { fail FrameError.InvalidLength }
+    let magic = try binary.read_u64(data, 0, binary.Endian.Little)
+    let version = try binary.read_u64(data, 8, binary.Endian.Little)
+    let total = try binary.read_u64(data, 16, binary.Endian.Little)
+    let batch_id = try binary.read_u64(data, 24, binary.Endian.Little)
+    let sequence = try binary.read_u64(data, 32, binary.Endian.Little)
+    let count_word = try binary.read_u64(data, 40, binary.Endian.Little)
+    if magic != MAGIC or version != VERSION { fail FrameError.UnsupportedFormat }
+    if count_word == 0 or count_word > MAX_CHANGES as u64 or batch_id == 0 or sequence == 0 {
+        fail FrameError.InvalidHeader
+    }
+    let count = count_word as usize
+    let expected = frame_bytes(count)
+    if data.len != expected or total != expected as u64 { fail FrameError.InvalidLength }
+    if dest.len < count { fail FrameError.ShortDestination }
+    let stored_checksum = try binary.read_u64(data, expected - 8, binary.Endian.Little)
+    if hash_bytes(data, expected - 8) != stored_checksum { fail FrameError.ChecksumMismatch }
+
+    for i in 0..count {
+        let offset = 48 + i * 24
+        let key = try binary.read_u64(data, offset, binary.Endian.Little)
+        let value = try binary.read_u64(data, offset + 8, binary.Endian.Little)
+        let deleted = try binary.read_u64(data, offset + 16, binary.Endian.Little)
+        if deleted > 1 or (deleted == 1 and value != 0) { fail FrameError.InvalidChange }
+        for j in 0..i {
+            let previous = try binary.read_u64(data, 48 + j * 24, binary.Endian.Little)
+            if key == previous { fail FrameError.DuplicateKey }
+        }
+    }
+    for i in 0..count {
+        let offset = 48 + i * 24
+        dest[i] = Change {
+            key: try binary.read_u64(data, offset, binary.Endian.Little),
+            value: try binary.read_u64(data, offset + 8, binary.Endian.Little),
+            deleted: (try binary.read_u64(data, offset + 16, binary.Endian.Little)) == 1,
+        }
+    }
+    return Header { batch_id: batch_id, sequence: sequence, count: count }
+}
+
+fn encode_error(batch_id: u64, sequence: u64, changes: []Change, dest: mut []u8, expected: FrameError) -> bool {
+    let used = encode(batch_id, sequence, changes, mut dest) catch |why| { return why == expected }
+    return false
+}
+
+fn decode_error(data: []u8, dest: mut []Change, expected: FrameError) -> bool {
+    let header = decode(data, mut dest) catch |why| { return why == expected }
+    return false
+}
+
+test "round trip frame and leave destination suffix and frame suffix untouched" {
+    let changes = [2]Change {
+        Change { key: 10, value: 44, deleted: false },
+        Change { key: 11, value: 0, deleted: true },
+    }
+    mut bytes = [105]u8 { repeat 0xA5 }
+    let used = try encode(7, 9, changes, mut bytes)
+    assert_equal(used, 104)
+    assert_equal(bytes[104], 0xA5)
+    mut output = [3]Change { repeat Change { key: 99, value: 99, deleted: false } }
+    let header = try decode(bytes[0..used], mut output)
+    assert_equal(header.batch_id, 7)
+    assert_equal(header.sequence, 9)
+    assert_equal(header.count, 2)
+    for i in 0..2 {
+        assert_equal(output[i].key, changes[i].key)
+        assert_equal(output[i].value, changes[i].value)
+        assert_equal(output[i].deleted, changes[i].deleted)
+    }
+    assert_equal(output[2].key, 99)
+}
+
+test "reject malformed frames without partial destination writes" {
+    let changes = [1]Change { Change { key: 10, value: 44, deleted: false } }
+    mut bytes = [80]u8 { repeat 0 }
+    let used = try encode(7, 9, changes, mut bytes)
+    mut output = [2]Change { repeat Change { key: 90, value: 90, deleted: false } }
+    assert(decode_error(bytes[0..used - 1], mut output, FrameError.InvalidLength))
+    mut corrupt = [80]u8 { repeat 0 }
+    for i in 0..used { corrupt[i] = bytes[i] }
+    corrupt[48] = corrupt[48] ^ 1
+    assert(decode_error(corrupt, mut output, FrameError.ChecksumMismatch))
+    for i in 0..used { corrupt[i] = bytes[i] }
+    let bad_delete_end = try binary.write_u64(mut corrupt, 64, 2, binary.Endian.Little)
+    let checksum = hash_bytes(corrupt, used - 8)
+    let checksum_end = try binary.write_u64(mut corrupt, used - 8, checksum, binary.Endian.Little)
+    assert(decode_error(corrupt[0..used], mut output, FrameError.InvalidChange))
+    for item in output { assert_equal(item.key, 90) }
+}
+
+test "validate encode shape and duplicate or invalid delete before writing" {
+    let duplicate = [2]Change {
+        Change { key: 4, value: 2, deleted: false },
+        Change { key: 4, value: 0, deleted: true },
+    }
+    mut dest = [104]u8 { repeat 0xCC }
+    assert(encode_error(1, 1, duplicate, mut dest, FrameError.DuplicateKey))
+    let deleted_value = [1]Change { Change { key: 4, value: 2, deleted: true } }
+    assert(encode_error(1, 1, deleted_value, mut dest, FrameError.InvalidChange))
+    let valid = [1]Change { Change { key: 8, value: 5, deleted: false } }
+    assert(encode_error(1, 1, valid, mut dest[0..79], FrameError.ShortDestination))
+    for byte in dest { assert_equal(byte, 0xCC) }
+}

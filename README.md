@@ -14,7 +14,7 @@ snapshot and verify its projected sums. The file format is experimental.
 | Profile | First milestone | Evidence |
 | --- | --- | --- |
 | Column | Read-only scans of immutable pages | Match an independent row model on full and partial pages |
-| Row | Indexed lookups and durable batches | Recover every acknowledged batch under simulated failures |
+| [Row](docs/row.md) | Indexed lookups and durable batches | Recover every acknowledged batch under simulated failures |
 | Hybrid | Consistent reads during compaction | Match snapshot results while measuring commit latency and scan throughput |
 
 The profiles share schema, predicate and aggregate logic. Separate entry points

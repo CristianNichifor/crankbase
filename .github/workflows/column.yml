@@ -115,6 +115,20 @@ jobs:
           done
           python3 -m unittest discover -s benchmarks
           python3 tools/check_zone_borrows.py ../crank-lang/crank
+      - name: Replay bounded Row batches and check historical reads
+        if: env.PROFILE == 'chunk'
+        run: |
+          for file in engine/row/*.crk; do
+            ../crank-lang/crank fmt --check "$file"
+            ../crank-lang/crank check "$file"
+            if grep -q '^test ' "$file"; then
+              ../crank-lang/crank test "$file" --backend all --steps 50000000
+            fi
+          done
+          out="$RUNNER_TEMP/row"
+          ../crank-lang/crank build engine/row/main.crk --target native --release --memory-limit 1MiB -o "$out"
+          wc -c "$out/program"
+          python3 benchmarks/test_row.py "$out/program"
       - name: Build freestanding exports and record object sizes
         run: |
           for entry in freestanding pack rle tail dictionary bitpack; do
