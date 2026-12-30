@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module report
+import query.{Summary, ALL_COLUMNS}
+
+pub fn report(state: Summary, mode: usize) {
+    print(state.rows)
+    if mode == ALL_COLUMNS {
+        print(state.columns)
+        print(state.chunks)
+        print(state.pages)
+    }
+    print(state.selected)
+    print(state.total)
+    if mode == ALL_COLUMNS {
+        print(state.weighted)
+    } else {
+        print(state.key_reads)
+        print(state.value_reads)
+        print(state.skipped)
+    }
+}

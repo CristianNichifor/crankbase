@@ -16,7 +16,7 @@ covers a partial second chunk. The [128-bit trial](column.md#trial-decision-at-a
 lost all 60 timing pairs on one hosted x86-64 runner. Keep scalar as the
 reference and default. Run-length encoding remains an isolated experiment.
 The [prebuilt page runner](column.md#prebuilt-page-runner) shares its aggregate
-logic with the generated workload. There is no persistent store yet.
+logic with the generated workload. The [snapshot reader](storage.md) reopens immutable fixtures. Durable publication remains pending.
 
 With a separate checkout at the compiler pin below, run the current smoke
 check from the repository root on Linux with Python 3.14, Clang 22 and GNU time.
@@ -38,7 +38,7 @@ in parallel. Integrate in order, one CI PR at a time.
 | Batch | Deliverable | Evidence required to advance |
 | --- | --- | --- |
 | M1 · Implemented | Extract a hosted runner for prebuilt pages. Keep the existing seven-line workload. Add a selected-only count and checked sum for a requested column. | Both query paths match row-by-row answers. Time generation, transpose and scan separately. Report live, read and skipped cells. |
-| M2 · Immutable segments | Define an experimental plain-u64 segment and bounded manifest. Add a read-only opener, streaming page reader and deterministic fixture writer for tests. | Reopen fixtures in a fresh process. Reject unknown versions, wrong schema or layout, bad lengths, corrupt checksums, truncation and stale metadata before serving results. |
+| M2 · Implemented | Define an experimental plain-u64 segment and bounded manifest. Add a read-only opener, streaming page reader and deterministic fixture writer for tests. | Reopen fixtures in a fresh process. Reject unknown versions, wrong schema or layout, bad lengths, corrupt checksums, truncation and stale metadata before serving results. |
 | M3 · Bulk publication | Implement a separate single-writer loader with unique batch IDs, fresh immutable segment names and atomic manifest publication. Give the reader only read access. | Append two batches, reopen and retry the last ID without duplicating rows. An existing reader retains its original generation. Enforce the crash contract below. |
 | M4 · Benchmarkable MVP | Ship one documented command to generate, load, close, reopen, query and verify, plus a replayable seed and machine-readable report. | A clean checkout reproduces boundary and chunk results. A fault run proves recovery for the declared host assumptions. Publish raw timings, counts or explicit gaps, memory and artifact sizes. |
 

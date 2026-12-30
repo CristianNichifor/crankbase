@@ -116,6 +116,11 @@ jobs:
             "$RUNNER_TEMP/freestanding/module.so" "$RUNNER_TEMP/pack/module.so" -o "$out/stages"
           "$out/stages" > "$out/stages.csv"
           test "$(wc -l < "$out/stages.csv")" -eq 13
+      - name: Reopen immutable snapshots and reject corrupt files
+        run: |
+          out="$RUNNER_TEMP/reader"
+          ../crank-lang/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out"
+          python3 benchmarks/test_store.py "$out/program"
       - name: Check both vector builds and sample the hosted kernel
         run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
       - name: Check RLE encodings and time verified decodes

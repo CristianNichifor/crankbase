@@ -1,0 +1,55 @@
+# Experimental Column snapshots
+
+The [reader](../engine/column/reader.crk) takes the working directory as
+a read-only capability. It reads a two-byte little-endian projection from
+stdin followed by EOF. Use 65535 for the seven-field checksum or a column
+index for the [six-field selected sum](column.md#prebuilt-page-runner).
+It returns status 1 with empty stdout on an invalid request or snapshot.
+Each invocation pins one manifest. It never writes, repairs or removes files.
+
+## Layout under test
+
+All numbers below are little-endian u64 words. This is a private experimental
+format with no compatibility guarantee. The common prefix contains the magic
+word, version 1, table 1, schema 1, layout 1, required features 0 and the
+column count from 1 through 1,500. Only plain PAX is accepted.
+
+| File | After the seven-word prefix | Bound |
+| --- | --- | --- |
+| `MANIFEST`, magic `0x314d4243` | Generation N, N descriptors, then a checksum of the preceding words | 1–256 descriptors, at most 8,264 bytes |
+| Segment, magic `0x31534243` | Batch ID, segment ID, row count, then whole PAX pages | 1–65,536 rows, at most 256 pages |
+
+Each descriptor gives batch ID, segment ID, row count and segment checksum.
+IDs are nonzero and unique within their respective namespaces. A segment
+name is `s` followed by the segment ID as exactly sixteen lowercase hex digits.
+Names and page offsets are derived from validated dimensions. No path strings
+or offsets are accepted from the manifest.
+
+Each segment starts a new physical page. A page has width × 256 cells.
+Unused lanes must be zero. The segment checksum covers the header, payload
+and padding. Start each checksum at 14695981039346656037. For every word,
+XOR it into the state then multiply by 1099511628211 modulo 2^64. This is
+a check for accidental damage only. It cannot authenticate a store.
+
+## Reader invariants
+
+The reader validates the bounded manifest before opening segments. It
+derives the exact segment length and checks its header against the descriptor.
+It decodes one page at a time, keeping query state private until the last
+checksum and EOF pass. Logical chunks span segments. The reported page count
+includes separate segment tails. Selected-only projections still validate
+all payload bytes, including columns the query skips. Unreferenced files
+are ignored. Writers must preserve published files while readers use them.
+
+On Linux with the [pinned compiler](column.md#reproduce-the-check), run
+the fixture and rejection corpus in hosted CI with the following commands.
+
+```sh
+out=$(mktemp -d)
+../crank-column/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out/reader"
+python3 benchmarks/test_store.py "$out/reader/program"
+```
+
+[The independent fixture builder](../benchmarks/test_store.py) writes
+temporary stores and opens a fresh reader for every query. It is test
+tooling and makes no durability guarantee.

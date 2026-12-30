@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module layout
+import "core:binary"
+import pax.{COLUMNS, CHUNK_ROWS}
+
+pub const MAX_SEGMENTS: usize = 256
+const PREFIX_WORDS: usize = 8
+const ENTRY_WORDS: usize = 4
+const MAX_WORDS: usize = PREFIX_WORDS + MAX_SEGMENTS * ENTRY_WORDS
+pub const MANIFEST_BYTES: usize = (MAX_WORDS + 1) * 8
+pub const HEADER_BYTES: usize = 80
+pub const SEED: u64 = 14695981039346656037
+
+pub type Segment {
+    batch_id: u64
+    segment_id: u64
+    rows: usize
+    checksum: u64
+}
+
+pub type Manifest {
+    width: usize
+    count: usize
+}
+
+pub error LayoutError {
+    include binary.Error,
+    InvalidLength = "invalid metadata length",
+    UnsupportedFormat = "unsupported header fields",
+    InvalidEntry = "invalid segment descriptor",
+    DuplicateId = "repeated batch or segment identifier",
+    ChecksumMismatch = "manifest checksum mismatch",
+    ShortEntries = "insufficient descriptor capacity",
+}
+
+// A word checksum for accidental corruption. A segment continues the same
+// calculation over its entire payload, including the zero padding.
+pub fn mix(h: u64, word: u64) -> u64 {
+    return int.wrapping_mul(h ^ word, 1099511628211)
+}
+
+fn decode(data: []u8, words: mut []u64) -> LayoutError!u64 {
+    mut h = SEED
+    for i in 0..words.len {
+        let word = try binary.read_u64(data, i * 8, binary.Endian.Little)
+        words[i] = word
+        h = mix(h, word)
+    }
+    return h
+}
+
+// The common prefix fixes version, table, schema, layout and feature bits.
+// Only the two bounded decoders below supply these fields.
+fn check_prefix(words: []u64, magic: u64) -> LayoutError!void {
+    if words[0] != magic or words[1] != 1 or words[2] != 1 or words[3] != 1 or words[4] != 1 or words[5] != 0 {
+        fail LayoutError.UnsupportedFormat
+    }
+    if words[6] == 0 or words[6] > COLUMNS as u64 { fail LayoutError.UnsupportedFormat }
+}
+
+fn check_entry(batch: u64, segment: u64, rows: u64) -> LayoutError!void {
+    if batch == 0 or segment == 0 or rows == 0 or rows > CHUNK_ROWS as u64 {
+        fail LayoutError.InvalidEntry
+    }
+}
+
+pub fn parse_manifest(data: []u8, entries: mut []Segment) -> LayoutError!Manifest {
+    // Derive the count from the bounded file length before trusting any
+    // on-disk number. Generation is the number of published batches.
+    if data.len < (PREFIX_WORDS + ENTRY_WORDS + 1) * 8 or data.len > MANIFEST_BYTES or data.len % 8 != 0 {
+        fail LayoutError.InvalidLength
+    }
+    let body = data.len / 8 - 1
+    if (body - PREFIX_WORDS) % ENTRY_WORDS != 0 { fail LayoutError.InvalidLength }
+    let count = (body - PREFIX_WORDS) / ENTRY_WORDS
+    if entries.len < count { fail LayoutError.ShortEntries }
+    mut words = [MAX_WORDS]u64 { repeat 0 }
+    let h = try decode(data, mut words[0..body])
+    let expected = try binary.read_u64(data, body * 8, binary.Endian.Little)
+    if h != expected { fail LayoutError.ChecksumMismatch }
+    try check_prefix(words, 0x314d4243)
+    if words[7] != count as u64 { fail LayoutError.InvalidLength }
+
+    // At most 256 descriptors. Check each namespace independently and
+    // finish all validation before changing any caller-owned descriptor.
+    for i in 0..count {
+        let at = PREFIX_WORDS + i * ENTRY_WORDS
+        try check_entry(words[at], words[at + 1], words[at + 2])
+        for j in 0..i {
+            let prev = PREFIX_WORDS + j * ENTRY_WORDS
+            if words[prev] == words[at] or words[prev + 1] == words[at + 1] {
+                fail LayoutError.DuplicateId
+            }
+        }
+    }
+    for i in 0..count {
+        let at = PREFIX_WORDS + i * ENTRY_WORDS
+        entries[i] = Segment {
+            batch_id: words[at],
+            segment_id: words[at + 1],
+            rows: words[at + 2] as usize,
+            checksum: words[at + 3],
+        }
+    }
+    return Manifest { width: words[6] as usize, count: count }
+}
+
+pub fn check_header(data: []u8, width: usize, entry: Segment) -> LayoutError!u64 {
+    if data.len != HEADER_BYTES { fail LayoutError.InvalidLength }
+    mut words = [10]u64 { repeat 0 }
+    let h = try decode(data, mut words)
+    try check_prefix(words, 0x31534243)
+    try check_entry(words[7], words[8], words[9])
+    if words[6] != width as u64 or words[7] != entry.batch_id or words[8] != entry.segment_id or words[9] != entry.rows as u64 {
+        fail LayoutError.InvalidEntry
+    }
+    return h
+}
+
+fn write_words(data: mut []u8, words: []u64) -> LayoutError!void {
+    for i in 0..words.len {
+        let end = try binary.write_u64(mut data, i * 8, words[i], binary.Endian.Little)
+    }
+}
+
+const SAMPLE: [17]u64 = [17]u64 {
+    0x314d4243, 1, 1, 1, 1, 0, 1500, 2,
+    1, 2, 1, 0, 2, 1, 65536, 0xffffffffffffffff,
+    0xee8f6a77ccf0c5b2,
+}
+
+test "known manifest checksum and matching segment header" {
+    mut data = [136]u8 { repeat 0 }
+    try write_words(mut data, SAMPLE)
+    mut entries = [3]Segment { repeat Segment { batch_id: 7, segment_id: 7, rows: 7, checksum: 7 } }
+    let result = try parse_manifest(data, mut entries)
+    assert_equal(result.width, 1500)
+    assert_equal(result.count, 2)
+    assert_equal(entries[0].rows, 1)
+    assert_equal(entries[1].checksum, int.max_value(u64))
+    assert_equal(entries[2].rows, 7)
+    let header = [10]u64 { 0x31534243, 1, 1, 1, 1, 0, 1500, 2, 1, 65536 }
+    try write_words(mut data, header)
+    assert_equal(try check_header(data[0..80], result.width, entries[1]), 0x67382269f6555f09)
+}
+
+fn rejected(data: []u8, entries: mut []Segment, expected: LayoutError) -> bool {
+    let result = parse_manifest(data, mut entries) catch |why| { return why == expected }
+    return false
+}
+
+test "reject short capacity, length changes and corruption" {
+    mut data = [137]u8 { repeat 0 }
+    try write_words(mut data, SAMPLE)
+    mut entries = [2]Segment { repeat Segment { batch_id: 7, segment_id: 7, rows: 7, checksum: 7 } }
+    assert(rejected(data[0..136], mut entries[0..1], LayoutError.ShortEntries))
+    assert(rejected(data[0..0], mut entries, LayoutError.InvalidLength))
+    assert(rejected(data[0..128], mut entries, LayoutError.InvalidLength))
+    assert(rejected(data, mut entries, LayoutError.InvalidLength))
+    data[135] = 0
+    assert(rejected(data[0..136], mut entries, LayoutError.ChecksumMismatch))
+    assert_equal(entries[0].rows, 7)
+}
+
+fn altered(index: usize, value: u64, expected: LayoutError) -> LayoutError!void {
+    mut words = SAMPLE
+    words[index] = value
+    mut h = SEED
+    for i in 0..16 { h = mix(h, words[i]) }
+    words[16] = h
+    mut data = [136]u8 { repeat 0 }
+    try write_words(mut data, words)
+    mut entries = [2]Segment { repeat Segment { batch_id: 7, segment_id: 7, rows: 7, checksum: 7 } }
+    assert(rejected(data, mut entries, expected))
+    assert_equal(entries[0].rows, 7)
+}
+
+test "valid checksum cannot override feature, width or generation checks" {
+    try altered(5, 1, LayoutError.UnsupportedFormat)
+    try altered(6, 0, LayoutError.UnsupportedFormat)
+    try altered(6, 1501, LayoutError.UnsupportedFormat)
+    try altered(7, int.max_value(u64), LayoutError.InvalidLength)
+}
+
+test "the last descriptor cannot duplicate an ID or exceed the chunk limit" {
+    try altered(12, 1, LayoutError.DuplicateId)
+    try altered(13, 2, LayoutError.DuplicateId)
+    try altered(12, 0, LayoutError.InvalidEntry)
+    try altered(13, 0, LayoutError.InvalidEntry)
+    try altered(14, 0, LayoutError.InvalidEntry)
+    try altered(14, 65537, LayoutError.InvalidEntry)
+}
+
+fn invalid_header(data: []u8, expected: LayoutError) -> bool {
+    let entry = Segment { batch_id: 2, segment_id: 1, rows: 65536, checksum: 0 }
+    let h = check_header(data, 1500, entry) catch |why| { return why == expected }
+    return false
+}
+
+test "segment header binds format, width, identities and row count" {
+    let header = [10]u64 { 0x31534243, 1, 1, 1, 1, 0, 1500, 2, 1, 65536 }
+    mut data = [80]u8 { repeat 0 }
+    try write_words(mut data, header)
+    assert(invalid_header(data[0..79], LayoutError.InvalidLength))
+    for i in 0..10 {
+        let low = i * 8
+        data[low] = data[low] ^ 4
+        if i < 6 {
+            assert(invalid_header(data, LayoutError.UnsupportedFormat))
+        } else {
+            assert(invalid_header(data, LayoutError.InvalidEntry))
+        }
+        data[low] = data[low] ^ 4
+    }
+}
