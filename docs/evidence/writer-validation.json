@@ -1,0 +1,61 @@
+{
+  "valgrind": "valgrind-3.22.0",
+  "sha256": {
+    "baseline": "2fa85ed20b1bacdc410681ca606513218c769fcb7f4f28f46fb9970b0580e0d2",
+    "candidate": "796e597bac0a0f1f1414198350f8d80b22f6b352c2789ec0f8c7e606b3e18bbe"
+  },
+  "cases": [
+    {
+      "width": 2,
+      "prior_rows": 4096,
+      "baseline": {
+        "instructions": {
+          "append": 690210,
+          "retry": 696024
+        },
+        "files": {
+          "MANIFEST": "b9463208b8f91588e6b15aae773df99a108174afcda188769bc02c37f4d08182",
+          "s0000000000000001": "5ec426bdd996bb60f2af9caf654ebf65ffbcf775c43d382d33ca68f9e369aaca",
+          "s0000000000000002": "bb54d69a1754bef107a1449264de3d2654bf60512eea1d3c63a4c5d9a6915c5a"
+        }
+      },
+      "candidate": {
+        "instructions": {
+          "append": 632518,
+          "retry": 637477
+        },
+        "files": {
+          "MANIFEST": "b9463208b8f91588e6b15aae773df99a108174afcda188769bc02c37f4d08182",
+          "s0000000000000001": "5ec426bdd996bb60f2af9caf654ebf65ffbcf775c43d382d33ca68f9e369aaca",
+          "s0000000000000002": "bb54d69a1754bef107a1449264de3d2654bf60512eea1d3c63a4c5d9a6915c5a"
+        }
+      }
+    },
+    {
+      "width": 1500,
+      "prior_rows": 256,
+      "baseline": {
+        "instructions": {
+          "append": 27922306,
+          "retry": 45750611
+        },
+        "files": {
+          "MANIFEST": "f8887358c38cc33b8f4d5d541a426e259afb2675480b2da58fcedc82d6781362",
+          "s0000000000000001": "4de99b9643e24baf69c610d04fdfdc1c6eae02e087dbabdc607e5b0c35a9ca73",
+          "s0000000000000002": "d446bc2ba514ca15af942c05d104682d803737fd366964443c64e319cce89180"
+        }
+      },
+      "candidate": {
+        "instructions": {
+          "append": 24449458,
+          "retry": 41893451
+        },
+        "files": {
+          "MANIFEST": "f8887358c38cc33b8f4d5d541a426e259afb2675480b2da58fcedc82d6781362",
+          "s0000000000000001": "4de99b9643e24baf69c610d04fdfdc1c6eae02e087dbabdc607e5b0c35a9ca73",
+          "s0000000000000002": "d446bc2ba514ca15af942c05d104682d803737fd366964443c64e319cce89180"
+        }
+      }
+    }
+  ]
+}

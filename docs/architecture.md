@@ -96,28 +96,40 @@ lengths. Each temporary store is removed before the next case.
 
 ## Experiment B · Validate once per writer operation
 
-Today `loader.current` parses the manifest, then calls `read_snapshot` with
-projection zero. That call parses the manifest again and computes a query
-whose result the loader discards. This creates a measurable opportunity
-without changing the persisted layout.
+The loader holds the writer lock and parses the prior manifest once.
+It passes the same descriptors to validation and to retry or publication.
+Both reader and writer use the same traversal, page decoder, length checks,
+header and checksum verification, zero padding checks and exact EOF.
+The compile-time `PageSink` implementation selects a checked aggregate
+for queries and an empty consumer for validation. The writer no longer
+computes a discarded projection. A retry still compares the original
+batch byte for byte. No validated state survives a writer invocation.
 
-1. Keep the writer lock and one validated descriptor list. Separate the
-   traversal of that list from opening the manifest. Scope the list to
-   the invocation. Never reuse it across independent writer processes.
-2. Share a bounded page decoder between query and validation paths.
-   Validation checks the same identities, dimensions, EOF, padding and
-   checksums as a query. It can omit predicate and sum computation.
-   Choose the operation outside the cell loop. Inspect generated code
-   before claiming any dispatch or instruction savings.
-3. Preserve validation of **every** referenced segment on append and retry.
-   Keep the exact retry comparison, post-rename uncertainty handling and
-   acknowledgement order. A valid checksum alone cannot establish equal input.
+The corruption regression flips a live value in a non-key column on a
+rejected row in the oldest segment. A later exact retry and a new append
+must both fail without changing any published file or admitting a new one.
 
-Compare identical snapshots with A. Check that committed data, accepted
-and rejected requests, error atomicity and memory budgets agree. Corrupt
-a nonprojected value in the oldest segment and retry a later batch. Both
-retry and a new append must fail with no manifest change. Keep the scalar
-reference if there is no justified improvement.
+### Instruction counts
+
+Build the original loader from `2be70c0` and the candidate from this tree
+in separate directories with Crank `6057e13`, Clang 22.1.8 and
+`--target native --release --memory-limit 8MiB`. Run
+`python3 benchmarks/writer_cost.py BASE/program CANDIDATE/program`
+on Linux with Valgrind 3.22.0. The [local x86-64 results](evidence/writer-validation.json)
+include both executable hashes and per-file SHA-256 values. Each fresh
+store gets one prior segment, a one-row append and an exact retry.
+
+| Prior rows × columns | Operation | Baseline instructions | Candidate instructions |
+| --- | --- | ---: | ---: |
+| 4,096 × 2 | Append | 690,210 | 632,518 |
+| 4,096 × 2 | Retry | 696,024 | 637,477 |
+| 256 × 1,500 | Append | 27,922,306 | 24,449,458 |
+| 256 × 1,500 | Retry | 45,750,611 | 41,893,451 |
+
+Each cell represents one Cachegrind process observation including startup.
+The output files matched across both implementations. The loader executable
+changed from 113,104 to 104,048 bytes. These counts give no estimate of
+sync latency or storage throughput. Keep physical measurements separate.
 
 ## Experiment C · Compact only the final physical tail
 

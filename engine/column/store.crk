@@ -6,7 +6,7 @@ import "core:fs"
 import "core:host"
 import "core:path"
 import layout.{HEADER_BYTES, MANIFEST_BYTES, MAX_SEGMENTS, LayoutError, Manifest, Segment, check_header, mix, parse_manifest}
-import pax.{PAGE_ROWS, ScanError}
+import pax.{COLUMNS, PAGE_ROWS, ScanError}
 import query.{Summary, begin, consume_segment}
 
 pub error StoreError {
@@ -69,28 +69,63 @@ fn read_page(file: mut host.FileAccess, page: mut []u64, rows: usize, seed: u64)
     return hash
 }
 
-fn read_segment(folder: ref host.DirectoryAccess, entry: Segment, page: mut []u64, state: mut Summary) -> StoreError!void {
+// Both paths decode and verify every page. Only the reader needs an
+// aggregate. Select the page operation statically at the traversal call.
+trait PageSink {
+    fn accept(self: mut Self, page: []u64, rows: usize) -> ScanError!void
+}
+
+type Validate {}
+
+impl PageSink for Validate {
+    fn accept(self: mut Self, page: []u64, rows: usize) -> ScanError!void {}
+}
+
+impl PageSink for Summary {
+    fn accept(self: mut Self, page: []u64, rows: usize) -> ScanError!void {
+        try consume_segment(mut self, page, rows)
+    }
+}
+
+fn read_segment(comptime T: Type, folder: ref host.DirectoryAccess, entry: Segment, page: mut []u64, sink: mut T) -> StoreError!void where T: PageSink {
     mut heap = system_allocator()
     let bytes = segment_name(entry.segment_id)
     let name = try path.parse(mut heap, bytes)
     mut file = try dir.open_read(ref folder, ref name)
     defer fs.discard(move file)
+    mut header = [HEADER_BYTES]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut header)
+    mut hash = try check_header(header, page.len / PAGE_ROWS, entry)
     let pages = 1 + (entry.rows - 1) / PAGE_ROWS
     let expected = (HEADER_BYTES as u64) + (pages as u64) * (page.len as u64) * 8
     if try fs.size(ref file) != expected { fail StoreError.WrongFileLength }
-    mut header = [HEADER_BYTES]u8 { repeat 0 }
-    try fs.read_exact(mut file, mut header)
-    mut hash = try check_header(header, state.columns, entry)
     mut left = entry.rows
     while left > 0 {
         mut live = left
         if live > PAGE_ROWS { live = PAGE_ROWS }
         hash = try read_page(mut file, mut page, live, hash)
-        try consume_segment(mut state, page, live)
+        try PageSink.accept(mut sink, page, live)
         left -= live
     }
     try require_end(mut file)
     if hash != entry.checksum { fail StoreError.SegmentMismatch }
+}
+
+fn traverse(comptime T: Type, folder: ref host.DirectoryAccess, width: usize, entries: []Segment, sink: mut T) -> StoreError!void where T: PageSink {
+    if width == 0 or width > COLUMNS or entries.len == 0 or entries.len > MAX_SEGMENTS {
+        fail StoreError.InvalidLength
+    }
+    mut heap = system_allocator()
+    mut page = try buffer.fill(mut heap, width * PAGE_ROWS, 0 as u64)
+    for entry in entries {
+        try read_segment(T, ref folder, entry, mut page, mut sink)
+    }
+}
+
+// The writer supplies exactly the descriptors parsed under its lock.
+pub fn validate_segments(folder: ref host.DirectoryAccess, width: usize, entries: []Segment) -> StoreError!void {
+    mut validation = Validate {}
+    try traverse(Validate, ref folder, width, entries, mut validation)
 }
 
 // Keep partial results local until every segment, including unprojected
@@ -100,11 +135,7 @@ pub fn read_snapshot(folder: ref host.DirectoryAccess, projection: usize) -> Sto
     mut entries = [MAX_SEGMENTS]Segment { repeat blank }
     let manifest = try read_manifest(ref folder, mut entries)
     mut state = try begin(manifest.width, projection)
-    mut heap = system_allocator()
-    mut page = try buffer.fill(mut heap, manifest.width * PAGE_ROWS, 0 as u64)
-    for i in 0..manifest.count {
-        try read_segment(ref folder, entries[i], mut page, mut state)
-    }
+    try traverse(Summary, ref folder, manifest.width, entries[0..manifest.count], mut state)
     return state
 }
 
