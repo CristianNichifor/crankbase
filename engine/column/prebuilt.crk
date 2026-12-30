@@ -4,7 +4,8 @@ import "core:binary"
 import "core:host"
 import "core:io"
 import pax.{PAGE_ROWS, ScanError}
-import query.{ALL_COLUMNS, begin, consume}
+import query.{begin, consume}
+import report.{report}
 
 error InputError {
     include ScanError,
@@ -63,21 +64,7 @@ fn run(input: ref host.Stream) -> InputError!void {
     }
     mut extra = [1]u8 { 0 }
     if try io.read(ref input, mut extra) != 0 { fail InputError.TrailingInput }
-    print(state.rows)
-    if mode == ALL_COLUMNS {
-        print(state.columns)
-        print(state.chunks)
-        print(state.pages)
-    }
-    print(state.selected)
-    print(state.total)
-    if mode == ALL_COLUMNS {
-        print(state.weighted)
-    } else {
-        print(state.key_reads)
-        print(state.value_reads)
-        print(state.skipped)
-    }
+    report(state, mode)
 }
 
 fn main(system: host.Host) -> i32 {

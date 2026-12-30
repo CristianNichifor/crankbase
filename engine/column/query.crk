@@ -40,16 +40,20 @@ pub fn begin(columns: usize, projection: usize) -> ScanError!Summary {
 // A short page ends the stream. Commit only after the scan and every
 // checked addition succeed, so the caller can retry with a corrected page.
 pub fn consume(state: mut Summary, page: []u64, rows: usize) -> ScanError!void {
-    if state.rows % PAGE_ROWS != 0 or rows == 0 { fail ScanError.BadPage }
+    if state.rows % PAGE_ROWS != 0 { fail ScanError.BadPage }
+    try consume_segment(mut state, page, rows)
+}
+
+// Physical pages restart at each segment. Logical chunks span segments.
+pub fn consume_segment(state: mut Summary, page: []u64, rows: usize) -> ScanError!void {
+    if rows == 0 { fail ScanError.BadPage }
     let width = try page_width(page.len, rows)
     if width != state.columns { fail ScanError.BadPage }
 
     mut next = state
-    if state.rows % CHUNK_ROWS == 0 {
-        next.chunks = int.checked_add(state.chunks, 1) catch fail ScanError.Overflow
-    }
     next.pages = int.checked_add(state.pages, 1) catch fail ScanError.Overflow
     next.rows = int.checked_add(state.rows, rows) catch fail ScanError.Overflow
+    next.chunks = 1 + (next.rows - 1) / CHUNK_ROWS
     next.key_reads = int.checked_add(state.key_reads, rows as u64) catch fail ScanError.Overflow
 
     if state.projection == ALL_COLUMNS {
@@ -161,4 +165,15 @@ test "weighted sum can overflow across pages while total fits" {
     try consume(mut state, page, 256)
     page[256] = 1
     assert(rejected(mut state, page, 1, ScanError.Overflow))
+}
+
+test "logical chunks span short physical segments" {
+    let page = [256]u64 { repeat 1 }
+    mut state = try begin(1, 0)
+    try consume_segment(mut state, page, 1)
+    try consume_segment(mut state, page, 2)
+    assert_equal(state.rows, 3)
+    assert_equal(state.chunks, 1)
+    assert_equal(state.pages, 2)
+    assert_equal(state.total, 3)
 }

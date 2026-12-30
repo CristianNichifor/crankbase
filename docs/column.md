@@ -235,3 +235,9 @@ records six rounds after one warmup for each of 255 and 256 rows. CI saves
 per sample. Divide the projected sum interval by its filter call count.
 Logical reads and skips are per query. Row verification and physical layout
 checks run outside the timed intervals. No disk reads enter these timings.
+
+[Run 52770860895](https://github.com/CristianNichifor/crankbase/actions/runs/52770860895)
+recorded [the separate stage samples](evidence/stages-8455dbf.csv) for
+`8455dbf` at compiler `6057e13`. For 256 rows the last-column filter made
+331 logical reads and skipped 383,669 live cells. The checksum made 384,256
+reads including its predicate pass. The two queries return different results.
