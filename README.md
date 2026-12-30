@@ -21,7 +21,7 @@ The profiles share schema, predicate and aggregate logic. Separate entry points
 keep storage choices outside the scan loop. Each profile must demonstrate its
 cost in generated code and measurements.
 
-[Column MVP roadmap and exit tests](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
+[Architecture](docs/architecture.md) · [Roadmap and exit tests](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
 
 ## Licensing
 

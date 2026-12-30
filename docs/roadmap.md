@@ -7,6 +7,8 @@ with an independent row model and reports where the time and memory went.
 The scalar implementation must pass on its own. Planned wider SIMD can
 proceed in parallel without delaying this milestone.
 
+[Architecture, cost model and next experiments](architecture.md)
+
 ## What runs today
 
 The [Column guide](column.md) explains how to run the generated scan and
@@ -113,9 +115,15 @@ safety checks enabled.
 ## Crank alignment and wider SIMD
 
 CI pins [6057e13](https://github.com/CristianNichifor/crank-lang/tree/6057e1315eb661cef838f783994c6f9b3f2bf5d3).
-The reviewed Crank dev revision [a32a05e](https://github.com/CristianNichifor/crank-lang/tree/a32a05e834ef83b2b9887477b8a5840905c6c753)
-has the same [explicit SIMD specification](https://github.com/CristianNichifor/crank-lang/blob/a32a05e834ef83b2b9887477b8a5840905c6c753/SPEC.md#explicit-simd).
-Only the 128-bit shape is implemented there. Update the compiler pin in
+That pin admits two u64 lanes. Crank dev at
+[4c2ab07](https://github.com/CristianNichifor/crank-lang/tree/4c2ab07d8df92d5a29aba873db8167ba6960bb0c)
+also implements [portable 256-bit vectors](https://github.com/CristianNichifor/crank-lang/blob/4c2ab07d8df92d5a29aba873db8167ba6960bb0c/SPEC.md#explicit-simd)
+and [checked slice transfers](https://github.com/CristianNichifor/crank-lang/blob/4c2ab07d8df92d5a29aba873db8167ba6960bb0c/docs/reference/simd-slice.md).
+Both vector widths have 16-byte alignment. The wider value may lower to
+two 128-bit blocks or scalar lanes. The [wider SIMD design](https://github.com/CristianNichifor/crank-lang/blob/4c2ab07d8df92d5a29aba873db8167ba6960bb0c/docs/design/wider-simd.md)
+leaves 512 bits and dedicated AVX2 and AVX-512 paths open.
+
+Update the compiler pin in
 a dedicated qualification PR after a new revision passes the unchanged
 scalar corpus. Never depend on a moving compiler branch.
 
@@ -123,7 +131,7 @@ scalar corpus. Never depend on a moving compiler branch.
 | --- | ---: | --- |
 | Scalar | 1 | Always available. Keep a direct scalar call and checked arithmetic. |
 | 128-bit | 2 | Retain the isolated comparison. The current freestanding profile lowers vectors to scalar operations. Inspect hosted native code separately. |
-| Planned 256-bit | 4 | Once specified and implemented, compare against scalar and 128 on the same host. Test 3/4/5-row tails and every live length. |
+| Portable 256-bit candidate | 4 | On a qualified pin, compare with scalar, one 128-bit block and two grouped 128-bit blocks on the same host. Test 3/4/5-row tails and every live length. |
 | Planned 512-bit | 8 | Qualify independently against scalar, 128 and 256 on capable hardware. Test 7/8/9-row tails, frequency effects and sustained bandwidth. |
 
 Keep vector types internal and the slice ABI unchanged. Choose the supported
