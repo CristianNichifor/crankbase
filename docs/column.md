@@ -127,3 +127,26 @@ reported the following raw sizes in bytes at the same compiler pin.
 
 These measurements precede the filtered export. Equal sizes alone do not
 establish identical machine code.
+
+## Two-lane trial
+
+[The isolated trial](../engine/column/vector.crk) exports a scalar comparator
+and an explicit two-lane u64 filter. Its mask skips the contribution of
+unselected cells. Both projected cells are loaded for each full pair.
+Unsigned lane wrap, horizontal reduction and the odd tail each have a separate
+overflow check. The production reader imports neither trial export.
+
+Run `bash benchmarks/vector.sh ../crank-column /tmp/column-trial` with a
+fresh output path on Linux. The pinned compiler keeps scalar lowering for
+freestanding targets. The script tests that object and the hosted native
+SIMD build against Python before timing only the hosted build. Inspect
+`disassembly.txt` for packed operations in the actual loop.
+
+[The driver](../benchmarks/vector.c) builds a two-column page outside
+the timed region. It uses 255 and 256 live rows and five cutoffs on a
+deterministic permutation of the lane indices. Each variant warms up for
+100 calls. Six pairs alternate the starting variant. Each CSV sample covers
+10,000 calls including the C boundary, validation and output stores. The
+page stays warm. The report includes host and build information. Runner
+contention and CPU frequency are uncontrolled. Elapsed time is descriptive,
+with no pass threshold. Instruction counts remain unmeasured.

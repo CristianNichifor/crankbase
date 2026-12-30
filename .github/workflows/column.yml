@@ -92,6 +92,8 @@ jobs:
           test "$(nm -g --defined-only "$RUNNER_TEMP/pack/module.o" | awk '/ T cb_/ {print $3}')" = cb_transpose
       - name: Compare native page exports with seeded rows
         run: python3 benchmarks/test_pages.py "$RUNNER_TEMP/freestanding" "$RUNNER_TEMP/pack"
+      - name: Check both vector builds and sample the hosted kernel
+        run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
       - name: Sanitize the hosted scan across a page boundary
         run: |
           out="$RUNNER_TEMP/sanitize"
@@ -108,6 +110,10 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/evidence.json
+          path: |
+            ${{ runner.temp }}/evidence.json
+            ${{ runner.temp }}/vector/host.txt
+            ${{ runner.temp }}/vector/disassembly.txt
+            ${{ runner.temp }}/vector/samples.csv
           if-no-files-found: error
           retention-days: 14
