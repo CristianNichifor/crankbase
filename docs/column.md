@@ -205,3 +205,33 @@ a constant column took 24 bytes and runs of eight took 520 bytes. Runs of
 two tied at 2,056 bytes including the tag and used plain encoding. These
 fixtures establish the fallback rule. Real column distributions and sustained
 decode costs still need evaluation.
+
+## Prebuilt page runner
+
+[The hosted runner](../engine/column/prebuilt.crk) reads a single experimental
+binary request from stdin. The 12-byte header contains ASCII `CBQ1`, a
+little-endian u32 row count (1–100,000,000), a u16 width (1–1,500) and a
+u16 projection. All multibyte fields and cells are little-endian. Supply
+exactly ceil(rows / 256) pages of width × 256 u64 cells, with complete
+strides even on a short final page. The runner decodes 4 KiB blocks into a
+single reusable page. Truncation, trailing bytes, malformed dimensions or
+aggregate overflow return status 1 without a partial result.
+
+Projection 65535 returns the seven checksum fields described above. For a
+zero-based column index, the six decimal lines give rows, matches, the checked
+sum of matching values, key reads, value reads and distinct skipped live cells.
+Projecting column zero counts selected keys again as values. Logical skips
+apply to the scan only. The runner still reads and decodes the whole stream.
+
+```sh
+out=$(mktemp -d)
+../crank-column/crank build engine/column/prebuilt.crk --target native --release --memory-limit 3072000 -o "$out/query"
+python3 benchmarks/test_query.py "$out/query/program"
+```
+
+The [stage driver](../benchmarks/stages.c) uses preallocated buffers and
+records six rounds after one warmup for each of 255 and 256 rows. CI saves
+`query/stages.csv`. Generation, tiled transpose and checksum each run once
+per sample. Divide the projected sum interval by its filter call count.
+Logical reads and skips are per query. Row verification and physical layout
+checks run outside the timed intervals. No disk reads enter these timings.
