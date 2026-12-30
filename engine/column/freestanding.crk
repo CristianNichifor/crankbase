@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 module freestanding
 import pax.{PageStats, ScanError, scan_page, scan_projected}
+import zones.{filtered}
 
 // Experimental exports. The caller supplies five disjoint output slots.
 // None of them change if validation or aggregation fails.
@@ -52,4 +53,15 @@ test "errors leave the caller's output unchanged" {
     assert(rejected(data, mut out[0..5], ScanError.Overflow))
     assert(rejected(data[0..1], mut out[0..5], ScanError.BadPage))
     for value in out { assert_equal(value, 17) }
+}
+
+// This query omits the all-row checksum. A page with no matches needs
+// no reads of the projected values.
+export extern "C" fn cb_filtered(page: []u64, rows: usize, column: usize, use_zones: bool, output: mut []u64) -> ScanError!void {
+    if output.len != 4 { fail ScanError.BadOutput }
+    let stats = try filtered(page, rows, column, use_zones)
+    output[0] = stats.selected as u64
+    output[1] = stats.total
+    output[2] = stats.key_reads as u64
+    output[3] = stats.value_reads as u64
 }
