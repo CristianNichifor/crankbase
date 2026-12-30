@@ -1,0 +1,29 @@
+# CrankBase
+
+An experimental database written in [Crank](https://github.com/CristianNichifor/crank-lang).
+The first question is how much work a scan can skip when only a few columns
+of a wide table matter.
+
+**Status** · Design and repository setup. No runnable engine, stable file format
+or published performance results yet.
+
+## One kernel, three native profiles
+
+| Profile | First milestone | Evidence |
+| --- | --- | --- |
+| Column | Read-only scans of immutable pages | Match an independent row model on full and partial pages |
+| Row | Indexed lookups and durable batches | Recover every acknowledged batch under simulated failures |
+| Hybrid | Consistent reads during compaction | Match snapshot results while measuring commit latency and scan throughput |
+
+The profiles share schema, predicate and aggregate logic. Separate entry points
+keep storage choices outside the scan loop. Each profile must demonstrate its
+cost in generated code and measurements.
+
+[Read the implementation plan](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
+
+## Licensing
+
+The [engine](engine/LICENSE) is source-available under FSL-1.1-ALv2.
+Each version gains Apache-2.0 terms after two years. Clients, drivers, SDKs,
+benchmarks, examples, documentation and tools use [Apache-2.0](docs/LICENSE)
+from the outset. See the [licensing map](LICENSE) for exact boundaries.

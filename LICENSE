@@ -1,0 +1,19 @@
+CrankBase licensing map
+Copyright 2026 Cristian Nichifor
+
+The following terms apply to original CrankBase files by path, recursively.
+These are separate grants for different files, not a choice between licences.
+
+engine/  (including its shared kernel, column, row and hybrid profiles)
+    Functional Source License 1.1, ALv2 Future License (FSL-1.1-ALv2).
+    See engine/LICENSE. Each version receives an additional Apache-2.0
+    licence on the second anniversary of its availability under the FSL.
+
+clients/, drivers/, sdks/, benchmarks/, examples/, docs/, tools/,
+.github/ and root project files
+    Apache License, Version 2.0 (Apache-2.0). See docs/LICENSE or the
+    corresponding directory's LICENSE file.
+
+Third-party material retains its existing terms and notices. Licence texts
+are reproduced under their respective terms. No rights to engine code are
+granted by the Apache-2.0 licence on a client or example.
