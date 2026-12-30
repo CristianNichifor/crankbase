@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module freestanding
+import pax.{PageStats, ScanError, scan_page, scan_projected}
+
+// Experimental exports. The caller supplies five disjoint output slots.
+// None of them change if validation or aggregation fails.
+fn store_stats(output: mut []u64, stats: PageStats) {
+    output[0] = stats.rows as u64
+    output[1] = stats.columns as u64
+    output[2] = stats.selected as u64
+    output[3] = stats.total
+    output[4] = stats.weighted
+}
+
+export extern "C" fn cb_scan(page: []u64, rows: usize, output: mut []u64) -> ScanError!void {
+    if output.len != 5 { fail ScanError.BadOutput }
+    let stats = try scan_page(page, rows)
+    store_stats(mut output, stats)
+}
+
+export extern "C" fn cb_project(page: []u64, rows: usize, column: usize, output: mut []u64) -> ScanError!void {
+    if output.len != 5 { fail ScanError.BadOutput }
+    let stats = try scan_projected(page, rows, column)
+    store_stats(mut output, stats)
+}
+
+test "exports report the full scan and a projection" {
+    let data = [512]u64 { repeat 4 }
+    mut out = [5]u64 { repeat 0 }
+    try cb_scan(data, 3, mut out)
+    assert_equal(out[0], 3)
+    assert_equal(out[1], 2)
+    assert_equal(out[2], 3)
+    assert_equal(out[3], 24)
+    assert_equal(out[4], 36)
+    try cb_project(data, 3, 1, mut out)
+    assert_equal(out[1], 1)
+    assert_equal(out[3], 12)
+    assert_equal(out[4], 24)
+}
+
+fn rejected(data: []u64, output: mut []u64, expected: ScanError) -> bool {
+    cb_scan(data, 2, mut output) catch |why| { return why == expected }
+    return false
+}
+
+test "errors leave the caller's output unchanged" {
+    let data = [256]u64 { repeat int.max_value(u64) }
+    mut out = [6]u64 { repeat 17 }
+    assert(rejected(data, mut out[0..4], ScanError.BadOutput))
+    assert(rejected(data, mut out, ScanError.BadOutput))
+    assert(rejected(data, mut out[0..5], ScanError.Overflow))
+    assert(rejected(data[0..1], mut out[0..5], ScanError.BadPage))
+    for value in out { assert_equal(value, 17) }
+}

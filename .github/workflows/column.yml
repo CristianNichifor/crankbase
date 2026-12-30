@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Column
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Native scan size (full processes 100 million rows)
+        type: choice
+        options: [chunk, full]
+        default: chunk
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: crankbase
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      ENGINE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
+      COMPILER_REV: 6057e1315eb661cef838f783994c6f9b3f2bf5d3
+      PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chunk' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crankbase
+          ref: ${{ env.ENGINE_REV }}
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: CristianNichifor/crank-lang
+          path: crank-lang
+          ref: ${{ env.COMPILER_REV }}
+          persist-credentials: false
+      - name: Verify revisions
+        run: |
+          git log -1 --format=%H
+          git -C ../crank-lang log -1 --format=%H
+          test "$(git rev-parse HEAD)" = "$ENGINE_REV"
+          test "$(git -C ../crank-lang rev-parse HEAD)" = "$COMPILER_REV"
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.14.0'
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version: '24.11.1'
+          package-manager-cache: false
+      - name: Install LLVM from the compiler's signed repository configuration
+        working-directory: crank-lang
+        run: |
+          bash scripts/ci_llvm_repository.sh
+          sudo apt-get -o Acquire::Retries=6 install --no-install-recommends -y clang-22 lld-22 libclang-rt-22-dev
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Check formatting, types and backend agreement
+        run: |
+          clang --version
+          wasm-ld --version
+          for file in engine/column/*.crk; do
+            ../crank-lang/crank fmt --check "$file"
+            ../crank-lang/crank check "$file"
+            if grep -q '^test ' "$file"; then
+              ../crank-lang/crank test "$file" --backend all --steps 50000000
+            fi
+          done
+          python3 -m unittest discover -s benchmarks
+      - name: Build freestanding exports and record object sizes
+        run: |
+          src=engine/column/freestanding.crk
+          ../crank-lang/crank build "$src" --profile freestanding --target native --release -o "$RUNNER_TEMP/native"
+          nm -g "$RUNNER_TEMP/native/module.o"
+          wc -c "$RUNNER_TEMP/native/module.o"
+          for backend in clang direct; do
+            ../crank-lang/crank build "$src" --profile freestanding --target wasm \
+              --wasm-backend "$backend" --release -o "$RUNNER_TEMP/$backend"
+            wc -c "$RUNNER_TEMP/$backend/module.wasm"
+          done
+      - name: Sanitize the hosted scan across a page boundary
+        run: |
+          out="$RUNNER_TEMP/sanitize"
+          ../crank-lang/crank build engine/column/main.crk --target native --emit c -o "$out"
+          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -fno-omit-frame-pointer "$out/module.c" -lm -o "$out/scan"
+          printf '257\n' | "$out/scan" > "$out/actual"
+          PYTHONPATH=benchmarks python3 -c 'import oracle, sys; sys.stdout.buffer.write(oracle.expected(257))' > "$out/expected"
+          diff -u "$out/expected" "$out/actual"
+      - name: Verify release executable against the row model
+        run: |
+          python3 benchmarks/column.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" > "$RUNNER_TEMP/evidence.json"
+          python3 -m json.tool "$RUNNER_TEMP/evidence.json"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence.json
+          if-no-files-found: error
+          retention-days: 14

@@ -2,7 +2,7 @@
 
 ## 1. Column
 
-Start with a scalar scan of caller-owned data. Store each column together
+The [scalar scan](column.md) operates on caller-owned data. Store each column together
 within a page (PAX). A page holds up to 256 rows of 1,500 unsigned 64-bit
 values in 3,072,000 bytes. Reuse the page across a 65,536-row logical chunk.
 Keep the kernel independent of file I/O and the host runtime.
@@ -16,6 +16,13 @@ against the scalar result and report the cells read and skipped.
 The [CrankScope reference workload](https://github.com/CristianNichifor/crank-lang/tree/70307d3ef73463b34a3bc5c2e7c5908d40a5b1da/benchmarks/crankdb)
 includes page generation. Its elapsed time cannot establish database throughput.
 Report kernel timings and storage I/O separately.
+
+Next, transpose row input into pages in bounded tiles. Verify each cell and
+check that padding stays untouched. Then add verified zone maps, compare
+128-bit SIMD with scalar scans and measure codecs individually. Bulk ingest
+belongs in a separate writer. Sync immutable segments and their directory
+entries before atomic manifest replacement, sync the directory again before
+acknowledgement and test crash recovery at every boundary.
 
 ## 2. Row
 

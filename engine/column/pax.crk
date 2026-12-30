@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module pax
+
+pub const COLUMNS: usize = 1500
+pub const PAGE_ROWS: usize = 256
+pub const PAGE_CELLS: usize = PAGE_ROWS * COLUMNS
+pub const CHUNK_ROWS: usize = 65536
+
+pub error ScanError {
+    BadPage = "invalid PAX dimensions",
+    BadColumn = "projection outside page",
+    Overflow = "aggregate exceeds u64",
+    BadOutput = "expected five result slots",
+}
+
+pub type PageStats {
+    rows: usize
+    columns: usize
+    selected: usize
+    total: u64
+    weighted: u64
+}
+
+// The physical stride stays fixed on a short final page. Only the empty
+// input has no columns. The hosted profile checks its exact schema width.
+fn page_width(cells: usize, rows: usize) -> ScanError!usize {
+    if rows == 0 and cells == 0 { return 0 }
+    if rows == 0 or rows > PAGE_ROWS { fail ScanError.BadPage }
+    if cells == 0 or cells > PAGE_CELLS or cells % PAGE_ROWS != 0 {
+        fail ScanError.BadPage
+    }
+    return cells / PAGE_ROWS
+}
+
+pub fn scan_page(page: []u64, rows: usize) -> ScanError!PageStats {
+    let width = try page_width(page.len, rows)
+    return try reduce_columns(page, rows, 0, width)
+}
+
+// Count only the projected column in the aggregates. The predicate always
+// reads column zero and the weight always uses the physical column index.
+pub fn scan_projected(page: []u64, rows: usize, column: usize) -> ScanError!PageStats {
+    let width = try page_width(page.len, rows)
+    if column >= width { fail ScanError.BadColumn }
+    return try reduce_columns(page, rows, column, column + 1)
+}
+
+fn reduce_columns(page: []u64, rows: usize, first: usize, end: usize) -> ScanError!PageStats {
+    mut keep = [PAGE_ROWS]bool { repeat false }
+    mut selected: usize = 0
+    for i in 0..rows {
+        keep[i] = page[i] < 256
+        if keep[i] { selected += 1 }
+    }
+
+    mut total: u64 = 0
+    mut weighted: u64 = 0
+    for column in first..end {
+        let start = column * PAGE_ROWS
+        let live = page[start..start + rows]
+        mut subtotal: u64 = 0
+        for i in 0..live.len {
+            let value = live[i]
+            total = int.checked_add(total, value) catch fail ScanError.Overflow
+            if keep[i] {
+                subtotal = int.checked_add(subtotal, value) catch fail ScanError.Overflow
+            }
+        }
+        let contribution = int.checked_mul(subtotal, (column + 1) as u64) catch fail ScanError.Overflow
+        weighted = int.checked_add(weighted, contribution) catch fail ScanError.Overflow
+    }
+    return PageStats { rows: rows, columns: end - first, selected: selected, total: total, weighted: weighted }
+}
+
+test "empty input needs no backing storage" {
+    let data = [1]u64 { 42 }
+    let result = try scan_page(data[0..0], 0)
+    assert_equal(result.rows, 0)
+    assert_equal(result.columns, 0)
+    assert_equal(result.selected, 0)
+    assert_equal(result.total, 0)
+    assert_equal(result.weighted, 0)
+}
+
+fn invalid(page: []u64, rows: usize) -> bool {
+    let result = scan_page(page, rows) catch |why| { return why == ScanError.BadPage }
+    return false
+}
+
+test "dimensions are validated before indexing" {
+    let data = [512]u64 { repeat 1 }
+    assert(invalid(data[0..0], 1))
+    assert(invalid(data, 0))
+    assert(invalid(data, 257))
+    assert(invalid(data[0..511], 1))
+    assert(invalid(data[0..2], 2))
+    assert_equal(try page_width(PAGE_CELLS, PAGE_ROWS), COLUMNS)
+    assert_equal(page_width(PAGE_CELLS + PAGE_ROWS, 1) catch 0, 0)
+}
+
+test "full page includes the last lane" {
+    mut data = [PAGE_ROWS]u64 { repeat 256 }
+    data[PAGE_ROWS - 1] = 9
+    let stats = try scan_page(data, PAGE_ROWS)
+    assert_equal(stats.selected, 1)
+    assert_equal(stats.total, 65289)
+    assert_equal(stats.weighted, 9)
+}
+
+test "partial page skips padding and uses a strict threshold" {
+    mut data = [512]u64 { repeat 888 }
+    data[0] = 256
+    data[1] = 255
+    data[256] = 5
+    data[257] = 3
+    let stats = try scan_page(data, 2)
+    assert_equal(stats.rows, 2)
+    assert_equal(stats.columns, 2)
+    assert_equal(stats.selected, 1)
+    assert_equal(stats.total, 519)
+    assert_equal(stats.weighted, 261)
+}
+
+fn bad_projection(data: []u64, column: usize) -> bool {
+    let result = scan_projected(data, 2, column) catch |why| { return why == ScanError.BadColumn }
+    return false
+}
+
+test "projection excludes other columns and keeps the original weight" {
+    mut data = [768]u64 { repeat int.max_value(u64) }
+    data[0] = 7
+    data[1] = 300
+    data[512] = 16
+    data[513] = 90
+    let stats = try scan_projected(data, 2, 2)
+    assert_equal(stats.columns, 1)
+    assert_equal(stats.selected, 1)
+    assert_equal(stats.total, 106)
+    assert_equal(stats.weighted, 48)
+    let keys = try scan_projected(data, 2, 0)
+    assert_equal(keys.total, 307)
+    assert_equal(keys.weighted, 7)
+    assert(bad_projection(data, 3))
+    assert(bad_projection(data, int.max_value(usize)))
+}
+
+fn overflows(data: []u64) -> bool {
+    let result = scan_page(data, 1) catch |why| { return why == ScanError.Overflow }
+    return false
+}
+
+test "sum, weight and weighted addition overflow are recoverable" {
+    mut data = [512]u64 { repeat 0 }
+    data[0] = int.max_value(u64)
+    let stats = try scan_page(data, 1)
+    assert_equal(stats.total, int.max_value(u64))
+    data[256] = 1
+    assert(overflows(data))
+    data[0] = 0
+    data[256] = int.max_value(u64)
+    assert(overflows(data))
+    data[0] = 2
+    data[256] = int.max_value(u64) / 2
+    assert(overflows(data))
+}
