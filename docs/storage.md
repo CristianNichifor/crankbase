@@ -100,3 +100,31 @@ loader against a previously published directory whose manifest has gone
 missing. Investigate the damage before any writes. A failed unlink of the
 writer marker can also leave it behind after a successful publication.
 The same exclusive recovery procedure applies.
+
+## Indexed projections
+
+Run the native `engine/column/indexer.crk` executable in a writable snapshot
+directory after loading or appending. It validates each complete segment,
+including length, checksum and padding, before atomically replacing its
+index and syncing the directory. Reserve names starting with `c` followed
+by the segment ID in 16 lowercase hex digits. The indexer prints the number
+of indexed segments. Publication is per segment. After interruption or a
+new append, rerun it to complete coverage. The manifest and segments stay
+unchanged.
+
+Each index starts with eight little-endian u64 fields in order — magic
+`0x31584343`, version 1, width, batch ID, segment ID, rows, segment checksum
+and page count. Each column has one little-endian IEEE CRC32 over its
+2,048-byte stripes in page order, including padding. A final little-endian
+CRC32 covers the header and array. This costs 6,068 bytes at width 1,500.
+
+Run `engine/column/selective.crk` in the same directory with the reader's
+two-byte column request and EOF. It rejects 65535. For each segment it
+checks the index against the manifest, verifies the segment header and size,
+and reads column zero and the requested column by offset, once for column
+zero alone. Only after padding and CRC checks pass does it emit the six
+result fields. Missing, stale or damaged indexes cause failure.
+
+**Integrity scope matters.** Unselected payload corruption can go undetected
+by this path. Use the default reader for full verification. CRCs detect
+accidental damage and offer no authentication.

@@ -33,8 +33,13 @@ against the Python model, including CrankBase-specific page accounting.
 The same tables serve both queries. SQL text, versions, binary hashes,
 CPU affinity, file sizes and raw measurements are in `databases.json`.
 
-Each engine gets one warm-up per query followed by six rounds covering
-every order once. Each read is a new process confined to the same logical
+After one warm-up per query, six checksum rounds cover every order once.
+Eight projection rounds rotate and reverse the four paths, including
+[selective verification](storage.md#indexed-projections). Each path occupies
+each position twice. Index construction is timed separately. Separate
+instrumented CrankBase builds count regular-file bytes returned by read
+and pread, including metadata. These counts cannot establish physical disk
+traffic or page cache misses. Each read is a new process confined to the same logical
 CPU with taskset. SQL query parallelism is set to one. The OS page cache
 is uncontrolled. GNU time reports peak process RSS in KiB. No cross-engine
 memory cap is imposed. CrankBase retains its 4 MiB reader heap limit.
