@@ -58,7 +58,7 @@ RECORD = """
 def instrument(src):
     """Refuse to build when a timing boundary no longer matches exactly once."""
     versions = src / "versions.crk"
-    updates = src / "updates.crk"
+    updates = src / "cvm1_updates.crk"
     replace_once(versions, "pub type Versions {", TRACE + "\npub type Versions {")
     for marker in ("fn prepare(file: mut host.FileAccess, end: usize, data: []u8",
                    "fn extend(folder: ref host.DirectoryAccess, end: usize, data: []u8",
@@ -128,7 +128,7 @@ def build(compiler: Path, work: Path) -> Path:
         shutil.copyfile(path, src / path.name)
     instrument(src)
     out = work / "probe"
-    subprocess.run([sys.executable, compiler / "crank", "build", src / "updates.crk",
+    subprocess.run([sys.executable, compiler / "crank", "build", src / "cvm1_updates.crk",
                     "--target", "native", "--release", "--memory-limit", "8MiB", "-o", out],
                    check=True, stdout=sys.stderr, timeout=180)
     return out / "program"

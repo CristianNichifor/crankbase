@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 // Offline latest-value export. Hold the writer lock through replay and output.
+module journal_current
 import "core:dir"
 import "core:file_lock"
 import "core:host"
@@ -9,7 +10,7 @@ import journal.{FRAME}
 import rotation.{restore}
 import versions.{KEYS}
 
-fn main(system: host.Host) -> i32 {
+pub fn launch(system: host.Host) -> i32 {
     mut heap = system_allocator()
     let name = path.parse(mut heap, "store") catch { return 1 }
     let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
@@ -26,4 +27,8 @@ fn main(system: host.Host) -> i32 {
         }
     }
     return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    return launch(move system)
 }

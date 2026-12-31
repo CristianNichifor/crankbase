@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checkpoint the measured CBJ2 store, then cross its sealed LSN and restart."""
 
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import struct
 import subprocess
 from time import perf_counter_ns
@@ -9,7 +9,7 @@ from time import perf_counter_ns
 from journal_load import files, PEERS
 from latency import worker_command
 from resident import serve
-from stress import REPLY
+from stress import HEADER, REPLY
 from summary import require
 from sustained import packet
 from test_journal64 import group
@@ -23,6 +23,16 @@ def digest(data):
 
 def current(work, bins):
     return digest(subprocess.check_output(worker_command(bins["journal_current"]), cwd=work, timeout=180))
+
+
+def split_exports(work, bins):
+    # Stream each CBI1 batch through the driver without buffering a chunk.
+    hashes = []
+    for key in ("journal_sealed", "journal_tail"):
+        with subprocess.Popen(worker_command(bins[key]), cwd=work, stdout=subprocess.PIPE) as child:
+            hashes.append(file_digest(child.stdout, "sha256").hexdigest())
+            require(child.wait(timeout=30) == 0, "CBJ2 history export failed")
+    return hashes
 
 
 def collect(work, compiler, bins, endurance):
@@ -48,9 +58,10 @@ def collect(work, compiler, bins, endurance):
                 peer.sendall(packet(0, rounds + 1))
                 replies.extend(REPLY.pack(*receive(peer)))
     latest = current(work, bins)
+    exports = split_exports(work, bins)
     return dict(elapsed_ns=elapsed, peak_rss_kib=int(rss.read_text()), sealed_up_to_lsn=int(result),
                 manifest=head.hex(), sealed=sealed, resumed=files(folder), replies=replies.hex(),
-                current_sha256=[before, after, latest])
+                current_sha256=[before, after, latest], export_sha256=exports)
 
 
 def render(data, endurance):
@@ -74,6 +85,11 @@ def render(data, endurance):
     sequences = [s["sequence"] for s in samples[-PEERS:]]
     before = digest(b"".join(packet(k, rounds, seq) for k, seq in enumerate(sequences)))
     after = digest(record + b"".join(packet(k, rounds, sequences[k]) for k in range(1, PEERS)))
+    sealed = sha256(HEADER.pack(b"CBI1", 1500, 0, rows, 1))
+    for slot in sorted(range(rows), key=lambda i: samples[i]["sequence"]):
+        sealed.update(packet(slot % PEERS, slot // PEERS + 1)[HEADER.size:])
+    tail = digest(HEADER.pack(b"CBI1", 1500, 0, 1, 2) + record[HEADER.size:])
+    require(data["export_sha256"] == [sealed.hexdigest(), tail], "split history export differs")
     require(data["current_sha256"] == [before, before, after], "wrong current keys across rotation")
     replies = b"".join(REPLY.pack(seq, rows) for seq in sequences) + REPLY.pack(first, first)
     replies += b"".join(REPLY.pack(seq, first) for seq in [first, *sequences[1:]])
@@ -87,4 +103,5 @@ def render(data, endurance):
         f"{observed['journal_bytes']/2**20:.2f} |", "",
         "The writer stopped before rotation. Time covers the checkpoint command including process startup. "
         "Reclaimed bytes count the removed journal only. PAX and index hashes matched the scheduled history. "
-        "All 64 latest retries matched before the new write and again after restart."])
+        "All 64 latest retries matched before the new write and again after restart. "
+        "Both CBI1 exports preserved the full history in LSN order."])

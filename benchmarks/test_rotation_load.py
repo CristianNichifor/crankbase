@@ -35,7 +35,9 @@ class RotationReceipt(unittest.TestCase):
         retries = [(seq, 64) for seq in sequences] + [(65, 65), (65, 65)]
         retries += [(seq, 65) for seq in sequences[1:]]
         current = digest(b"".join(records))
-        self.data = dict(manifest=head.hex(), sealed_up_to_lsn=64, sealed=hashes,
+        batch1 = struct.pack("<4sHHIQ", b"CBI1", 1500, 0, 64, 1) + b"".join(row[20:] for row in records[::-1])
+        batch2 = struct.pack("<4sHHIQ", b"CBI1", 1500, 0, 1, 2) + appended[20:]
+        self.data = dict(export_sha256=[digest(batch1), digest(batch2)], manifest=head.hex(), sealed_up_to_lsn=64, sealed=hashes,
                          resumed={**hashes, "JOURNAL.NEXT": next_hash},
                          current_sha256=[current, current, digest(appended + b"".join(records[1:]))],
                          replies=b"".join(struct.pack("<QQ", *pair) for pair in retries).hex(),

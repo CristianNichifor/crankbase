@@ -238,3 +238,11 @@ order and emits a selected trace in `hybrid/rotation.txt`. It injects
 faults at every traced publication operation and samples the first, middle
 and last of 750 repeated page writes. Each selected operation gets a kill
 before and after plus an I/O failure. Writes also get short and torn cases.
+
+### Writer identities in service receipts
+
+The `journal_server` and `journal_current` binary keys identify the new
+default `updates.crk` and `current.crk` builds. The historical `updates`,
+`current` and `archive` receipt keys still identify CVM1 control binaries
+built from the corresponding `cvm1_` sources. Compare only measurements
+with the same workload, storage format and durability rules.

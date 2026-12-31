@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-import "core:dir"
+// Default bounded CBJ2 entry point. Existing CVM1 stores use cvm1_current.crk.
 import "core:host"
-import versions.{emit_current}
+import journal_current.{launch}
 
 fn main(system: host.Host) -> i32 {
-    let folder = dir.read_only(ref system.files) catch { return 1 }
-    defer dir.discard(move folder)
-    emit_current(ref folder, ref system.stdout) catch { return 1 }
-    return 0
+    return launch(move system)
 }

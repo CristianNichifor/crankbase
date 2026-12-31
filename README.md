@@ -9,6 +9,11 @@ snapshot and verify its projected sums. The file format is experimental.
 
 [Benchmark scorecard](docs/scorecard.md) · [Indexed projections](docs/database-comparison.md#indexed-projection-trial) · [Local server](docs/storage.md#pinned-projection-server) · [Persisted benchmark](docs/mvp.md) · [Streaming receipts](docs/streaming.md) · [Storage and recovery](docs/storage.md)
 
+New [bounded Hybrid update stores](docs/hybrid.md#bounded-versioned-updates)
+use CBJ2 with one offline rotation. Existing CVM1 stores use the explicit
+`cvm1_updates`, `cvm1_current` and `cvm1_archive` commands. The formats are
+experimental and there is no automatic migration.
+
 ## One kernel, three native profiles
 
 | Profile | First milestone | Evidence |

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-import "core:dir"
+// One CBI1 batch. Larger histories use journal_sealed and journal_tail.
 import "core:host"
-import versions.{emit_archive}
+import journal_archive.{export_archive}
 
 fn main(system: host.Host) -> i32 {
-    let folder = dir.read_only(ref system.files) catch { return 1 }
-    defer dir.discard(move folder)
-    emit_archive(ref folder, ref system.stdout) catch { return 1 }
-    return 0
+    return export_archive(move system)
 }

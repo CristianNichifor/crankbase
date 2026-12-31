@@ -167,7 +167,7 @@ def endurance_report(run, profile, plan):
     latency = result["latency"]
     passed = latency["p50_ns"] < 1_500_000 and latency["p99_ns"] < 6_000_000
     times = " | ".join(f"{latency[k + '_ns']/1e6:.3f}" for k in ("p50", "p95", "p99", "p999", "max"))
-    lines = ["### Sustained CBJ2 writes", "",
+    lines = ["### Sustained CBJ2 writes · default bounded writer", "",
              "| Writes | Window s | Writes/s | p50 ms | p95 ms | p99 ms | p99.9 ms | Max ms | Commits | Writes/commit | Outstanding peak | Peak RSS MiB | Targets |",
              "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
              f"| {waves * PEERS:,} | {result['elapsed_ns']/1e9:.3f} | {result['replies_per_second']:.0f} | "

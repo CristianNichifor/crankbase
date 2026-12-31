@@ -52,7 +52,7 @@ and the checkpoint gate are linked separately from release binaries.
 
 | Question | Workload and interpretation |
 | --- | --- |
-| How does one writer handle updates? | One [versioned store](hybrid.md#bounded-versioned-updates) per trial. Each client owns a key, inserts once and updates every 10 ms. The chunk profile schedules 4,096, 8,192 and 65,536 writes with 16, 32 and 64 clients. No store resets occur within a trial. Capacity and retry probes follow the final run. |
+| How does one writer handle updates? | One [CVM1 control store](hybrid.md#bounded-versioned-updates) per trial. Each client owns a key, inserts once and updates every 10 ms. The chunk profile schedules 4,096, 8,192 and 65,536 writes with 16, 32 and 64 clients. No store resets occur within a trial. Capacity and retry probes follow the final run. |
 | Can writers keep up? | 16, 32 and 64 persistent TCP clients each schedule a wide insert every 4 ms. A fourth mode schedules all 256 immediately on 64 connections. Four independent stores per mode produce 1,024 samples. Report achieved replies/s including drain, observed group sizes, p50 below 1.5 ms and p99 below 6 ms. These are short append-only runs. |
 | Where does pressure appear? | Count outstanding scheduled arrivals, send lag and sampled client TCP output queue bytes. Sample server RSS and Linux high-water RSS during each run. Verify every reply, both committed files, overflow refusal and a retry on another peer. Client socket metrics cannot reveal the server's whole queue. |
 | Do checkpoints interfere? | Compare matched schedules with and without checkpoints. Measure loopback wide writes and fresh whole-prefix reads on the same growing tail. Separately measure selective queries on a pinned Column generation during adjacent 255-row checkpoints and during an indexed 65,536-row bulk publication. A p99 increase of 15% or more misses the target. The last trial consumes generated input in another store. |
@@ -93,7 +93,7 @@ each bounded epoch separately in the raw receipt.
 
 ## Commit costs and background work
 
-The versioned writer drains ready requests and publishes at the end of
+The CVM1 control writer drains ready requests and publishes at the end of
 the readiness turn. It has no linger timer. Separate builds limit each
 group to 8 or 16 requests and compare against the regular 64-request cap.
 A full subgroup publishes immediately. Replies can still wait for the
@@ -188,7 +188,7 @@ These eight combinations are separate from the event-trace fault total.
 
 ## Persistent CBJ2 writer
 
-The opt-in [CBJ2 service](../engine/hybrid/journal_server.crk) accepts CBU1
+The default bounded [CBJ2 update service](../engine/hybrid/updates.crk) accepts CBU1
 updates from up to 64 peers. Use a dedicated empty store. Both writers take
 the same VERSIONS.WRITER lock and refuse the other format. There is no
 migration. After a crash, confirm the writer has exited before removing
@@ -216,7 +216,8 @@ checksums and the successor journal. Rotation timing includes command startup
 and excludes the earlier write window. The next update must receive LSN
 65,537. Both before that update and after a further restart, all 64 latest
 retries must return their original assigned sequences and the current high
-watermark. The smoke trial uses 1,280 writes and checks the same transition.
+watermark. After restart, the sealed and successor CBI1 exports must match
+the complete sequence of scheduled updates in commit order. The smoke trial uses 1,280 writes and checks the same transition.
 
 ## Sustained write stalls
 
@@ -242,6 +243,9 @@ outstanding requests to 10,082. Queues can persist across many reply
 gaps. This run lacked syscall instrumentation.
 
 ## Bounded peer admission
+
+The admission and pressure experiments retain CVM1 stores. Their peer
+counts and latency results apply only to those specific executables.
 
 The optional [pressure writer](../engine/hybrid/pressure.crk) returns
 Busy (0, 0) before staging when frame assembly exceeds 15 ms from first
@@ -290,7 +294,7 @@ The driver temporarily raises a lower soft limit and then restores it.
 
 The checksum trial uses eight distinct 384,640-byte inputs and rotates
 four implementations through each timing position twice. FNV-1a 64 is
-the current version log digest. Portable slicing-by-eight CRC32C runs
+the CVM1 control digest. Portable slicing-by-eight CRC32C runs
 both with a fresh 8 KiB table and with a borrowed table initialized once
 before timing. Seed-zero XXH64 processes four 64-bit lanes per stripe.
 The reference implementation checks every result. Neither checksum speed

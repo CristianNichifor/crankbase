@@ -88,11 +88,23 @@ See [loopback writes and interference tests](service.md).
 
 ## Bounded versioned updates
 
-The [update server](../engine/hybrid/updates.crk) is an experimental
-alternative to the single-page tail for measuring a longer write stream.
-It shares the loopback transport and uses a separate directory and format.
-Use an existing empty `store` directory in the working directory. Grant
-IPv4 loopback access only. The server is unauthenticated.
+For a new bounded versioned store, [updates](../engine/hybrid/updates.crk)
+runs the CBJ2 writer. The insert-only server and compact tail use their
+own formats. Use an existing empty `store` directory in the working
+directory. Grant IPv4 loopback access only. The server is unauthenticated.
+Never mix store formats. There is no automatic conversion.
+
+| Task | New CBJ2 store | Existing CVM1 store |
+| --- | --- | --- |
+| Serve versioned updates | [updates](../engine/hybrid/updates.crk) | [cvm1_updates](../engine/hybrid/cvm1_updates.crk) |
+| Read latest values | [current](../engine/hybrid/current.crk) | [cvm1_current](../engine/hybrid/cvm1_current.crk) |
+| Export full history | [archive](../engine/hybrid/archive.crk) | [cvm1_archive](../engine/hybrid/cvm1_archive.crk) |
+| Checkpoint and rotate once | [rotate](../engine/hybrid/rotate.crk) | Unsupported |
+
+Both writers run in the parent directory of `store/`. CBJ2 readers and
+rotation also run there, with the writer stopped. The CVM1 readers run
+inside `store/`. A failed format check requires choosing the matching
+command. Never remove store files to bypass it.
 
 One request contains 12,020 bytes. The header has magic `CBU1`, width
 1,500 (u16), zero flags (u16), row count 1 (u32), and sequence 0 (u64).
@@ -106,11 +118,16 @@ highest committed sequence after this group. A client can retry the
 latest version byte-for-byte, including after reconnect. A stale version,
 gap or content conflict closes that connection. Clients must coordinate
 updates to a shared key. An older version cannot establish retry identity
-after a subsequent update. At 65,536 committed records a valid new update
+after a subsequent update. At 65,536 committed records in the active journal a valid new update
 gets sequence zero and the committed high watermark. This capacity refusal
 leaves the connection available for a retry of the latest version.
 
-The writer holds `VERSIONS.WRITER` and stages at most one update per
+For CBJ2, follow the [checkpoint procedure](#cbj2-checkpoint-and-rotation)
+before admitting further versions. A second rotation is unsupported.
+
+### CVM1 controls and existing stores
+
+The CVM1 writer holds `VERSIONS.WRITER` and stages at most one update per
 ready connection in a group of up to 64. `VERSIONS.WAL` contains the exact
 requests with global sequences assigned in commit order. The 64-byte
 `VERSIONS.MANIFEST` stores eight little-endian u64 words containing
@@ -123,10 +140,10 @@ the single-page writer.
 
 Two read-only programs run in the directory containing the WAL.
 
-- [Current](../engine/hybrid/current.crk) validates all committed frames,
+- [CVM1 current](../engine/hybrid/cvm1_current.crk) validates all committed frames,
   retaining the latest frame per key. It emits complete frames for
   present keys in increasing key order.
-- [Archive](../engine/hybrid/archive.crk) validates a nonempty prefix and
+- [CVM1 archive](../engine/hybrid/cvm1_archive.crk) validates a nonempty prefix and
   streams all its payloads in sequence order on a second pass over that
   same open file. Pipe it to the indexed Column loader in a dedicated
   destination as batch 1. Check both exit codes. A full history has
@@ -173,3 +190,17 @@ remaining journal alone. The [offline current reader](../engine/hybrid/journal_c
 takes the same exclusive lock and emits the latest assigned CBU1 records
 in key order. It cannot run alongside the writer. There is no automatic
 migration, online checkpointing or repeated rotation in this experiment.
+
+### Exporting CBJ2 history
+
+Stop the writer throughout export. The archive command validates the
+checkpoint, index, journal and per-key versions before emitting a CBI1
+batch in LSN order. It refuses empty histories and histories larger than
+65,536 rows. To export a larger rotated history, run
+[journal_sealed](../engine/hybrid/journal_sealed.crk) for batch 1 and
+[journal_tail](../engine/hybrid/journal_tail.crk) for batch 2.
+Load each stream separately into the same empty Column destination in
+that order. Check both exit codes for each pipeline. Split exports require
+a published checkpoint and the tail command requires a nonempty successor.
+The commands acquire the exclusive lock separately. Keep the store
+unchanged between them. Overwritten rows are retained in the history.
