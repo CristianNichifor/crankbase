@@ -1,0 +1,306 @@
+{
+  "engine": {
+    "commit": "ebc10107241b6e08cedda9fe470b621a707c6708",
+    "dirty": false
+  },
+  "compiler": {
+    "commit": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+    "dirty": false
+  },
+  "host": {
+    "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD EPYC 7763 64-Core Processor",
+    "features": "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl tsc_reliable nonstop_tsc cpuid extd_apicid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy svm cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw topoext vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves user_shstk clzero xsaveerptr rdpru arat npt nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold v_vmsave_vmload umip vaes vpclmulqdq rdpid fsrm",
+    "filesystem": "ext2/ext3",
+    "python": "3.14.0",
+    "clang": "Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+    "engine_threads": 1,
+    "cache": "uncontrolled, no eviction between stages"
+  },
+  "profile": "smoke",
+  "columns": 1500,
+  "input_period_sha256": "366ffff0a7c1d7042416350b39ea1f36f4d69ebdbb8ff4116dc7ab78be53e8f4",
+  "scope": "fresh processes, file verification warms cache before append and reopen",
+  "builds": {
+    "loader": {
+      "flags": [
+        "--target",
+        "native",
+        "--release",
+        "--memory-limit",
+        "8MiB"
+      ],
+      "build_ns": 3131287676,
+      "bytes": 104048,
+      "sha256": "974a25d20e9952f78cf2623621f3e5b563c8c12f7fc6f7c49576619f79e4dcf9"
+    },
+    "reader": {
+      "flags": [
+        "--target",
+        "native",
+        "--release",
+        "--memory-limit",
+        "4MiB"
+      ],
+      "build_ns": 2728955781,
+      "bytes": 71048,
+      "sha256": "1f4bb5a6e7808479687287d39e713c0d2b6eb61bcf8e51287b001e6067c5649a"
+    }
+  },
+  "cases": [
+    {
+      "axis": "tail",
+      "round": 1,
+      "prior_rows": 256,
+      "prior_segments": 1,
+      "append_rows": 1,
+      "logical_bytes": 3084000,
+      "pages": 2,
+      "padding_bytes": 3060000,
+      "snapshot_bytes": 6144296,
+      "prior_payload_bytes": 3072000,
+      "net_growth_bytes": 3072112,
+      "manifest_sha256": "2031d2a5381c9370ff9837ddc809e32305e0de73075b611707d6ea131e82bd34",
+      "files": {
+        "MANIFEST": 136,
+        "s0000000000000001": 3072080,
+        "s0000000000000002": 3072080
+      },
+      "samples": [
+        {
+          "stage": "prepare",
+          "elapsed_ns": 13264726,
+          "peak_rss_kib": 7660,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "append",
+          "elapsed_ns": 13060351,
+          "peak_rss_kib": 7608,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "reopen_and_scan_after_append",
+          "elapsed_ns": 6967000,
+          "peak_rss_kib": 4536,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n1500\n1\n2\n75\n197141674\n43043029542\n"
+        },
+        {
+          "stage": "retry",
+          "elapsed_ns": 9696853,
+          "peak_rss_kib": 7624,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "reopen_and_scan_after_retry",
+          "elapsed_ns": 6538373,
+          "peak_rss_kib": 4532,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n1500\n1\n2\n75\n197141674\n43043029542\n"
+        }
+      ]
+    },
+    {
+      "axis": "tail",
+      "round": 1,
+      "prior_rows": 256,
+      "prior_segments": 1,
+      "append_rows": 256,
+      "logical_bytes": 6144000,
+      "pages": 2,
+      "padding_bytes": 0,
+      "snapshot_bytes": 6144296,
+      "prior_payload_bytes": 3072000,
+      "net_growth_bytes": 3072112,
+      "manifest_sha256": "a6e62d99f7e8fdeecaff6fb2aaea8536d33589f1e45d8bd9b441c88dc2a11d24",
+      "files": {
+        "MANIFEST": 136,
+        "s0000000000000001": 3072080,
+        "s0000000000000002": 3072080
+      },
+      "samples": [
+        {
+          "stage": "prepare",
+          "elapsed_ns": 12776182,
+          "peak_rss_kib": 7496,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "append",
+          "elapsed_ns": 14895561,
+          "peak_rss_kib": 7652,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "reopen_and_scan_after_append",
+          "elapsed_ns": 7064221,
+          "peak_rss_kib": 4536,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "512\n1500\n1\n2\n136\n392806400\n78052176880\n"
+        },
+        {
+          "stage": "retry",
+          "elapsed_ns": 11903579,
+          "peak_rss_kib": 7624,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "reopen_and_scan_after_retry",
+          "elapsed_ns": 6911727,
+          "peak_rss_kib": 4452,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "512\n1500\n1\n2\n136\n392806400\n78052176880\n"
+        }
+      ]
+    },
+    {
+      "axis": "tail",
+      "round": 1,
+      "prior_rows": 256,
+      "prior_segments": 1,
+      "append_rows": 257,
+      "logical_bytes": 6156000,
+      "pages": 3,
+      "padding_bytes": 3060000,
+      "snapshot_bytes": 9216296,
+      "prior_payload_bytes": 3072000,
+      "net_growth_bytes": 6144112,
+      "manifest_sha256": "3410e83989912c38e36a13cb136006956d6d3769c405ab089634996fa3b0dda3",
+      "files": {
+        "MANIFEST": 136,
+        "s0000000000000001": 3072080,
+        "s0000000000000002": 6144080
+      },
+      "samples": [
+        {
+          "stage": "prepare",
+          "elapsed_ns": 12668713,
+          "peak_rss_kib": 7496,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "append",
+          "elapsed_ns": 19754521,
+          "peak_rss_kib": 7496,
+          "fs_inputs": 0,
+          "fs_outputs": 12016,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "reopen_and_scan_after_append",
+          "elapsed_ns": 8796398,
+          "peak_rss_kib": 4500,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "513\n1500\n1\n3\n136\n393576618\n78052176880\n"
+        },
+        {
+          "stage": "retry",
+          "elapsed_ns": 14849956,
+          "peak_rss_kib": 7496,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "reopen_and_scan_after_retry",
+          "elapsed_ns": 8569185,
+          "peak_rss_kib": 4524,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "513\n1500\n1\n3\n136\n393576618\n78052176880\n"
+        }
+      ]
+    },
+    {
+      "axis": "segments",
+      "round": 1,
+      "prior_rows": 512,
+      "prior_segments": 2,
+      "append_rows": 1,
+      "logical_bytes": 6156000,
+      "pages": 3,
+      "padding_bytes": 3060000,
+      "snapshot_bytes": 9216408,
+      "prior_payload_bytes": 6144000,
+      "net_growth_bytes": 3072112,
+      "manifest_sha256": "be2486007c75874c5e31c5c3649d18d318c5a017aae79cd9c92aeda66ac614da",
+      "files": {
+        "MANIFEST": 168,
+        "s0000000000000001": 3072080,
+        "s0000000000000002": 3072080,
+        "s0000000000000003": 3072080
+      },
+      "samples": [
+        {
+          "stage": "prepare",
+          "elapsed_ns": 12609487,
+          "peak_rss_kib": 7624,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "prepare",
+          "elapsed_ns": 14667671,
+          "peak_rss_kib": 7524,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "append",
+          "elapsed_ns": 14804581,
+          "peak_rss_kib": 7472,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "3\n"
+        },
+        {
+          "stage": "reopen_and_scan_after_append",
+          "elapsed_ns": 8603489,
+          "peak_rss_kib": 4500,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "513\n1500\n1\n3\n136\n393576618\n78052176880\n"
+        },
+        {
+          "stage": "retry",
+          "elapsed_ns": 11510243,
+          "peak_rss_kib": 7532,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "3\n"
+        },
+        {
+          "stage": "reopen_and_scan_after_retry",
+          "elapsed_ns": 8539160,
+          "peak_rss_kib": 4508,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "513\n1500\n1\n3\n136\n393576618\n78052176880\n"
+        }
+      ]
+    }
+  ]
+}

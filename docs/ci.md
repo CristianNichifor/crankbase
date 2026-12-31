@@ -95,3 +95,14 @@ warmed the cache. Avoid interpreting them as cold-device latency.
 Run `python3 benchmarks/summary.py --ci DIRECTORY` to require the current
 receipt set. Historical runs without separate timings still render with
 the default command.
+
+## Native smoke observations
+
+The [Intel Mac run](https://github.com/CristianNichifor/crankbase/actions/runs/52990297038)
+[verified](evidence/native-macos-2961a4d.json) append, exact retry and
+reopen on x86-64. The [Windows job](https://github.com/CristianNichifor/crankbase/actions/runs/52988047637/job/164063468400)
+[verified](evidence/native-windows-24101bd.json) safe refusal before
+publication on AMD64. Both ran the boundary scans and in-memory replay.
+The JSON files preserve the fields with consistent indentation and LF
+endings. GitHub canceled the ARM64 Mac jobs before assigning a runner.
+The two successful x86-64 jobs provide no Apple Silicon result.
