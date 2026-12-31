@@ -13,6 +13,10 @@ on:
         type: choice
         options: [chunk, full, scale-sim]
         default: chunk
+      append_matrix:
+        description: Run three rounds of persisted append measurements on the chunk profile
+        type: boolean
+        default: false
       upstream:
         description: Qualify the current crank-lang dev revision without changing the pin
         type: boolean
@@ -113,7 +117,7 @@ jobs:
           python3 tools/check_zone_borrows.py ../crank-lang/crank
       - name: Build freestanding exports and record object sizes
         run: |
-          for entry in freestanding pack rle; do
+          for entry in freestanding pack rle tail; do
             src="engine/column/$entry.crk"
             out="$RUNNER_TEMP/$entry"
             ../crank-lang/crank build "$src" --profile freestanding --target native --release -o "$out"
@@ -168,6 +172,13 @@ jobs:
           clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/rle.c "$out/module.so" -o "$out/trial"
           "$out/trial" > "$out/decode.csv"
           test "$(wc -l < "$out/decode.csv")" -eq 61
+      - name: Check compact page tails and measure both conversions
+        run: |
+          out="$RUNNER_TEMP/tail"
+          python3 benchmarks/test_tail.py "$out" > "$out/lengths.json"
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/tail.c "$out/module.so" -o "$out/trial"
+          "$out/trial" > "$out/conversions.csv"
+          test "$(wc -l < "$out/conversions.csv")" -eq 85
       - name: Sanitize the hosted scan across a page boundary
         run: |
           out="$RUNNER_TEMP/sanitize"
@@ -197,12 +208,18 @@ jobs:
         run: |
           python3 benchmarks/mvp.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile chunk > "$RUNNER_TEMP/mvp.json"
           python3 -m json.tool "$RUNNER_TEMP/mvp.json"
+      - name: Verify the physical cost of append and retry
+        if: env.PROFILE == 'chunk'
+        env:
+          APPENDS: ${{ github.event_name == 'workflow_dispatch' && inputs.append_matrix && 'matrix' || 'smoke' }}
+        run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
             ${{ runner.temp }}/mvp.json
+            ${{ runner.temp }}/appends.json
             ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/loader/recovery.txt
             ${{ runner.temp }}/vector/host.txt
@@ -210,5 +227,7 @@ jobs:
             ${{ runner.temp }}/vector/samples.csv
             ${{ runner.temp }}/rle/sizes.json
             ${{ runner.temp }}/rle/decode.csv
+            ${{ runner.temp }}/tail/lengths.json
+            ${{ runner.temp }}/tail/conversions.csv
           if-no-files-found: error
           retention-days: 14

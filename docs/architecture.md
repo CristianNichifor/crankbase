@@ -68,7 +68,7 @@ allocation. Keep the existing 256-segment and 512-name-search limits.
 
 ## Experiment A · Find the dominant cost
 
-Build one replay driver around the existing loader and reader. Use a fresh
+[The append driver](../benchmarks/appends.py) uses the loader and reader with a fresh
 temporary directory per sample. Construct the prior snapshot outside the
 timed interval, pin the same input bytes across variants and track the total
 number of live rows separately from physical page count.
@@ -79,58 +79,87 @@ number of live rows separately from physical page count.
 | How much does opening segments cost? | 4,096 live rows, 1,500 columns, 16 full physical pages and a one-row append | Split prior data into 1, 2, 4, 8, 16 equal segments | Payload bytes stay constant. Attribute changes to per-segment work only after checking other counters. |
 | How does revalidation scale? | One prior segment, 1,500 columns and a one-row append | Prior rows 256, 1,024, 4,096, 16,384, 65,536 | Bytes examined should grow with the old snapshot. Run large cases on hosted infrastructure. |
 
-Record prepare, append, exact retry, reopen and query separately. Verify
-the manifest, physical lengths, row oracle and unchanged prior files before
-accepting a sample. Report elapsed time, logical and file bytes, per-process
-RSS and measured I/O separately. State which numbers are calculated.
-Use a representative subset in routine CI and a bounded manual matrix for
-repeated timings. Clean up between cases. Run the existing recovery and
-out-of-memory tests unchanged.
+Run `python3 benchmarks/appends.py --compiler ../crank-column` for the
+four smoke cases. Select `chunk` and enable `append_matrix` on a manual
+Column run for three rounds of all 16 cases. The order rotates within each
+axis. Each case records individual preparation processes, append, exact
+retry and a fresh reader after each operation. Each reader time combines
+reopening and querying because the public reader performs both in one call.
+File hashing warms the cache before measurement. GNU time reports peak
+RSS in KiB and filesystem input/output counts, which are distinct from
+file lengths. The harness writes a temporary input stream on disk.
+
+The driver checks manifest generation, file lengths, row-model answers
+and unchanged prior files before accepting a sample. Page counts and
+padding are calculated from the layout. Net growth uses measured file
+lengths. Each temporary store is removed before the next case.
 
 ## Experiment B · Validate once per writer operation
 
-Today `loader.current` parses the manifest, then calls `read_snapshot` with
-projection zero. That call parses the manifest again and computes a query
-whose result the loader discards. This creates a measurable opportunity
-without changing the persisted layout.
+The loader holds the writer lock and parses the prior manifest once.
+It passes the same descriptors to validation and to retry or publication.
+Both reader and writer use the same traversal, page decoder, length checks,
+header and checksum verification, zero padding checks and exact EOF.
+The compile-time `PageSink` implementation selects a checked aggregate
+for queries and an empty consumer for validation. The writer no longer
+computes a discarded projection. A retry still compares the original
+batch byte for byte. No validated state survives a writer invocation.
 
-1. Keep the writer lock and one validated descriptor list. Separate the
-   traversal of that list from opening the manifest. Scope the list to
-   the invocation. Never reuse it across independent writer processes.
-2. Share a bounded page decoder between query and validation paths.
-   Validation checks the same identities, dimensions, EOF, padding and
-   checksums as a query. It can omit predicate and sum computation.
-   Choose the operation outside the cell loop. Inspect generated code
-   before claiming any dispatch or instruction savings.
-3. Preserve validation of **every** referenced segment on append and retry.
-   Keep the exact retry comparison, post-rename uncertainty handling and
-   acknowledgement order. A valid checksum alone cannot establish equal input.
+The corruption regression flips a live value in a non-key column on a
+rejected row in the oldest segment. A later exact retry and a new append
+must both fail without changing any published file or admitting a new one.
 
-Compare identical snapshots with A. Check that committed data, accepted
-and rejected requests, error atomicity and memory budgets agree. Corrupt
-a nonprojected value in the oldest segment and retry a later batch. Both
-retry and a new append must fail with no manifest change. Keep the scalar
-reference if there is no justified improvement.
+### Instruction counts
+
+Build the original loader from `2be70c0` and the candidate from this tree
+in separate directories with Crank `6057e13`, Clang 22.1.8 and
+`--target native --release --memory-limit 8MiB`. Run
+`python3 benchmarks/writer_cost.py BASE/program CANDIDATE/program`
+on Linux with Valgrind 3.22.0. The [local x86-64 results](evidence/writer-validation.json)
+include both executable hashes and per-file SHA-256 values. Each fresh
+store gets one prior segment, a one-row append and an exact retry.
+
+| Prior rows × columns | Operation | Baseline instructions | Candidate instructions |
+| --- | --- | ---: | ---: |
+| 4,096 × 2 | Append | 690,210 | 632,518 |
+| 4,096 × 2 | Retry | 696,024 | 637,477 |
+| 256 × 1,500 | Append | 27,922,306 | 24,449,458 |
+| 256 × 1,500 | Retry | 45,750,611 | 41,893,451 |
+
+Each cell represents one Cachegrind process observation including startup.
+The output files matched across both implementations. The loader executable
+changed from 113,104 to 104,048 bytes. These counts give no estimate of
+sync latency or storage throughput. Keep physical measurements separate.
 
 ## Experiment C · Compact only the final physical tail
 
-Start as an isolated codec experiment. A proposed tail writes only live
+The isolated [tail codec](../engine/column/tail.crk) packs only live
 lanes for each column. Full pages keep their existing order. For R rows
 and W columns the payload becomes exactly R × W × 8 bytes. In memory,
-decode into the same reusable PAX page and zero unused lanes. Full-page
+unpacking restores a reusable PAX page and clears unused lanes. Full-page
 bytes and the kernel stride stay unchanged.
 
-- Derive the last page length from validated rows and width. A multiple
-  of 256 has a full final page. Check products, offsets, exact EOF and
-  checksum coverage before using any decoded result.
-- First compare byte-for-byte reconstruction with an independent model.
-  Exercise 1, 2, 255, 256, 257, 511 and 512 rows, widths 1, 2 and 1,500,
-  stale padding, maximal values, truncation and trailing data.
-- Keep this experiment outside the writer. Persisting a new encoding
-  requires a separate proposal for an explicit layout tag, integrity
-  coverage, old-reader rejection, mixed generations and retry identity.
-  Never silently reinterpret existing tag 1 files. Do not rewrite old
-  segments while readers may hold them.
+The caller provides two disjoint word slices and a live count from 1 to
+256. The physical page length determines width. The compact length must
+equal width times live rows. Packing checks every unused lane before
+writing. Both functions return 1 on invalid input and preserve the
+destination. For one live row of 1,500 columns the compact buffer uses
+12,000 bytes. Both buffers together use at most 6,144,000 bytes. A reader
+with a 4 MiB heap would need a streaming decoder for large tails.
+
+The [independent model](../benchmarks/test_tail.py) exercises 1, 2, 255,
+256, 257, 511 and 512 rows at widths 1, 2 and 1,500. It verifies
+reconstruction with reused destinations, maximal words and rejection of
+incorrect lengths and stale padding. CI saves the size model in
+`tail/lengths.json`. The [native trial](../benchmarks/tail.c) warms each
+direction and records six rounds of eight calls per direction for each
+width-1,500 shape in `tail/conversions.csv`. It checks outputs between
+samples. Timings cover memory conversion only.
+
+Neither the loader nor reader imports this experiment. A persisted
+encoding would require an explicit tag, integrity coverage, exact byte
+length and EOF checks, mixed-generation and retry rules and rejection by
+old readers. Keep tag 1 unchanged.
 
 Promote a candidate only after measuring encode and decode work as well as
 space, comparing identical logical data and replaying the full fault corpus.
