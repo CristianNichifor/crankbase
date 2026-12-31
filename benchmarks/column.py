@@ -67,6 +67,12 @@ def measure(binary, rows, answer, rss):
     return metrics(rows * COLUMNS * 8, elapsed, int(rss.read_text()))
 
 
+PEER_ORDERS = (
+    ("engine", "c", "rust"), ("c", "rust", "engine"), ("rust", "engine", "c"),
+    ("rust", "c", "engine"), ("c", "engine", "rust"), ("engine", "rust", "c"),
+)
+
+
 def compare_peers(checkout, folder, engine, rows, answer):
     """Use unmodified CrankScope sources from a separately identified checkout."""
     sources = checkout / "benchmarks" / "crankdb"
@@ -89,12 +95,11 @@ def compare_peers(checkout, folder, engine, rows, answer):
         for count in VALID_ROWS:
             if count <= rows:
                 verify([binary], request(count), expected(count))
-    order = list(programs)
+    # Use every ordering once, with each build first twice.
     rounds = []
-    for _ in range(3):
+    for order in PEER_ORDERS:
         rounds.append([{"build": key, **measure(programs[key], rows, answer, folder / "rss")}
                        for key in order])
-        order = order[1:] + order[:1]
     return {"source": revision(checkout), "builds": builds, "rounds": rounds,
             "scope": "equal generated workload and output, Crank heap limit applies only to engine"}
 

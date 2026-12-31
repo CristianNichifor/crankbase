@@ -170,7 +170,7 @@ self-hosted compiler qualification until separate evidence supports them.
 
 ## Following Crank development
 
-The Column workflow runs an upstream compatibility check daily at 04:23
+The CrankBase CI workflow runs an upstream compatibility check daily at 04:23
 UTC and on manual dispatch with `upstream` enabled. The scheduled job
 resolves the CrankBase and crank-lang `dev` branches to immutable commits
 before building. It runs the chunk checks, four-backend tests, fault sweep

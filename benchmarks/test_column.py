@@ -4,9 +4,9 @@
 import unittest
 
 if __package__:
-    from .column import PROFILES, metrics, request
+    from .column import PEER_ORDERS, PROFILES, metrics, request
 else:
-    from column import PROFILES, metrics, request
+    from column import PEER_ORDERS, PROFILES, metrics, request
 
 
 class Receipt(unittest.TestCase):
@@ -20,6 +20,15 @@ class Receipt(unittest.TestCase):
         for elapsed, rss in [(0, 1), (1, 0), (-1, 1)]:
             with self.assertRaises(ValueError):
                 metrics(1, elapsed, rss)
+
+    def test_peer_order_balance(self):
+        names = {"engine", "c", "rust"}
+        self.assertEqual(len(set(PEER_ORDERS)), 6)
+        for order in PEER_ORDERS:
+            self.assertEqual(set(order), names)
+        for position in zip(*PEER_ORDERS, strict=True):
+            for name in names:
+                self.assertEqual(position.count(name), 2)
 
     def test_profiles(self):
         self.assertEqual(divmod(PROFILES["full"], 65_536), (1525, 57_600))

@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Validate benchmark evidence and render a concise GitHub Markdown summary."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+import statistics
+
+if __package__:
+    from .column import PAGE_BYTES, PROFILES
+    from .oracle import COLUMNS, VALID_ROWS, expected
+else:
+    from column import PAGE_BYTES, PROFILES
+    from oracle import COLUMNS, VALID_ROWS, expected
+
+PEER_NAMES = {"engine", "c", "rust"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def integer(value, label, minimum=0):
+    require(type(value) is int and value >= minimum, f"{label} must be an integer >= {minimum}")
+    return value
+
+
+def finite_number(value, label, minimum=0):
+    require(type(value) in (int, float) and math.isfinite(value) and value >= minimum,
+            f"{label} must be a finite number >= {minimum}")
+    return float(value)
+
+
+def close(actual, expected_value, label):
+    require(math.isclose(float(actual), float(expected_value), rel_tol=1e-6, abs_tol=1e-9),
+            f"{label} is inconsistent: got {actual}, expected {expected_value}")
+
+
+def validate_timing(metrics, logical_bytes, label):
+    elapsed_ns = integer(metrics.get("elapsed_ns"), f"{label}.elapsed_ns", 1)
+    elapsed_ms = finite_number(metrics.get("elapsed_ms"), f"{label}.elapsed_ms", 0)
+    gb_s = finite_number(metrics.get("effective_gb_s"), f"{label}.effective_gb_s", 0)
+    mb_s = finite_number(metrics.get("effective_mb_s"), f"{label}.effective_mb_s", 0)
+    close(elapsed_ms, elapsed_ns / 1_000_000, f"{label}.elapsed_ms")
+    close(gb_s, logical_bytes / elapsed_ns, f"{label}.effective_gb_s")
+    close(mb_s, logical_bytes * 1_000 / elapsed_ns, f"{label}.effective_mb_s")
+    rss = integer(metrics.get("peak_rss_kib"), f"{label}.peak_rss_kib", 1)
+    require(type(metrics.get("rss_below_5_mib")) is bool,
+            f"{label}.rss_below_5_mib must be boolean")
+    require(metrics["rss_below_5_mib"] == (rss < 5 * 1024),
+            f"{label}.rss_below_5_mib does not match peak RSS")
+    return elapsed_ns, gb_s, rss
+
+
+def expected_case_rows(rows):
+    cases = [count for count in VALID_ROWS if count <= rows]
+    if rows not in cases:
+        cases.append(rows)
+    return cases
+
+
+def validate_evidence(data):
+    require(isinstance(data, dict), "evidence must be a JSON object")
+    profile = data.get("profile")
+    require(profile in PROFILES, "unknown benchmark profile")
+    rows = integer(data.get("rows"), "rows", 1)
+    require(rows == PROFILES[profile], f"rows do not match profile {profile}")
+    logical_bytes = integer(data.get("logical_bytes"), "logical_bytes", 1)
+    require(logical_bytes == rows * COLUMNS * 8, "logical_bytes does not match rows × columns × 8")
+
+    page_bytes = integer(data.get("page_bytes"), "page_bytes", 1)
+    heap_limit = integer(data.get("heap_limit_bytes"), "heap_limit_bytes", 1)
+    require(page_bytes == PAGE_BYTES, "page_bytes does not match the 256 × 1500 × 8 layout")
+    require(heap_limit == page_bytes, "heap_limit_bytes must equal one page")
+    flags = data.get("flags")
+    require(isinstance(flags, list) and "--memory-limit" in flags,
+            "compiler flags must record the memory limit")
+    flag_index = flags.index("--memory-limit")
+    require(flag_index + 1 < len(flags) and str(flags[flag_index + 1]) == str(heap_limit),
+            "compiler flags memory limit does not match heap_limit_bytes")
+    require(integer(data.get("chunks"), "chunks", 1) == (rows + 65_535) // 65_536,
+            "chunk count does not match rows")
+    require(integer(data.get("pages"), "pages", 1) == (rows + 255) // 256,
+            "page count does not match rows")
+    require(integer(data.get("engine_threads"), "engine_threads", 1) == 1,
+            "engine_threads must be one")
+
+    control = data.get("heap_control")
+    require(isinstance(control, dict), "heap_control is missing")
+    control_limit = integer(control.get("limit_bytes"), "heap_control.limit_bytes", 1)
+    require(control_limit == heap_limit - 1,
+            "heap control must be exactly one byte below the configured heap limit")
+    require(integer(control.get("rows"), "heap_control.rows", 1) == 1,
+            "heap control must use one row")
+    require(integer(control.get("exit"), "heap_control.exit", 0) == 1,
+            "below-limit heap control must exit 1")
+
+    compiler = data.get("compiler")
+    builds = data.get("builds")
+    require(isinstance(compiler, dict) and isinstance(compiler.get("commit"), str),
+            "compiler revision is missing")
+    require(type(compiler.get("dirty")) is bool, "compiler dirty flag is missing")
+    require(isinstance(builds, dict) and isinstance(builds.get("engine"), dict),
+            "engine build evidence is missing")
+    engine = builds["engine"]
+    require(isinstance(engine.get("commit"), str) and type(engine.get("dirty")) is bool,
+            "engine revision is missing")
+    engine_metrics = validate_timing(engine, logical_bytes, "builds.engine")
+
+    verified = data.get("verified")
+    require(isinstance(verified, dict), "verified oracle outputs are missing")
+    want_keys = {str(count) for count in expected_case_rows(rows)}
+    require(set(verified) == want_keys, "verified row cases do not match the selected profile")
+    for count in expected_case_rows(rows):
+        expected_lines = expected(count).decode("ascii").splitlines()
+        require(verified[str(count)] == expected_lines,
+                f"scan output for {count} rows does not match the independent oracle")
+
+    peer_stats = None
+    peers = data.get("peers")
+    if peers is not None:
+        require(isinstance(peers, dict), "peers must be a JSON object")
+        rounds = peers.get("rounds")
+        require(isinstance(rounds, list) and len(rounds) in (3, 6),
+                "peer evidence must contain three or six rounds")
+        require(isinstance(peers.get("scope"), str) and peers["scope"],
+                "peer timing scope is missing")
+        samples = {name: [] for name in PEER_NAMES}
+        for number, round_data in enumerate(rounds, 1):
+            require(isinstance(round_data, list), f"peer round {number} is invalid")
+            require({item.get("build") for item in round_data if isinstance(item, dict)} == PEER_NAMES,
+                    f"peer round {number} must contain engine, c, and rust exactly once")
+            require(len(round_data) == len(PEER_NAMES), f"peer round {number} has extra entries")
+            for item in round_data:
+                name = item["build"]
+                elapsed_ns, gb_s, rss = validate_timing(item, logical_bytes,
+                                                         f"peers.rounds[{number}].{name}")
+                samples[name].append((elapsed_ns / 1_000_000, gb_s, rss))
+        orders = {tuple(item["build"] for item in row) for row in rounds}
+        require(len(orders) == len(rounds), "duplicate peer order")
+        peer_stats = {
+            name: tuple(statistics.median(sample[index] for sample in samples[name])
+                        for index in range(3))
+            for name in sorted(PEER_NAMES)
+        }
+
+    return {
+        "profile": profile,
+        "rows": rows,
+        "logical_bytes": logical_bytes,
+        "compiler": compiler["commit"],
+        "engine": engine["commit"],
+        "elapsed_ms": engine_metrics[0] / 1_000_000,
+        "gb_s": engine_metrics[1],
+        "rss_kib": engine_metrics[2],
+        "heap_bytes": heap_limit,
+        "peers": peer_stats,
+        "peer_rounds": len(peers["rounds"]) if peers is not None else 0,
+    }
+
+
+def validate_latency(data):
+    require(isinstance(data, dict), "row latency evidence must be a JSON object")
+    percentiles = data.get("nearest_rank_percentiles_ns")
+    require(isinstance(percentiles, dict), "row latency percentiles are missing")
+    raw = data.get("durations_ns")
+    require(isinstance(raw, dict) and data.get("commits") == 128,
+            "expected the 128-commit Row sample")
+    result = {}
+    for metric in ("write", "fresh_read", "exact_retry"):
+        sample = percentiles.get(metric)
+        require(isinstance(sample, dict), f"row latency {metric} percentiles are missing")
+        values = [integer(sample.get(key), f"row latency {metric}.{key}", 1)
+                  for key in ("p50", "p95", "p99")]
+        require(values[0] <= values[1] <= values[2],
+                f"row latency {metric} percentiles are not ordered")
+        durations = raw.get(metric)
+        require(isinstance(durations, list) and len(durations) == data["commits"],
+                f"missing raw durations for {metric}")
+        ordered = sorted(integer(x, metric, 1) for x in durations)
+        require(values == [ordered[math.ceil(p * len(ordered) / 100) - 1] for p in (50, 95, 99)],
+                f"row latency {metric} disagrees with raw durations")
+        result[metric] = tuple(value / 1_000_000 for value in values)
+    scope = data.get("scope")
+    require(isinstance(scope, str) and scope, "row latency scope is missing")
+    return result, scope
+
+
+def render(evidence, latency=None):
+    summary = validate_evidence(evidence)
+    lines = [
+        f"## Column benchmark · {summary['profile']}",
+        "",
+        f"Generated {summary['rows']:,} rows × {COLUMNS:,} columns "
+        f"({summary['logical_bytes']:,} logical bytes).",
+        "Timing includes startup, generation, filtering, aggregation and output.",
+        "",
+        "| Elapsed (ms) | Effective GB/s | Peak RSS (KiB) | Crank heap limit (bytes) |",
+        "| ---: | ---: | ---: | ---: |",
+        f"| {summary['elapsed_ms']:.3f} | {summary['gb_s']:.3f} | "
+        f"{summary['rss_kib']:,} | {summary['heap_bytes']:,} |",
+        "",
+        "The one-byte-below-page heap control rejected the one-row scan.",
+        f"Engine `{summary['engine']}` · compiler `{summary['compiler']}`",
+    ]
+    if summary["peers"] is not None:
+        lines.extend(["", f"## Peer medians ({summary['peer_rounds']} rounds)", "",
+                      "Elapsed and throughput "
+                      "medians are calculated separately.", "",
+                      "| Build | Median elapsed (ms) | Median effective GB/s | Median peak RSS (KiB) |",
+                      "| --- | ---: | ---: | ---: |"])
+        for name in ("engine", "c", "rust"):
+            elapsed, rate, rss = summary["peers"][name]
+            label = {"engine": "CrankBase", "c": "C", "rust": "Rust"}[name]
+            lines.append(f"| {label} | {elapsed:.3f} | {rate:.3f} | {rss:g} |")
+        lines.extend(["", "All builds process the same input. Only CrankBase uses the Crank heap limit."])
+    if latency is not None:
+        require(latency.get("engine", {}).get("commit") == summary["engine"] and
+                latency.get("compiler", {}).get("commit") == summary["compiler"],
+                "Row and Column revisions differ")
+        row_stats, scope = validate_latency(latency)
+        lines.extend(["", "## Row store latency", "",
+                      "Nearest-rank percentiles for 128 commits, each in a fresh native process.",
+                      "", "| Operation | p50 (ms) | p95 (ms) | p99 (ms) |",
+                      "| --- | ---: | ---: | ---: |"])
+        labels = {"write": "Write", "fresh_read": "Fresh read", "exact_retry": "Exact retry"}
+        for name in ("write", "fresh_read", "exact_retry"):
+            p50, p95, p99 = row_stats[name]
+            lines.append(f"| {labels[name]} | {p50:.3f} | {p95:.3f} | {p99:.3f} |")
+        lines.extend(["", scope])
+    return "\n".join(lines) + "\n"
+
+
+def load_json(path):
+    try:
+        with path.open(encoding="utf-8") as source:
+            return json.load(source)
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read {path}: {error}") from error
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="directory containing evidence.json")
+    args = parser.parse_args()
+    try:
+        evidence = load_json(args.directory / "evidence.json")
+        latency_path = args.directory / "row-store" / "latency.json"
+        latency = load_json(latency_path) if latency_path.exists() else None
+        markdown = render(evidence, latency)
+        appends_path = args.directory / "appends.json"
+        if appends_path.exists():
+            if __package__:
+                from .append_summary import render_appends
+            else:
+                from append_summary import render_appends
+            appends = load_json(appends_path)
+            require(appends["engine"]["commit"] == evidence["builds"]["engine"]["commit"] and
+                    appends["compiler"]["commit"] == evidence["compiler"]["commit"],
+                    "append and scan revisions differ")
+            markdown += "\n" + render_appends(appends)
+        print(markdown, end="")
+    except ValueError as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

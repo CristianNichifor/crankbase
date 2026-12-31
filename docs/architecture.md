@@ -81,7 +81,7 @@ number of live rows separately from physical page count.
 
 Run `python3 benchmarks/appends.py --compiler ../crank-column` for the
 four smoke cases. Select `chunk` and enable `append_matrix` on a manual
-Column run for three rounds of all 16 cases. The order rotates within each
+CrankBase CI run for three rounds of all 16 cases. The order rotates within each
 axis. Each case records individual preparation processes, append, exact
 retry and a fresh reader after each operation. Each reader time combines
 reopening and querying because the public reader performs both in one call.
