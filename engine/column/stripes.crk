@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module stripes
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import layout.{Segment}
+import pax.{COLUMNS, PAGE_ROWS}
+import store.{StoreError, segment_name}
+
+const HEADER: usize = 64
+const MAX_BYTES: usize = HEADER + COLUMNS * 4 + 4
+
+// Reflected IEEE CRC-32, one nibble at a time. Each table entry starts
+// at its index and takes four reflected steps with polynomial 0xedb88320.
+pub fn crc(previous: u32, data: []u8) -> u32 {
+    let table = [16]u32 {
+        0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+        0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+        0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+    }
+    mut value = previous ^ 0xffffffff
+    for byte in data {
+        value = value ^ byte as u32
+        value = (value >> 4) ^ table[(value & 15) as usize]
+        value = (value >> 4) ^ table[(value & 15) as usize]
+    }
+    return value ^ 0xffffffff
+}
+
+fn fields(entry: Segment, width: usize) -> [8]u64 {
+    return [8]u64 {
+        0x31584343, 1, width as u64, entry.batch_id, entry.segment_id, entry.rows as u64,
+        entry.checksum, (1 + (entry.rows - 1) / PAGE_ROWS) as u64,
+    }
+}
+
+fn check_name(entry: Segment) -> [17]u8 {
+    mut name = segment_name(entry.segment_id)
+    name[0] = 'c'
+    return name
+}
+
+fn body_size(entry: Segment, width: usize, capacity: usize) -> StoreError!usize {
+    if width == 0 or width > COLUMNS or width > capacity or entry.rows == 0 {
+        fail StoreError.InvalidLength
+    }
+    return HEADER + width * 4
+}
+
+pub fn write_checks(folder: ref host.DirectoryAccess, entry: Segment, width: usize, checks: []u32) -> StoreError!void {
+    let body = try body_size(entry, width, checks.len)
+    mut data = [MAX_BYTES]u8 { repeat 0 }
+    let header = fields(entry, width)
+    for i in 0..header.len {
+        let written = try binary.write_u64(mut data, i * 8, header[i], binary.Endian.Little)
+    }
+    for i in 0..width {
+        let written = try binary.write_u32(mut data, HEADER + i * 4, checks[i], binary.Endian.Little)
+    }
+    let digest = crc(0, data[0..body])
+    let written = try binary.write_u32(mut data, body, digest, binary.Endian.Little)
+    mut heap = system_allocator()
+    let bytes = check_name(entry)
+    let name = try path.parse(mut heap, bytes)
+    try dir.replace_file(ref folder, ref name, data[0..body + 4])
+    try dir.sync(ref folder)
+}
+
+pub fn read_checks(folder: ref host.DirectoryAccess, entry: Segment, width: usize, checks: mut []u32) -> StoreError!void {
+    let body = try body_size(entry, width, checks.len)
+    mut heap = system_allocator()
+    let bytes = check_name(entry)
+    let name = try path.parse(mut heap, bytes)
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    if try fs.size(ref file) != (body + 4) as u64 { fail StoreError.WrongFileLength }
+    mut data = [MAX_BYTES]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut data[0..body + 4])
+    let digest = try binary.read_u32(data, body, binary.Endian.Little)
+    if digest != crc(0, data[0..body]) { fail StoreError.ChecksumMismatch }
+    let header = fields(entry, width)
+    for i in 0..header.len {
+        if try binary.read_u64(data, i * 8, binary.Endian.Little) != header[i] {
+            fail StoreError.SegmentMismatch
+        }
+    }
+    for i in 0..width {
+        checks[i] = try binary.read_u32(data, HEADER + i * 4, binary.Endian.Little)
+    }
+}
+
+test "CRC-32 agrees with the check vector at any split" {
+    let text = view("123456789")
+    for i in 0..text.len {
+        let prefix = crc(0, text[0..i])
+        assert_equal(crc(prefix, text[i..]), 0xcbf43926)
+    }
+    assert_equal(crc(0, ""), 0)
+}

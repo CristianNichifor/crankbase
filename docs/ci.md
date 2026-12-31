@@ -82,6 +82,7 @@ only the generated scan and its timed counterpart.
 | Where does CPU work go? | Whole-process GB/s, generation ms and scan-only GB/s | Both executables match seven oracle fields. |
 | How much memory is needed? | Peak RSS and explicit heap limit | The one-byte-under control must fail. |
 | What does persistence cost? | Load, reopen and checksum after append and retry | The second manifest and file lengths stay unchanged on retry. |
+| How much does projection read? | Manual database comparison, strict and selective file bytes and calls | Includes metadata. Index build time and size are separate from latency. |
 | How much does one row cost? | Net file growth per payload byte, padding and filesystem output counters | Check segment lengths and reopen results against the model. |
 | How long do writes take? | Row write, read and exact retry p50/p95/p99 | Compare with [session](row.md#persistent-single-writer-sessions) group p50/p95/max and verify identical WAL and manifest hashes. |
 | What survived faults? | Count of injected Column and Row recovery cases | The fault harness must pass before publication of the summary. |

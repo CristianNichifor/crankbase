@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import layout.{HEADER_BYTES, MAX_SEGMENTS, Segment, check_header, mix}
+import pax.{COLUMNS, PAGE_ROWS}
+import store.{StoreError, read_manifest, segment_name}
+import stripes.{crc, write_checks}
+
+const STRIPE_BYTES: usize = PAGE_ROWS * 8
+
+fn index_segment(folder: ref host.DirectoryAccess, entry: Segment, width: usize, checks: mut []u32) -> StoreError!void {
+    mut heap = system_allocator()
+    let name_bytes = segment_name(entry.segment_id)
+    let name = try path.parse(mut heap, name_bytes)
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+
+    mut header = [HEADER_BYTES]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut header)
+    mut hash = try check_header(header, width, entry)
+    let pages = 1 + (entry.rows - 1) / PAGE_ROWS
+    let page_bytes = width * PAGE_ROWS * 8
+    let expected_size = HEADER_BYTES + pages * page_bytes
+    if try fs.size(ref file) != expected_size as u64 { fail StoreError.WrongFileLength }
+
+    for column in 0..width { checks[column] = 0 }
+    mut stripe = [STRIPE_BYTES]u8 { repeat 0 }
+    mut remaining = entry.rows
+    while remaining > 0 {
+        mut live = remaining
+        if live > PAGE_ROWS { live = PAGE_ROWS }
+        for column in 0..width {
+            try fs.read_exact(mut file, mut stripe)
+            for lane in 0..PAGE_ROWS {
+                let word = try binary.read_u64(stripe, lane * 8, binary.Endian.Little)
+                if lane >= live and word != 0 { fail StoreError.NonzeroPadding }
+                hash = mix(hash, word)
+            }
+            checks[column] = crc(checks[column], stripe)
+        }
+        remaining -= live
+    }
+    if hash != entry.checksum { fail StoreError.SegmentMismatch }
+    try write_checks(ref folder, entry, width, checks[0..width])
+}
+
+fn index_all(folder: ref host.DirectoryAccess) -> StoreError!usize {
+    let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX_SEGMENTS]Segment { repeat blank }
+    let manifest = try read_manifest(ref folder, mut entries)
+    if manifest.width == 0 or manifest.width > COLUMNS { fail StoreError.InvalidLength }
+    mut checks = [COLUMNS]u32 { repeat 0 }
+    for i in 0..manifest.count {
+        try index_segment(ref folder, entries[i], manifest.width, mut checks)
+    }
+    return manifest.count
+}
+
+fn main(system: host.Host) -> i32 {
+    let count = index_all(ref system.files) catch { return 1 }
+    print(count)
+    return 0
+}

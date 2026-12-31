@@ -236,6 +236,13 @@ jobs:
           out="$RUNNER_TEMP/reader"
           ../crank-lang/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out"
           python3 benchmarks/test_store.py "$out/program"
+      - name: Verify indexed projections and corruption boundaries
+        if: env.PROFILE == 'chunk'
+        run: |
+          for entry in indexer selective; do
+            ../crank-lang/crank build "engine/column/$entry.crk" --target native --release --memory-limit 4MiB -o "$RUNNER_TEMP/$entry"
+          done
+          python3 benchmarks/test_selective.py "$RUNNER_TEMP/indexer/program" "$RUNNER_TEMP/selective/program" "$RUNNER_TEMP/reader/program"
       - name: Publish batches and exercise crash recovery
         if: env.PROFILE == 'chunk'
         run: |

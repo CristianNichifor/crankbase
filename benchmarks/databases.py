@@ -15,8 +15,11 @@ import tempfile
 
 from mvp import FULL, PROFILES, ROOT, build, host, measure, projected, revision
 from oracle import COLUMNS, expected
+from projection_reads import index_and_check
+from trials import orders
 
 ENGINES = ("CrankBase", "DuckDB", "ClickHouse")
+SELECTIVE = "CrankBase selective"
 LAST = COLUMNS - 1
 
 
@@ -75,7 +78,8 @@ def benchmark(args, work):
             "formula": "(17*r+31*c+7)%1024", "logical_bytes": rows * COLUMNS * 8,
             "scope": "fresh CLI processes, persisted tables, OS cache uncontrolled after warmup",
             "builds": {name: build(args.compiler, work, name, limit)
-                       for name, limit in (("reader", "4MiB"), ("loader", "8MiB"))},
+                       for name, limit in (("reader", "4MiB"), ("loader", "8MiB"),
+                                           ("indexer", "4MiB"), ("selective", "4MiB"))},
             "sql": {}, "samples": log}
     folders = {name: work / name for name in ENGINES}
     for path in folders.values():
@@ -99,14 +103,18 @@ def benchmark(args, work):
     data["file_bytes_after_load"] = {
         name: sum(f.stat().st_size for f in folder.rglob("*") if f.is_file() and not f.is_symlink())
         for name, folder in folders.items()}
+    data["projection_io"] = index_and_check(work, folders["CrankBase"], prefix, rows, log)
+    folders[SELECTIVE] = folders["CrankBase"]
     data["cli_options"] = {"DuckDB": "-readonly -csv -noheader with SET threads=1",
                            "ClickHouse": "local --max_threads 1 --max_block_size 8192 --max_query_size 1048576",
                            "CrankBase": "reader, 4MiB heap, little-endian u16 projection"}
     for op, col, answer in (("checksum", FULL, expected(rows)), ("projection", LAST, projected(rows, LAST))):
-        for index, order in enumerate([ENGINES, *itertools.permutations(ENGINES)]):
+        variants = ENGINES if op == "checksum" else (*ENGINES, SELECTIVE)
+        schedule = itertools.permutations(variants) if op == "checksum" else orders(variants)
+        for index, order in enumerate([variants, *schedule]):
             for name in order:
-                if name == "CrankBase":
-                    command = [work / "reader/program"]
+                if name in ("CrankBase", SELECTIVE):
+                    command = [work / ("reader/program" if name == "CrankBase" else "selective/program")]
                     stdin, expected_bytes = struct.pack("<H", col), answer
                 else:
                     command = sql_command(name, tools[name], data["sql"][name][op], False)
@@ -117,19 +125,22 @@ def benchmark(args, work):
 
 
 def render(data):
+    io = data.get("projection_io")
+    rounds = "six checksum and eight projection rounds" if io else "six rounds"
     lines = ["## Persisted reads · one logical CPU", "",
              f"CrankBase `{data['engine']['commit'][:12]}` · DuckDB {data['builds']['DuckDB']['version']} · "
              f"{data['builds']['ClickHouse']['version']}", "",
              f"{data['rows']:,} rows × {COLUMNS:,} unsigned 64-bit columns. "
-             "Median of six fresh processes after one warm-up per query. "
+             f"Fresh processes, {rounds} after one warm-up per query. "
              "Includes startup, SQL planning where applicable, verification and exit. "
              "Footprints and verification work differ by engine. OS cache state is uncontrolled.", "",
              "| Query | Engine | Median ms | Median RSS KiB | Logical GB/s |",
              "| --- | --- | ---: | ---: | ---: |"]
     for query in ("checksum", "projection"):
-        for engine in ENGINES:
+        extra = io and query == "projection"
+        for engine in ((*ENGINES, SELECTIVE) if extra else ENGINES):
             samples = [s for s in data["samples"] if s["stage"] == query and s["engine"] == engine and s["round"]]
-            if [s["round"] for s in samples] != list(range(1, 7)):
+            if [s["round"] for s in samples] != list(range(1, 9 if extra else 7)):
                 raise ValueError("incomplete database comparison")
             ns = statistics.median(s["elapsed_ns"] for s in samples)
             rss = statistics.median(s["peak_rss_kib"] for s in samples)
@@ -140,6 +151,15 @@ def render(data):
                   "These CLI results include setup and do not predict steady-state server throughput.", "",
                   "File sizes after loading include per-engine metadata. "
                   + " · ".join(f"{name} {data['file_bytes_after_load'][name]:,} B" for name in ENGINES)])
+    if io:
+        strict, selected = io["reader"], io["selective"]
+        lines.extend(["", "### CrankBase projection verification", "",
+                      f"Strict verification read {strict['bytes']:,} bytes in {strict['calls']:,} calls. "
+                      f"Selective verification read {selected['bytes']:,} bytes in {selected['calls']:,} calls. "
+                      "Counts cover regular-file reads in separate instrumented processes, including metadata. "
+                      "The selective path verifies only the key and requested column.", "",
+                      f"Index preparation took {io['index_ns']/1e6:.3f} ms and added {io['index_bytes']:,} bytes. "
+                      "That one-time cost is excluded from query latency."])
     return "\n".join(lines)
 
 

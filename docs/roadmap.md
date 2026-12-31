@@ -19,7 +19,9 @@ lost all 60 timing pairs on one hosted x86-64 runner. Keep scalar as the
 reference and default. Run-length encoding remains an isolated experiment.
 The [prebuilt page runner](column.md#prebuilt-page-runner) shares its aggregate
 logic with the generated workload. The [snapshot reader](storage.md) reopens
-immutable segments. A [single-writer loader](storage.md#bulk-append) publishes batches.
+immutable segments. The opt-in [indexed projection](storage.md#indexed-projections)
+checks the predicate and requested column. The default still checks every column.
+A [single-writer loader](storage.md#bulk-append) publishes batches.
 
 With a separate checkout at the compiler pin below, run the current smoke
 check from the repository root on Linux with Python 3.14, Clang 22 and GNU time.
