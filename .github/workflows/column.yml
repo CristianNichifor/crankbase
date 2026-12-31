@@ -192,7 +192,8 @@ jobs:
       - name: Build bounded TCP writers and checkpoint tools
         if: env.PROFILE == 'chunk'
         run: |
-          for pair in row/server:rowserver row/reader:rowreader hybrid/server:hybridserver hybrid/checkpoint:checkpoint hybrid/restore:restore; do
+          for pair in row/server:rowserver row/reader:rowreader hybrid/server:hybridserver hybrid/checkpoint:checkpoint hybrid/restore:restore \
+                      hybrid/updates:updates hybrid/current:current hybrid/archive:archive; do
             limit=8MiB
             if [[ "$pair" == row/* ]]; then limit=1MiB; fi
             ../crank-lang/crank build "engine/${pair%:*}.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/${pair#*:}"

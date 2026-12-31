@@ -46,21 +46,28 @@ def memory(pid):
     return dict(rss_kib=fields["VmRSS"], peak_kib=fields["VmHWM"])
 
 
-def drive(peers, period, pid):
+def drive(peers, period, pid, *, rows=None, request=None, sample_at=None, drain=DRAIN):
     """Keep immutable due times even if the driver or a socket falls behind."""
     count = len(peers)
+    if rows is None:
+        rows = ROWS
+    if sample_at is None:
+        sample_at = (1, rows // 2, rows)
     index = {peer: i for i, peer in enumerate(peers)}
-    requests = [memoryview(packet(i + 1)) for i in range(ROWS)]
-    samples = [dict(due_ns=i // count * period) for i in range(ROWS)]
+    # Larger runs construct one outstanding buffer per sender. Keep the
+    # original 256-insert workload prebuilt outside its timed window.
+    prepared = [packet(i + 1) for i in range(rows)] if request is None else None
+    requests = [None] * count
+    samples = [dict(due_ns=i // count * period) for i in range(rows)]
     sending = list(range(count))
     receiving = list(range(count))
     partial = [bytearray() for _ in peers]
-    replies = [None] * ROWS
+    replies = [None] * rows
     rss = []
     completed = 0
-    limit = (ROWS // count - 1) * period + DRAIN
+    limit = (rows // count - 1) * period + drain
     start = perf_counter_ns()
-    while completed < ROWS:
+    while completed < rows:
         now = perf_counter_ns() - start
         if now >= limit:
             raise TimeoutError("Hybrid write deadline exceeded")
@@ -69,7 +76,7 @@ def drive(peers, period, pid):
         for i, peer in enumerate(peers):
             if receiving[i] < sending[i]:
                 readable.append(peer)
-            if sending[i] < ROWS:
+            if sending[i] < rows:
                 due = samples[sending[i]]["due_ns"]
                 if due <= now:
                     writable.append(peer)
@@ -91,22 +98,25 @@ def drive(peers, period, pid):
                 partial[i].clear()
                 receiving[i] += count
                 completed += 1
-                if completed in (1, ROWS // 2, ROWS):
+                if completed in sample_at:
                     rss.append(memory(pid))
         for peer in available:
             i = index[peer]
             slot = sending[i]
             sample = samples[slot]
+            if requests[i] is None:
+                requests[i] = memoryview(prepared[slot] if request is None else request(slot))
             before = perf_counter_ns() - start
             try:
-                sent = peer.send(requests[slot])
+                sent = peer.send(requests[i])
             except BlockingIOError:
                 continue
             if sent == 0:
                 raise EOFError("short Hybrid send")
             sample.setdefault("send_ns", before)
-            requests[slot] = requests[slot][sent:]
-            if not requests[slot]:
+            requests[i] = requests[i][sent:]
+            if not requests[i]:
+                requests[i] = None
                 sample["submitted_ns"] = perf_counter_ns() - start
                 sample["outq_bytes"] = struct.unpack("i", ioctl(peer, TIOCOUTQ, bytes(4)))[0]
                 sending[i] += count
@@ -132,18 +142,23 @@ def overflow(peers):
     return dict(rejected_token=ROWS + 1, retry_token=2, retry_ack=ack.hex())
 
 
+def connections(first, stack, count):
+    peers = [first]
+    for _ in range(count - 1):
+        peer = stack.enter_context(socket.create_connection(first.getpeername(), timeout=10))
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        peers.append(peer)
+    for peer in peers:
+        peer.setblocking(False)
+    return peers
+
+
 def epoch(root, compiler, binary, count, period):
     folder = root / "store"
     folder.mkdir(parents=True)
     children = []
     with serve(compiler, binary, root, places=count, on_start=children.append) as (first, _), ExitStack() as stack:
-        peers = [first]
-        for _ in range(count - 1):
-            peer = stack.enter_context(socket.create_connection(first.getpeername(), timeout=10))
-            peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            peers.append(peer)
-        for peer in peers:
-            peer.setblocking(False)
+        peers = connections(first, stack, count)
         result = drive(peers, period, children[0].pid)
         result["overflow"] = overflow(peers)
     for name in ("WAL", "MANIFEST"):
@@ -152,14 +167,14 @@ def epoch(root, compiler, binary, count, period):
     return result
 
 
-def verify_epoch(data, count, period):
+def verify_schedule(data, count, period, rows, memory_samples, drain=DRAIN):
     samples = data["samples"]
-    if len(samples) != ROWS or len(data["memory"]) != 3:
+    if len(samples) != rows or len(data["memory"]) != memory_samples:
         raise ValueError("incomplete Hybrid stress epoch")
     for record in data["memory"]:
         if any(type(record[k]) is not int or record[k] <= 0 for k in ("peak_kib", "rss_kib")):
             raise ValueError("invalid server RSS")
-    records, groups = [None] * ROWS, []
+    records, groups = [None] * rows, []
     replies = bytearray()
     for i, s in enumerate(samples):
         if any(type(s[k]) is not int for k in ("due_ns", "send_ns", "submitted_ns", "outq_bytes",
@@ -168,18 +183,18 @@ def verify_epoch(data, count, period):
         due = i // count * period
         seq, high = s["sequence"], s["high"]
         if (s["due_ns"] != due or not due <= s["send_ns"] <= s["submitted_ns"] < s["end_ns"]
-                or s["end_ns"] > (ROWS // count - 1) * period + DRAIN or s["outq_bytes"] < 0):
+                or s["end_ns"] > (rows // count - 1) * period + drain or s["outq_bytes"] < 0):
             raise ValueError("invalid scheduled timestamps or socket queue")
         if i >= count:
             prev = samples[i - count]
             if prev["submitted_ns"] > s["send_ns"] or prev["end_ns"] >= s["end_ns"] or prev["high"] >= seq:
                 raise ValueError("out-of-order TCP stream")
-        if not 1 <= seq <= high <= ROWS or records[seq - 1] is not None:
+        if not 1 <= seq <= high <= rows or records[seq - 1] is not None:
             raise ValueError("invalid or duplicate Hybrid sequence")
         records[seq - 1] = i
         replies.extend(REPLY.pack(seq, high))
     at = 0
-    while at < ROWS:
+    while at < rows:
         end = samples[records[at]]["high"]
         group = [samples[k] for k in records[at:end]]
         if end - at > count or any(s["high"] != end for s in group):
@@ -188,14 +203,33 @@ def verify_epoch(data, count, period):
             raise ValueError("group acknowledged before submission")
         groups.append(end - at)
         at = end
+    if digest(replies) != data["reply_sha256"]:
+        raise ValueError("Hybrid reply digest mismatch")
+    return records, groups
+
+
+def verify_epoch(data, count, period):
+    records, groups = verify_schedule(data, count, period, ROWS, 3)
+    samples = data["samples"]
     if data["overflow"] != dict(rejected_token=ROWS + 1, retry_token=2,
                                 retry_ack=REPLY.pack(samples[1]["sequence"], ROWS).hex()):
         raise ValueError("capacity rejection or retry mismatch")
     wal = b"".join(packet(i + 1, seq) for seq, i in enumerate(records, 1))
-    if (digest(replies) != data["reply_sha256"] or digest(wal) != data["wal_sha256"]
+    if (digest(wal) != data["wal_sha256"]
             or digest(manifest(wal, WIDTH, ROWS, ROWS)) != data["manifest_sha256"]):
         raise ValueError("Hybrid replies or persisted files differ from the insert model")
     return groups
+
+
+def max_pending(samples):
+    events = []
+    for sample in samples:
+        events.extend(((sample["due_ns"], 1), (sample["end_ns"], -1)))
+    queue = pending = 0
+    for _, change in sorted(events):
+        queue += change
+        pending = max(pending, queue)
+    return pending
 
 
 def metrics(epochs, count, period):
@@ -203,15 +237,13 @@ def metrics(epochs, count, period):
     elapsed = pending = 0
     for data in epochs:
         groups.extend(verify_epoch(data, count, period))
-        events = []
-        for s in data["samples"]:
-            events.extend(((s["due_ns"], 1), (s["end_ns"], -1)))
-        queue = 0
-        for _, change in sorted(events):
-            queue += change
-            pending = max(pending, queue)
+        pending = max(pending, max_pending(data["samples"]))
         elapsed += max(ROWS // count * period, max(s["end_ns"] for s in data["samples"]))
         samples.extend(data["samples"])
+    return summarize(epochs, groups, samples, elapsed, pending)
+
+
+def summarize(epochs, groups, samples, elapsed, pending):
     times = [s["end_ns"] - s["due_ns"] for s in samples]
     return dict(latency=describe(times), commits=len(groups), group_sizes=groups,
                 group_commit_avg_batch_size=len(times) / len(groups), checkpoint_count=0,

@@ -35,7 +35,7 @@ turn. Explicit Hybrid publishes each new batch individually. Acknowledgements
 follow WAL sync, manifest replacement and directory sync. Retrying identical
 content returns the original identity where applicable and the current
 durable high watermark. A conflict, malformed request or capacity refusal
-closes the affected connection. There is no explicit busy response.
+closes the affected connection. These two insert endpoints have no explicit busy response. The separate [versioned endpoint](hybrid.md#bounded-versioned-updates) returns a capacity response.
 Disconnection can also mean a lost acknowledgement. Retry the original
 bytes after resolving the writer's status. On an uncertain publication
 the whole writer stops. Establish exclusive ownership and confirm the old
@@ -52,6 +52,7 @@ and the checkpoint gate are linked separately from release binaries.
 
 | Question | Workload and interpretation |
 | --- | --- |
+| How does one writer handle updates? | One [versioned store](hybrid.md#bounded-versioned-updates) per trial. Each client owns a key, inserts once and updates every 10 ms. The chunk profile schedules 4,096, 8,192 and 65,536 writes with 16, 32 and 64 clients. No store resets occur within a trial. Capacity and retry probes follow the final run. |
 | Can writers keep up? | 16, 32 and 64 persistent TCP clients each schedule a wide insert every 4 ms. A fourth mode schedules all 256 immediately on 64 connections. Four independent stores per mode produce 1,024 samples. Report achieved replies/s including drain, observed group sizes, p50 below 1.5 ms and p99 below 6 ms. These are short append-only runs. |
 | Where does pressure appear? | Count outstanding scheduled arrivals, send lag and sampled client TCP output queue bytes. Sample server RSS and Linux high-water RSS during each run. Verify every reply, both committed files, overflow refusal and a retry on another peer. Client socket metrics cannot reveal the server's whole queue. |
 | Do checkpoints interfere? | Compare matched schedules with and without checkpoints. Measure loopback wide writes and fresh whole-prefix reads on the same growing tail. Separately measure selective queries on a pinned Column generation during adjacent 255-row checkpoints and during an indexed 65,536-row bulk publication. A p99 increase of 15% or more misses the target. The last trial consumes generated input in another store. |
@@ -66,6 +67,16 @@ Background workers share the server CPU when a third core is unavailable.
 The separate historical Row pipe trial uses ordinary host scheduling.
 No shared-host result establishes a production latency guarantee.
 
+After the 64-client run a separate query trial streams the actual version
+history into an indexed PAX segment. A pinned Column snapshot serves a
+query every 5 ms while the archive runs, followed by the same number of
+queries without publication. The verifier derives the segment SHA-256
+from the assigned sequence of every key and version, and compares a full
+reopen with an independent sum. The loader uses batch 1 in an empty store.
+This trial includes replay and transposition. It keeps all historical rows.
+
+A 10.24-second offered window measures one bounded history. It cannot
+establish long-running stability, same-key contention or linear scaling.
 The current store cannot sustain updates across unlimited generations.
 A complete rotation test needs immutable page retirement, retained retry
 identities, recovery during a generation switch and a common visibility

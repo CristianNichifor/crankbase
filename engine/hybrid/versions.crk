@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module versions
+import "base:mem"
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import layout.{SEED, hash_from}
+
+// CVM1 is separate from the bounded CBH1 tail. The WAL sequence is
+// global. A key's version advances only when that key changes.
+const MAGIC: u64 = 0x314d5643
+const WIDTH: usize = 1500
+pub const KEYS: usize = 64
+const FRAME: usize = 20 + WIDTH * 8
+pub const LIMIT: usize = 65536
+pub const GROUP: usize = 64
+
+pub error VersionError {
+    include binary.Error,
+    include mem.Error,
+    include path.Error,
+    include fs.Error,
+    include io.Error,
+    BadManifest,
+    BadHistory,
+    BadBuffer,
+}
+
+type Commit { rows: usize, digest: u64 }
+
+pub type Versions {
+    rows: usize
+    private committed: Commit
+    private versions: [KEYS]u64
+}
+
+fn read_manifest(folder: ref host.DirectoryAccess) -> VersionError!Commit {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "VERSIONS.MANIFEST")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    mut data = [64]u8 { repeat 0 }
+    if try fs.size(ref file) != 64 { fail VersionError.BadManifest }
+    try fs.read_exact(mut file, mut data)
+    mut words = [8]u64 { repeat 0 }
+    for i in 0..words.len {
+        words[i] = try binary.read_u64(data, 8 * i, binary.Endian.Little)
+    }
+    if words[0] != MAGIC or words[1] != 1 or words[3] != WIDTH as u64 or words[5] != KEYS as u64 {
+        fail VersionError.BadManifest
+    }
+    if words[4] > LIMIT as u64 or words[2] != words[4] * FRAME as u64 or words[7] != hash_from(SEED, data[0..56]) {
+        fail VersionError.BadManifest
+    }
+    return Commit { rows: words[4] as usize, digest: words[6] }
+}
+
+fn publish(folder: ref host.DirectoryAccess, head: Commit) -> VersionError!void {
+    mut data = [64]u8 { repeat 0 }
+    let words = [7]u64 {
+        MAGIC, 1, (head.rows * FRAME) as u64, WIDTH as u64, head.rows as u64, KEYS as u64, head.digest,
+    }
+    for i in 0..words.len {
+        let written = try binary.write_u64(mut data, 8 * i, words[i], binary.Endian.Little)
+    }
+    let digest = hash_from(SEED, data[0..56])
+    let written = try binary.write_u64(mut data, 56, digest, binary.Endian.Little)
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "VERSIONS.MANIFEST")
+    try dir.replace_file(ref folder, ref name, data)
+    try dir.sync(ref folder)
+}
+
+fn prepare(file: mut host.FileAccess, end: usize, data: []u8) -> VersionError!void {
+    let size = try fs.size(ref file)
+    // An empty append initializes a new WAL only. Never truncate a
+    // nonempty file whose manifest is missing.
+    if size < end as u64 or (data.len == 0 and size != 0) { fail VersionError.BadHistory }
+    if size > end as u64 { try fs.resize(mut file, end as u64) }
+    if data.len != 0 { try fs.write(mut file, data) }
+    try fs.sync(mut file)
+}
+
+fn extend(folder: ref host.DirectoryAccess, end: usize, data: []u8) -> VersionError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "VERSIONS.WAL")
+    mut file = try dir.append(ref folder, ref name)
+    let written = prepare(mut file, end, data)
+    let closed = fs.close(move file)
+    try written
+    try closed
+}
+
+fn valid_header(data: []u8, sequence: u64) -> bool {
+    if data.len < 20 or data[0..4] != "CBU1" { return false }
+    let width = binary.read_u16(data, 4, binary.Endian.Little) catch return false
+    let flags = binary.read_u16(data, 6, binary.Endian.Little) catch return false
+    let rows = binary.read_u32(data, 8, binary.Endian.Little) catch return false
+    let id = binary.read_u64(data, 12, binary.Endian.Little) catch return false
+    return width as usize == WIDTH and flags == 0 and rows == 1 and id == sequence
+}
+
+pub fn valid_update(request: []u8) -> bool {
+    return valid_header(request, 0)
+}
+
+fn remember(state: mut Versions, latest: mut []u8, key: usize, data: []u8) -> void {
+    let at = key * FRAME
+    for i in 0..FRAME { latest[at + i] = data[i] }
+    state.versions[key] += 1
+    state.rows += 1
+}
+
+// Rebuild from precisely the pinned prefix. No frame, including an
+// overwritten old version, is exempt from validation.
+fn replay(folder: ref host.DirectoryAccess, head: Commit, latest: mut []u8) -> VersionError!Versions {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "VERSIONS.WAL")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    return try validate(mut file, head, mut latest)
+}
+
+fn validate(file: mut host.FileAccess, head: Commit, latest: mut []u8) -> VersionError!Versions {
+    if latest.len != KEYS * FRAME { fail VersionError.BadBuffer }
+    if try fs.size(ref file) < (head.rows * FRAME) as u64 { fail VersionError.BadHistory }
+    mut heap = system_allocator()
+    mut state = Versions { rows: 0, committed: head, versions: [KEYS]u64 { repeat 0 } }
+    mut frame = try buffer.fill(mut heap, FRAME, 0 as u8)
+    mut digest = SEED
+    for i in 0..head.rows {
+        try fs.read_exact(mut file, mut frame)
+        if !valid_header(frame, (i + 1) as u64) { fail VersionError.BadHistory }
+        let key = try binary.read_u64(frame, 20, binary.Endian.Little)
+        let version = try binary.read_u64(frame, 28, binary.Endian.Little)
+        if key >= KEYS as u64 or version != state.versions[key as usize] + 1 { fail VersionError.BadHistory }
+        digest = hash_from(digest, frame)
+        remember(mut state, mut latest, key as usize, frame)
+    }
+    if digest != head.digest { fail VersionError.BadHistory }
+    return state
+}
+
+// Caller holds VERSIONS.WRITER from before reopening through last reply.
+pub fn reopen(folder: ref host.DirectoryAccess, latest: mut []u8) -> VersionError!Versions {
+    let head = read_manifest(ref folder) catch |why| {
+        if why != VersionError.NotFound { fail why }
+        try extend(ref folder, 0, "")
+        try dir.sync(ref folder)
+        let empty = Commit { rows: 0, digest: SEED }
+        try publish(ref folder, empty)
+        return try replay(ref folder, empty, mut latest)
+    }
+    return try replay(ref folder, head, mut latest)
+}
+
+// 0 rejects malformed or conflicting updates, LIMIT+1 signals capacity.
+// A retry of the latest version may match a staged row in this same turn.
+// The caller cannot reply to either until publication succeeds.
+pub fn stage_update(state: mut Versions, latest: mut []u8, group: mut []u8, request: []u8) -> VersionError!u64 {
+    if latest.len != KEYS * FRAME or group.len != GROUP * FRAME { fail VersionError.BadBuffer }
+    if request.len != FRAME or !valid_update(request) { return 0 }
+    let token = try binary.read_u64(request, 20, binary.Endian.Little)
+    if token >= KEYS as u64 { return 0 }
+    let key = token as usize
+    let version = try binary.read_u64(request, 28, binary.Endian.Little)
+    if version == 0 { return 0 }
+    if version == state.versions[key] {
+        let start = key * FRAME
+        if latest[start + 20..start + FRAME] != request[20..] { return 0 }
+        return try binary.read_u64(latest, start + 12, binary.Endian.Little)
+    }
+    if version != state.versions[key] + 1 { return 0 }
+    if state.rows == LIMIT { return (LIMIT + 1) as u64 }
+    let at = (state.rows - state.committed.rows) * FRAME
+    if at == group.len { fail VersionError.BadBuffer }
+    let sequence = (state.rows + 1) as u64
+    for i in 0..FRAME { group[at + i] = request[i] }
+    let end = try binary.write_u64(mut group, at + 12, sequence, binary.Endian.Little)
+    remember(mut state, mut latest, key, group[at..at + FRAME])
+    return sequence
+}
+
+// On any failure discard the staged state and reopen before retrying.
+pub fn publish_updates(folder: ref host.DirectoryAccess, state: mut Versions, group: []u8) -> VersionError!void {
+    let before = state.committed
+    if state.rows == before.rows { return }
+    let size = (state.rows - before.rows) * FRAME
+    if size > GROUP * FRAME or size > group.len { fail VersionError.BadBuffer }
+    let data = group[0..size]
+    let next = Commit { rows: state.rows, digest: hash_from(before.digest, data) }
+    try extend(ref folder, before.rows * FRAME, data)
+    try publish(ref folder, next)
+    state.committed = next
+}
+
+pub fn emit_current(folder: ref host.DirectoryAccess, output: ref host.Stream) -> VersionError!void {
+    let head = try read_manifest(ref folder)
+    mut heap = system_allocator()
+    mut latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    let state = try replay(ref folder, head, mut latest)
+    for key in 0..KEYS {
+        if state.versions[key] != 0 {
+            try io.write_stream(ref output, latest[key * FRAME..(key + 1) * FRAME])
+        }
+    }
+}
+
+// A single fixed-size CBI1 batch contains all versions, including overwritten
+// ones. Pin one file across both passes. Only an uncommitted suffix may
+// change while exporting. Never emit a header before validating the prefix.
+pub fn emit_archive(folder: ref host.DirectoryAccess, output: ref host.Stream) -> VersionError!void {
+    let head = try read_manifest(ref folder)
+    if head.rows == 0 { fail VersionError.BadHistory }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "VERSIONS.WAL")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    mut latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    let state = try validate(mut file, head, mut latest)
+
+    mut header = [20]u8 { repeat 0 }
+    let magic = try binary.write_u32(mut header, 0, 0x31494243, binary.Endian.Little)
+    let width = try binary.write_u16(mut header, 4, WIDTH as u16, binary.Endian.Little)
+    let count = try binary.write_u32(mut header, 8, state.rows as u32, binary.Endian.Little)
+    let batch = try binary.write_u64(mut header, 12, 1, binary.Endian.Little)
+    try io.write_stream(ref output, header)
+    for i in 0..state.rows {
+        try fs.read_exact_at(mut file, mut latest[0..WIDTH * 8], (i * FRAME + 20) as u64)
+        try io.write_stream(ref output, latest[0..WIDTH * 8])
+    }
+}
