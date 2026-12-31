@@ -38,7 +38,8 @@ def fixture():
     files["ACTIVE"] = digest(active + struct.pack("<Q", checksum(active)))
     files["j0000000000000003"] = digest(group(129, [packet(0, 3, 129)]))
     retries = b"".join(struct.pack("<QQ", seq, 129) for seq in [129, *range(127, 64, -1)])
-    return dict(runs=runs, files=files, seals=captured, snapshots=snapshots, next_ack=[129, 129],
+    live = digest(packet(0, 3, 129) + b"".join(entries[1:]))
+    return dict(live=[live, live], retained=["j0000000000000001", "j0000000000000003"], runs=runs, files=files, seals=captured, snapshots=snapshots, next_ack=[129, 129],
                 parent_retained=True, exported=[2, 0], observed=[[1, True], [64, False]],
                 retries=retries.hex(), cutovers=[64, 123, 128, 234], worker=[2],
                 masks=dict(server=[[1]], client=[[0]]))
@@ -49,10 +50,10 @@ class GenerationLoad(unittest.TestCase):
     def test_receipt_rejects_lost_pins_bad_seals_and_impossible_switches(self):
         plan = dict(server=1, client=0, worker=2)
         original = fixture()
-        self.assertIn("64 retries", load.render(original, "chunk", plan))
+        self.assertEqual(len(load.verify(original, plan)), 2)
         for name, value in (("snapshots", original["snapshots"][::-1]), ("seals", original["seals"][::-1]),
                             ("cutovers", [64, 600, 128, 100]), ("next_ack", [1, 1]), ("retries", ""),
-                            ("parent_retained", False), ("observed", [[1, False], [64, True]]),
+                            ("parent_retained", False), ("live", []), ("retained", []), ("observed", [[1, False], [64, True]]),
                             ("worker", [1]), ("files", {**original["files"], "j0000000000000001": ""})):
             with self.subTest(field=name), self.assertRaises(ValueError):
                 load.verify(dict(original, **{name: value}), plan)
@@ -60,3 +61,21 @@ class GenerationLoad(unittest.TestCase):
         bad["runs"][1]["samples"][0]["sequence"] = 64
         with self.assertRaises(ValueError):
             load.verify(bad, plan)
+
+    @patch.object(load, "SPAN", 64)
+    def test_paired_export_reconstructs_journal_from_reply_order(self):
+        import export_load
+        parent = fixture()
+        initial = load.metadata(parent["seals"][0], [64], 1)
+        files = {k: v for k, v in parent["files"].items() if not k.endswith("2")}
+        journal = group(65, [packet(key, 2, 128-key) for key in reversed(range(64))])
+        files["j0000000000000002"] = digest(journal)
+        files["j0000000000000003"] = digest(b"")
+        item = dict(run=parent["runs"][1], seals=parent["seals"][1], files=files,
+                    reopened=parent["snapshots"][1])
+        export_load.verify_store(item, parent, initial)
+        for key in files:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                export_load.verify_store(dict(item, files={**files, key: ""}), parent, initial)
+        with self.assertRaises(ValueError):
+            export_load.verify_store(dict(item, reopened=parent["snapshots"][0]), parent, initial)

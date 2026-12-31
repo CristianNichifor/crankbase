@@ -3,11 +3,15 @@
 // A fresh writer publishes ACTIVE once for startup and once at cutover.
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+int __real_fsync(int fd);
 ssize_t __real_write(int fd, const void *buf, size_t count);
 int __real_renameat(int from_dir, const char *from, int to_dir, const char *to);
 int __real_unlinkat(int dir, const char *path, int flags);
@@ -30,7 +34,12 @@ static int finish(char fault, int result) {
 int __wrap_renameat(int from_dir, const char *from, int to_dir, const char *to) {
     static unsigned published;
     char fault = 0;
-    if (!strcmp(to, "ACTIVE") && ++published == 2) fault = gate('C');
+    if (!strcmp(to, "ACTIVE")) {
+        ++published;
+        if (published == 2) fault = gate('C');
+        if (published == 17) fault = gate('R');
+    }
+    if (!strcmp(to, "PIN.00")) fault = gate('N');
     if (!strcmp(to, "m0000000000000001")) fault = gate('M');
     if (fault == 'E') return -1;
     return finish(fault, __real_renameat(from_dir, from, to_dir, to));
@@ -53,4 +62,32 @@ ssize_t __wrap_write(int fd, const void *buf, size_t count) {
         }
     }
     return __real_write(fd, buf, count);
+}
+
+int __wrap_fsync(int fd) {
+    // The writer opens only journals in append mode. Ignore the initial
+    // empty file, directory barriers and metadata replacement files.
+    struct stat status;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fstat(fd, &status) != 0) abort();
+    if ((flags & O_APPEND) && S_ISREG(status.st_mode) && status.st_size > 0) gate('S');
+    return __real_fsync(fd);
+}
+
+// Hold the first four-key snapshot after its header until another peer
+// receives Busy. This works independently of the host TCP buffer sizes.
+ssize_t __real_send(int fd, const void *buf, size_t count, int flags);
+ssize_t __wrap_send(int fd, const void *buf, size_t count, int flags) {
+    static int held = -1;
+    static const unsigned char busy[8] = {65};
+    if (held == -1 && count == 16 + 4 * 12020 && getenv("CB_HOLD_VIEW")) {
+        held = fd;
+        return __real_send(fd, buf, 16, flags);
+    }
+    if (held == fd) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if (held >= 0 && count == 16 && !memcmp(buf, busy, sizeof busy)) held = -2;
+    return __real_send(fd, buf, count, flags);
 }

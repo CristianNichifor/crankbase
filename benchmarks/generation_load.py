@@ -25,12 +25,12 @@ CLIENTS = 64
 
 
 @contextmanager
-def process(work, program, cpu):
+def process(work, program, cpu, *, stderr=None):
     # Set affinity before exec, then restore the single driver thread.
     prior = os.sched_getaffinity(0)
     try:
         os.sched_setaffinity(0, {cpu})
-        child = subprocess.Popen([program], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        child = subprocess.Popen([program], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
     finally:
         os.sched_setaffinity(0, prior)
     with child:
@@ -78,6 +78,19 @@ def seals(store, generation, run):
     return buf.hex()
 
 
+def live(peer, high):
+    peer.settimeout(180)
+    peer.sendall(stress.HEADER.pack(b"CBL1", 1500, 0, 0, 0) + bytes(12000))
+    require(receive(peer) == (CLIENTS, high), "wrong live snapshot boundary")
+    payload = bytearray()
+    while len(payload) < CLIENTS * sustained.FRAME_BYTES:
+        chunk = peer.recv(CLIENTS * sustained.FRAME_BYTES - len(payload))
+        if not chunk:
+            raise EOFError("short live snapshot")
+        payload.extend(chunk)
+    return stress.digest(payload)
+
+
 def collect(work, compiler, bins, profile, plan):
     if profile == "smoke":
         return None
@@ -92,6 +105,8 @@ def collect(work, compiler, bins, profile, plan):
         pid = children[0].pid
         masks = latency.writer_masks(pid)
         initial = drive(peers, pid, 0)
+        # Reuse the same immutable input in two isolated diagnostic stores.
+        seed = (store / "ACTIVE").read_bytes()
         with process(work, bins["pinned_current"], plan["worker"]) as reader:
             snapshot(reader, SPAN)
             with process(work, bins["export_generation"], plan["worker"]) as bg:
@@ -105,16 +120,20 @@ def collect(work, compiler, bins, profile, plan):
                 require(bg.returncode == 0 and answer == b"1\n", "first export failed")
             parent_retained = (store / "j0000000000000001").is_file()
             captured = [seals(store, 1, initial), seals(store, 2, concurrent)]
+            os.link(store / "j0000000000000001", work / "parent")
+            # Hold the older pin during publication of generation two. Only
+            # generation one should be retained by this reader.
+            first.settimeout(120)
+            first.sendall(sustained.packet(0, SPAN * 2 // CLIENTS + 1))
+            next_ack = receive(first)
+            current = live(first, SPAN * 2 + 1)
+            exported = [export(work, bins)]
+            retained = sorted(p.name for p in store.glob("j*"))
             old_view = release(reader)
-        # Seal 2 is now visible. A new read must include it, even though its
-        # only representation is a journal at the time of pin acquisition.
         with process(work, bins["pinned_current"], plan["worker"]) as reader:
             snapshot(reader, SPAN * 2)
             fresh_view = release(reader)
-        first.settimeout(120)
-        first.sendall(sustained.packet(0, SPAN * 2 // CLIENTS + 1))
-        next_ack = receive(first)
-        exported = [export(work, bins), export(work, bins)]
+        exported.append(export(work, bins))
     # Restart after both old journals have been reclaimed and check every
     # latest version, including the first update in the third generation.
     retries = bytearray()
@@ -123,7 +142,10 @@ def collect(work, compiler, bins, profile, plan):
         for key in range(CLIENTS):
             peer.sendall(sustained.packet(key, 2 * SPAN // CLIENTS + (key == 0)))
             retries.extend(stress.REPLY.pack(*receive(peer)))
-    return dict(runs=[initial, concurrent], seals=captured, masks=masks, worker=worker, observed=observed,
+        reopened = live(peer, SPAN * 2 + 1)
+    import export_load
+    diagnostic = export_load.collect(work, compiler, bins, seed, plan)
+    return dict(live=[current, reopened], retained=retained, diagnostic=diagnostic, runs=[initial, concurrent], seals=captured, masks=masks, worker=worker, observed=observed,
                 cutovers=list(map(int, trace.read_text().splitlines())), parent_retained=parent_retained,
                 snapshots=[old_view, fresh_view], next_ack=list(next_ack), retries=retries.hex(),
                 exported=exported, files=journal_load.files(store))
@@ -185,9 +207,12 @@ def verify(data, plan):
     require(data["snapshots"] == snapshots, "pinned generation differs from assigned versions")
     high = 2 * SPAN + 1
     replies = b"".join(stress.REPLY.pack(seq, high) for seq in [high, *latest[1:]])
+    tail = sustained.packet(0, 2 * SPAN // CLIENTS + 1, high)
+    expected_live = stress.digest(tail + b"".join(frames[1:]))
+    require(data["live"] == [expected_live, expected_live], "live snapshot differs after recovery")
+    require(data["retained"] == ["j0000000000000001", "j0000000000000003"], "pin retained unrelated journal")
     require(data["next_ack"] == [high, high] and data["retries"] == replies.hex(),
             "third generation acknowledgement or restart retry differs")
-    tail = sustained.packet(0, 2 * SPAN // CLIENTS + 1, high)
     expected["j0000000000000003"] = stress.digest(group(high, [tail]))
     expected["ACTIVE"] = fingerprint([0x31474243, 1, SPAN, 3, *sizes, *digests])
     require(data["files"] == expected,
@@ -213,4 +238,8 @@ def render(data, profile, plan):
               "the last group sync and includes successor creation and publication. "
               + status + "The old snapshot survived both export and the next switch. A new snapshot saw both "
               "sealed generations. Both journals were reclaimed and all 64 retries matched after restart."]
+    import export_load
+    lines += ["Only the selected first journal survived publication of the second checkpoint. "
+              "The live view included the active update before and after restart.", "",
+              export_load.render(data["diagnostic"], data, plan)]
     return "\n".join(lines)

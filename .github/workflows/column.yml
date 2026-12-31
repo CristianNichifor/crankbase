@@ -193,7 +193,7 @@ jobs:
         if: env.PROFILE == 'chunk'
         run: |
           for pair in row/server:rowserver row/reader:rowreader hybrid/server:hybridserver hybrid/checkpoint:checkpoint hybrid/restore:restore \
-                      hybrid/online:online hybrid/pinned_current:pinned_current hybrid/export_generation:export_generation \
+                      hybrid/online:online hybrid/pinned_current:pinned_current hybrid/export_generation:export_generation hybrid/paced_generation:paced_generation \
                       hybrid/rotate:rotate hybrid/current:journal_current hybrid/updates:journal_server \
                       hybrid/journal_sealed:journal_sealed hybrid/journal_tail:journal_tail \
                       hybrid/cvm1_updates:updates hybrid/cvm1_current:current hybrid/cvm1_archive:archive \
@@ -203,6 +203,11 @@ jobs:
             limit=8MiB
             if [[ "$pair" == row/* ]]; then limit=1MiB; fi
             ../crank-lang/crank build "engine/${pair%:*}.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/${pair#*:}"
+          done
+          for entry in online export_generation paced_generation; do
+            mkdir -p "$RUNNER_TEMP/${entry}_io"
+            clang -std=gnu11 -O3 "$RUNNER_TEMP/$entry/module.c" benchmarks/generation_io.c \
+              -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$RUNNER_TEMP/${entry}_io/program"
           done
           mkdir -p "$RUNNER_TEMP/socket_trace"
           clang -std=gnu11 -O3 "$RUNNER_TEMP/journal_server/module.c" benchmarks/socket_trace.c \
@@ -224,7 +229,7 @@ jobs:
             clang -std=gnu11 -O1 "$RUNNER_TEMP/${pair%:*}/module.c" benchmarks/crash_gate.c \
               -Wl,--wrap=write -lm -o "$RUNNER_TEMP/${pair#*:}/program"
           done
-      - name: Measure CBJ2 client and server latency, online rotation and pinned snapshots
+      - name: Measure CBJ2 live reads, foreground syncs and paced versus unpaced export
         if: env.PROFILE == 'chunk'
         run: |
           python3 benchmarks/service.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \

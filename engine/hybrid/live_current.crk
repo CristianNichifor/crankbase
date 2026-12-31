@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module live_current
+import "core:binary"
+import transport.{WIDTH, REQUEST, LONG, LIVE, Failure}
+import versions.{KEYS}
+
+// CBL1 uses the existing fixed request size to keep framing unambiguous.
+// The width identifies the schema. Flags, rows, sequence and body are zero.
+pub fn valid_live(header: []u8) -> bool {
+    if header.len != 20 or header[0..4] != "CBL1" { return false }
+    let width = binary.read_u16(header, 4, binary.Endian.Little) catch return false
+    if width as usize != WIDTH { return false }
+    for byte in header[6..] { if byte != 0 { return false } }
+    return true
+}
+
+// Copy once after publication. The sender retains neither a borrow of the
+// mutable cache nor a pin on journal files during subsequent socket writes.
+pub fn encode_live(latest: []u8, high: u64, dest: mut []u8) -> Failure!usize {
+    if latest.len != KEYS * REQUEST or dest.len != LIVE or dest.len != LONG + latest.len { fail Failure.Storage }
+    mut count: usize = 0
+    mut newest: u64 = 0
+    for key in 0..KEYS {
+        let frame = latest[key * REQUEST..(key + 1) * REQUEST]
+        let sequence = try binary.read_u64(frame, 12, binary.Endian.Little)
+        if sequence == 0 { continue }
+        let stored = try binary.read_u64(frame, 20, binary.Endian.Little)
+        if frame[0..4] != "CBU1" or stored != key as u64 { fail Failure.Storage }
+        if sequence > newest { newest = sequence }
+        let at = LONG + count * REQUEST
+        for i in 0..REQUEST { dest[at + i] = frame[i] }
+        count += 1
+    }
+    if newest != high { fail Failure.Storage }
+    let offset = try binary.write_u64(mut dest, 0, count as u64, binary.Endian.Little)
+    let end = try binary.write_u64(mut dest, offset, high, binary.Endian.Little)
+    return end + count * REQUEST
+}

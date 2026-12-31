@@ -8,7 +8,7 @@ import "core:io"
 import "core:path"
 import generations.{MAX, SPAN, active, checkpoint, replay_one}
 import journal.{FRAME}
-import pins.{acquire_pin, release_pin}
+import pins.{acquire_pin, narrow_pin, release_pin}
 import versions.{KEYS}
 
 fn main(system: host.Host) -> i32 {
@@ -28,6 +28,8 @@ fn main(system: host.Host) -> i32 {
         let digest = checkpoint(ref folder, ref head, gen) catch { return 3 }
         digests[gen - 1] = digest
     }
+
+    narrow_pin(ref folder, slot, digests[0..head.gen - 1]) catch { return 3 }
 
     // The line reports the selected boundary only. No payload has been
     // validated yet. Require a successful exit before using the records.

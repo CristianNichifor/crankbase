@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Apply the 96 MiB/s payload budget to a single online export.
+import "core:host"
+import export_generation.{launch}
+
+fn main(system: host.Host) -> i32 {
+    return launch(move system, true)
+}

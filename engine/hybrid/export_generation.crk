@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 // A separate process exports one sealed generation per invocation. It
 // never acquires the writer lock or reads the active journal.
+module export_generation
 import "core:dir"
 import "core:file_lock"
 import "core:fs"
@@ -9,7 +10,8 @@ import "core:path"
 import generations.{GenError, Head, SPAN, active, checkpoint, file_name, publish, replay_log, replay_one}
 import generation_pax.{build_generation, restore_generation}
 import journal.{FRAME}
-import pins.{PinError, pinned}
+import journal_pax.{WritePolicy}
+import pins.{PinError, held, read_pins}
 import versions.{KEYS}
 
 error ExportError { include GenError, include PinError, BadExport }
@@ -33,7 +35,7 @@ fn exists(folder: ref host.DirectoryAccess, prefix: u8, gen: usize) -> ExportErr
     return true
 }
 
-fn convert(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, versions: mut []u64, latest: mut []u8) -> ExportError!void {
+fn convert(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, versions: mut []u64, latest: mut []u8, policy: WritePolicy) -> ExportError!void {
     let base = (gen - 1) * SPAN
     mut checked = [KEYS]u64 { repeat 0 }
     mut source = [KEYS]u64 { repeat 0 }
@@ -53,7 +55,7 @@ fn convert(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, version
     // them, and we just verified the complete, still authoritative journal.
     try remove(ref folder, 's', gen)
     try remove(ref folder, 'c', gen)
-    let digest = try build_generation(ref folder, gen, base, SPAN, prefix, mut checked)
+    let digest = try build_generation(ref folder, gen, base, SPAN, prefix, mut checked, policy)
     let actual = try restore_generation(ref folder, gen, base, SPAN, mut versions, mut restored)
     if actual != digest or digest == 0 { fail ExportError.BadExport }
     for key in 0..KEYS {
@@ -65,7 +67,7 @@ fn convert(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, version
     if try checkpoint(ref folder, ref head, gen) != digest { fail ExportError.BadExport }
 }
 
-fn run(folder: ref host.DirectoryAccess) -> ExportError!usize {
+fn run(folder: ref host.DirectoryAccess, policy: WritePolicy) -> ExportError!usize {
     let head = try active(ref folder)
     // Complete a writer's directory barrier if its cutover rename was
     // visible but its final sync did not finish before a process crash.
@@ -91,20 +93,24 @@ fn run(folder: ref host.DirectoryAccess) -> ExportError!usize {
     mut exported: usize = 0
     if done + 1 < head.gen {
         exported = done + 1
-        try convert(ref folder, ref head, exported, mut versions, mut latest)
+        try convert(ref folder, ref head, exported, mut versions, mut latest, policy)
         done = exported
     }
     // Also cover a crash between a prior manifest rename and directory
     // sync. Readers acquire pins before selecting their snapshot files.
     try dir.sync(ref folder)
-    if done > 0 and !try pinned(ref folder) {
-        for gen in 1..done + 1 { try remove(ref folder, 'j', gen) }
+    if done > 0 {
+        let holds = try read_pins(ref folder)
+        for gen in 1..done + 1 {
+            if !held(holds, gen) { try remove(ref folder, 'j', gen) }
+        }
         try dir.sync(ref folder)
     }
     return exported
 }
 
-fn main(system: host.Host) -> i32 {
+pub fn launch(system: host.Host, limited: bool) -> i32 {
+    let policy = WritePolicy { limited, clock: time.monotonic(system) }
     mut heap = system_allocator()
     let name = path.parse(mut heap, "store") catch { return 1 }
     let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
@@ -112,7 +118,11 @@ fn main(system: host.Host) -> i32 {
     let lock = path.parse(mut heap, "GENERATION.EXPORT") catch { return 1 }
     file_lock.acquire(ref folder, ref lock) catch { return 2 }
     defer file_lock.discard(ref folder, ref lock)
-    let exported = run(ref folder) catch { return 3 }
+    let exported = run(ref folder, policy) catch { return 3 }
     print(exported)
     return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    return launch(move system, false)
 }
