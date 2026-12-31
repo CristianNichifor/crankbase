@@ -292,6 +292,8 @@ jobs:
             ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
           done
           python3 benchmarks/test_updates.py ../crank-lang "$out/updates/program" "$out/current/program" "$out/archive/program"
+          clang -std=gnu11 -O1 "$out/updates/module.c" benchmarks/short_reply.c -Wl,--wrap=send -lm -o "$out/short-reply"
+          python3 benchmarks/test_short_reply.py ../crank-lang "$out/short-reply"
       - name: Hybrid · verify export pacing, sliced loads and exact archive bytes
         id: paced
         run: |

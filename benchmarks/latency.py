@@ -26,21 +26,38 @@ def describe(samples):
 
 def core(cpu):
     path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
-    return path.read_text().strip() if path.exists() else str(cpu)
+    try:
+        return path.read_text().strip() or "unknown"
+    except OSError:
+        return "unknown"
 
 
 def choose(available, topology):
-    # Prefer three physical cores. With two, keep the worker off the
-    # foreground server core and use a spare driver sibling if possible.
-    server = available[0]
-    client = next((v for v in available if topology[str(v)] != topology[str(server)]), available[-1])
-    other = [v for v in available if v not in (client, server)]
-    for excluded in ((server, client), (server,), ()):
-        used = {topology[str(v)] for v in excluded}
-        for v in other:
-            if topology[str(v)] not in used:
-                return server, client, v
-    return server, client, client
+    # The Linux affinity mask can include only part of a sibling group.
+    # A missing sysfs entry cannot establish a separate physical core.
+    cores = {}
+    for cpu in available:
+        siblings = topology[str(cpu)]
+        if siblings != "unknown":
+            cores.setdefault(siblings, []).append(cpu)
+    if len(cores) >= 3:
+        server, client, worker = list(cores.values())[:3]
+        return server[0], client[0], worker[0]
+    if len(cores) == 2:
+        server, client = cores.values()
+        # Prefer to keep the foreground server free of other pinned work.
+        if len(client) == 1 and len(server) > 1:
+            server, client = client, server
+        if len(client) > 1:
+            return server[0], client[0], client[1]
+        server, client = server[0], client[0]
+    elif cores:
+        server = next(iter(cores.values()))[0]
+        client = next((v for v in available if topology[str(v)] == "unknown"), available[-1])
+    else:
+        server, client = available[0], available[-1]
+    worker = next((v for v in available if v not in (client, server)), client)
+    return server, client, worker
 
 
 def placement():
@@ -62,10 +79,10 @@ def describe_placement(plan):
            (("server", server), ("client", client), ("worker", worker))):
         raise ValueError("unexpected worker placement")
     core_ids = [topology[str(v)] for v in (server, client, worker)]
-    if len(set(core_ids)) == 3:
+    if "unknown" in core_ids:
+        detail = "Sibling topology is incomplete. Physical core isolation is unverified."
+    elif len(set(core_ids)) == 3:
         detail = "Three distinct reported cores."
-    elif core_ids[0] == core_ids[2] and core_ids[0] != core_ids[1]:
-        detail = "The worker shares the server's reported core."
     elif core_ids[0] == core_ids[1]:
         detail = "The driver and server share a reported core. CPU isolation is unavailable."
     else:
@@ -103,6 +120,29 @@ def launching():
         yield
     finally:
         os.sched_setaffinity(0, prior)
+
+
+def check_masks(masks, plan):
+    if not isinstance(masks, dict):
+        raise ValueError("invalid CPU mask record")
+    for role in ("server", "client"):
+        threads = masks.get(role)
+        if (not isinstance(threads, list) or not threads
+                or any(mask != [plan[role]] or type(mask[0]) is not int for mask in threads)):
+            raise ValueError(f"{role} thread CPU mask differs from placement")
+
+
+def writer_masks(pid):
+    # Inspect the running executable after connecting and before starting
+    # the timed workload. The driver multiplexes all peer sockets.
+    def masks(process):
+        tasks = Path(f"/proc/{process}/task")
+        return [sorted(os.sched_getaffinity(int(t.name))) for t in sorted(tasks.iterdir())]
+
+    observed = dict(server=masks(pid), client=masks("self"))
+    if _active is not None:
+        check_masks(observed, _active)
+    return observed
 
 
 def worker_command(executable):

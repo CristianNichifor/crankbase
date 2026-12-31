@@ -12,12 +12,12 @@ from mvp import ROOT
 import sustained
 from trials import replace_once
 
-LIMITS = {"updates": 64, "cap8": 8, "cap16": 16}
+LIMITS = {"updates": 64, "cap8": 8, "cap16": 16, "deferred": 64}
 WAVES = {"smoke": 4, "chunk": 32}
 
 
 def split_turn(path, cap):
-    """Keep the original event loop, including error handling and deferred socket writes."""
+    """Keep the original event loop, including error handling and socket writes."""
     if cap not in (8, 16):
         raise ValueError("unexpected cap")
     # Keep one high watermark per subgroup. An error in any later group
@@ -45,12 +45,15 @@ def split_turn(path, cap):
 
 def build(compiler, work):
     result = {}
-    for variant in ("cap8", "cap16"):
+    for variant in ("cap8", "cap16", "deferred"):
         src = work / f"{variant}-src"
         src.mkdir()
         for path in (ROOT / "engine/hybrid").glob("*.crk"):
             shutil.copyfile(path, src / path.name)
-        split_turn(src / "transport.crk", LIMITS[variant])
+        if variant == "deferred":
+            replace_once(src / "transport.crk", "const EAGER: bool = true", "const EAGER: bool = false")
+        else:
+            split_turn(src / "transport.crk", LIMITS[variant])
         out = work / variant
         subprocess.run([sys.executable, compiler / "crank", "build", src / "updates.crk",
                         "--target", "native", "--release", "--memory-limit", "8MiB", "-o", out],
@@ -93,9 +96,9 @@ def render(data, profile):
             raise ValueError("cap metrics differ from observed samples")
         results[count, name].append(result)
 
-    lines = ["### Hybrid publication limits", "",
-             "| Peers | Limit | Writes/commit | Largest group | p50 ms | p99 ms | Both lower than default |",
-             "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines = ["### Hybrid publication limits and reply scheduling", "",
+             "| Peers | Reply | Limit | Writes/commit | Largest group | p50 ms | p99 ms | Both lower than default |",
+             "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for count in sustained.CLIENTS:
         baseline = results[count, "updates"]
         for name, limit in LIMITS.items():
@@ -106,12 +109,13 @@ def render(data, profile):
             wins = sum(all(a["latency"][k] < b["latency"][k] for k in keys)
                        for a, b in zip(trials, baseline, strict=True))
             paired = "—" if name == "updates" else f"{wins}/{len(trials)}"
-            lines.append(f"| {count} | {limit} | {sum(groups)/len(groups):.2f} | {max(groups)} | "
+            reply = "Deferred" if name == "deferred" else "Immediate"
+            lines.append(f"| {count} | {reply} | {limit} | {sum(groups)/len(groups):.2f} | {max(groups)} | "
                          f"{times} | {paired} |")
-    lines += ["", f"Three rotated orders, {WAVES[profile]} scheduled writes per peer per trial, "
-              "one every 10 ms. Times are medians of the three arrival-to-reply percentiles. "
-              "Group sizes pool all three trials. The default publishes once per ready set. "
-              "The other builds publish immediately at the limit and again for any remainder. "
-              "All builds handle the whole ready set before draining replies. No timer delays publication. "
+    lines += ["", f"Four rotated orders, {WAVES[profile]} scheduled writes per peer per trial, "
+              "one every 10 ms. Times are medians of the four arrival-to-reply percentiles. "
+              "Group sizes pool all four trials. The default publishes once per ready set. "
+              "Smaller caps publish immediately at the limit and again for any remainder. "
+              "After publication, immediate builds try one nonblocking write per peer. Deferred waits for writable events. "
               "These short comparisons are descriptive."]
     return "\n".join(lines)

@@ -24,10 +24,10 @@ class PublicationCaps(unittest.TestCase):
 
     def test_rotated_positions_and_missing_run(self):
         orders = [order for _, order in caps.plan()]
-        self.assertEqual(len(orders), 3)
+        self.assertEqual(len(orders), 4)
         for position in zip(*orders, strict=True):
-            self.assertCountEqual(position, ("updates", "cap8", "cap16"))
-        self.assertIn("0/3", caps.render(self.data, "smoke"))
+            self.assertCountEqual(position, ("updates", "cap8", "cap16", "deferred"))
+        self.assertIn("0/4", caps.render(self.data, "smoke"))
         runs = self.data["runs"]
         runs[0], runs[1] = runs[1], runs[0]
         with self.assertRaisesRegex(ValueError, "order"):

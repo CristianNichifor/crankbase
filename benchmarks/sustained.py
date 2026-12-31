@@ -8,7 +8,7 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
-from latency import worker_command
+from latency import check_masks, worker_command, writer_masks
 from resident import serve
 from stress import HEADER, REPLY, WIDTH, connections, digest, drive, max_pending, summarize, verify_schedule
 from test_row import checksum
@@ -58,6 +58,7 @@ def trial(root, compiler, bins, count, rounds, *, stdout=None):
     points = sample_points(rows)
     with serve(compiler, bins["updates"], root, places=count, on_start=children.append, stdout=stdout) as (first, _), ExitStack() as stack:
         peers = connections(first, stack, count)
+        masks = writer_masks(children[0].pid)
         data = drive(peers, PERIOD, children[0].pid, rows=rows, drain=DRAIN, sample_at=set(points),
                      request=lambda i: packet(i % count, i // count + 1))
         busy = probe(first, rounds + 1) if rows == LIMIT else None
@@ -69,7 +70,7 @@ def trial(root, compiler, bins, count, rounds, *, stdout=None):
     wal = folder / "VERSIONS.WAL"
     with wal.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
-    data.update(clients=count, waves=rounds, busy=busy, retry=retry, memory_after=points,
+    data.update(cpu_masks=masks, clients=count, waves=rounds, busy=busy, retry=retry, memory_after=points,
                 manifest=head.hex(), manifest_sha256=digest(head), current_sha256=digest(current),
                 wal_bytes=wal.stat().st_size, wal_sha256=actual)
     data["metrics"] = metrics(data, count, rounds)
@@ -120,6 +121,18 @@ def collect(work, compiler, bins, profile):
                 run = trial(Path(directory), compiler, bins, count, waves(profile, count))
         runs.append(run)
     return dict(profile=profile, period_ns=PERIOD, heap_limit_bytes=8 * 1024**2, runs=runs)
+
+
+def verify_placements(data, plan):
+    runs = list(data["sustained"]["runs"])
+    runs.extend(run["observation"] for run in data["caps"]["runs"])
+    for trial in data["timing"]["trials"]:
+        for pair in trial["pairs"]:
+            runs.extend((pair["control"], pair["probe"]))
+    for run in runs:
+        check_masks(run.get("cpu_masks", {}), plan)
+    return (f"All {len(runs)} sustained, cap and timing trials checked server and driver "
+            "thread CPU masks after connecting and before timed writes.")
 
 
 def render(data, profile):

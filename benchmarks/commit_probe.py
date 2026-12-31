@@ -15,6 +15,10 @@ TRACE = """
 pub type Trace {
     clock: time.Clock
     ready: [GROUP]time.Instant
+    staged: [GROUP]time.Instant
+    hashed: time.Instant
+    replacing: time.Instant
+    replaced: time.Instant
     writing: time.Instant
     syncing: time.Instant
     synced: time.Instant
@@ -24,6 +28,8 @@ pub fn trace_start(clock: time.Clock) -> Trace {
     let now = time.now(clock)
     return Trace {
         clock, ready: [GROUP]time.Instant { repeat now },
+        staged: [GROUP]time.Instant { repeat now },
+        hashed: now, replacing: now, replaced: now,
         writing: now, syncing: now, synced: now,
     }
 }
@@ -33,7 +39,7 @@ RECORD = """
     let finished = time.now(trace.clock)
     for i in before.rows..state.rows {
         let ready = trace.ready[i - before.rows]
-        let offset = i * 8
+        let offset = i * 11
         samples[offset] = (i + 1) as i64
         samples[offset + 1] = state.rows as i64
         samples[offset + 2] = time.as_nanos(began - ready)
@@ -42,6 +48,9 @@ RECORD = """
         samples[offset + 5] = time.as_nanos(trace.synced - trace.syncing)
         samples[offset + 6] = time.as_nanos(finished - trace.synced)
         samples[offset + 7] = time.as_nanos(finished - ready)
+        samples[offset + 8] = time.as_nanos(trace.staged[i - before.rows] - ready)
+        samples[offset + 9] = time.as_nanos(trace.hashed - began)
+        samples[offset + 10] = time.as_nanos(trace.replaced - trace.replacing)
     }
 """
 
@@ -59,6 +68,16 @@ def instrument(src):
                    "extend(ref folder, before.rows * FRAME, data"):
         extra = "trace: mut Trace" if "fn " in marker else "mut trace"
         replace_once(versions, marker + ")", marker + ", " + extra + ")")
+    replace_once(versions, "fn publish(folder: ref host.DirectoryAccess, head: Commit)",
+                 "fn publish(folder: ref host.DirectoryAccess, head: Commit, trace: mut Trace)")
+    for head in ("empty", "next"):
+        replace_once(versions, f"publish(ref folder, {head})", f"publish(ref folder, {head}, mut trace)")
+    replace_once(versions, "    try extend(ref folder, before.rows",
+                 "    trace.hashed = time.now(trace.clock)\n    try extend(ref folder, before.rows")
+    replace_once(versions, "    try dir.replace_file(ref folder, ref name, data)", """
+    trace.replacing = time.now(trace.clock)
+    try dir.replace_file(ref folder, ref name, data)
+    trace.replaced = time.now(trace.clock)""")
     write = "if data.len != 0 { try fs.write(mut file, data) }"
     sync = "try fs.sync(mut file)"
     replace_once(versions, write + "\n    " + sync,
@@ -83,6 +102,7 @@ def instrument(src):
         let prior = self.state.rows
         let sequence = stage_update(""")
     replace_once(updates, "        if sequence == (LIMIT", """        if self.state.rows > prior {
+            self.trace.staged[self.pending] = time.now(self.trace.clock)
             self.trace.ready[self.pending] = ready
             self.pending += 1
         }
@@ -92,13 +112,13 @@ def instrument(src):
     replace_once(updates, "        return self.state.rows as u64", """        self.pending = 0
         return self.state.rows as u64""")
     replace_once(updates, "    let state = try reopen(ref folder, mut latest)", """    mut trace = trace_start(clock)
-    let samples = try buffer.fill(mut heap, LIMIT * 8, 0 as i64)
+    let samples = try buffer.fill(mut heap, LIMIT * 11, 0 as i64)
     let state = try reopen(ref folder, mut latest, mut trace)
     let initial = state.rows""")
     replace_once(updates, "Updates { state,", "Updates { trace, samples: move samples, pending: 0, state,")
     run = "    try run(mut writer, mut door, clock, ref folder)"
     replace_once(updates, run, run + """
-    for i in (initial * 8)..(writer.state.rows * 8) { print(writer.samples[i]) }""")
+    for i in (initial * 11)..(writer.state.rows * 11) { print(writer.samples[i]) }""")
 
 
 def build(compiler: Path, work: Path) -> Path:

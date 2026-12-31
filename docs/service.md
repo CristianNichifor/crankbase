@@ -65,7 +65,12 @@ inclusive upper bounds in nanoseconds. The last bucket is overflow.
 The driver and TCP server use separate Linux CPUs where available.
 The driver prefers three distinct reported cores. With two physical
 cores it prefers a sibling of the driver for background processes.
-The receipt records available CPUs, sibling sets and the actual plan.
+The receipt records available CPUs, sibling sets and the placement plan.
+For every sustained, timing and cap trial the harness reads each live
+server and driver thread's Linux CPU mask after connecting and before
+timing. Replay checks these masks against the plan. No background export
+runs during the 16, 32 or 64 peer write trials. Pinning cannot reserve a
+physical core against other host workloads.
 When cores are shared, contention can delay scheduled sends.
 The separate historical Row pipe trial uses ordinary host scheduling.
 No shared-host result establishes a production latency guarantee.
@@ -94,10 +99,26 @@ group to 8 or 16 requests and compare against the regular 64-request cap.
 A full subgroup publishes immediately. Replies can still wait for the
 rest of that turn. Smaller groups can increase sync work per request.
 
+After successful publication, Hybrid attempts one nonblocking write per
+ready peer in the same turn. Short writes retain the cursor and use
+writable events to deliver the remainder. The deferred control waits for
+a writable event before the first send. Each socket still needs its own
+send. A Linux test wrapper forces EAGAIN and three-byte sends, records
+which cases actually ran and checks that retries produce exact replies.
+
+CBU1 staging validates the received slice, copies a complete frame into
+the preallocated WAL group, assigns its sequence and saves an independent
+latest-key copy. The latter supports exact retries after the group buffer
+is reused. This path still copies payload bytes.
+
 The timing probe records complete request receipt through staging as
 `queue_wait_ns`, then reports preparation, WAL writes, WAL sync and
 publication separately. Publication includes manifest replacement and
-directory sync. Socket backlog and reply delivery are outside the probe.
+directory sync. Nested measurements isolate per-request staging, the
+batch digest within preparation and manifest replacement within publication.
+The commit distribution uses one sum per durable group from preparation
+through directory sync. The 1 ms goal applies to that median. Compare
+client p50 against 1.5 ms using the uninstrumented control. Socket backlog and reply delivery are outside the probe.
 Compare the instrumented build with its paired release control before
 interpreting the split. Percentiles use requests for queueing and commits
 for shared work. Shares weight shared work by group size.
