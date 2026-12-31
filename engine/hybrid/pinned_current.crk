@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Read the latest version per key through a sealed generation boundary.
+// The active journal is excluded, even when it contains a complete group.
+import "core:dir"
+import "core:format_digits"
+import "core:host"
+import "core:io"
+import "core:path"
+import generations.{MAX, SPAN, active, checkpoint, replay_one}
+import journal.{FRAME}
+import pins.{acquire_pin, release_pin}
+import versions.{KEYS}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let slot = acquire_pin(ref folder) catch { return 2 }
+    defer release_pin(ref folder, slot)
+
+    // Capture both the sealed high watermark and the backing chosen for
+    // each generation. A later PAX publication must not change this choice.
+    let head = active(ref folder) catch { return 3 }
+    if head.gen == 0 or head.gen > MAX { return 3 }
+    mut digests = [MAX]u64 { repeat 0 }
+    for gen in 1..head.gen {
+        let digest = checkpoint(ref folder, ref head, gen) catch { return 3 }
+        digests[gen - 1] = digest
+    }
+
+    // The line reports the selected boundary only. No payload has been
+    // validated yet. Require a successful exit before using the records.
+    mut line = [21]u8 { repeat 0 }
+    let high = (head.gen - 1) * SPAN
+    let size = format_digits.decimal_u64(mut line, 0, high as u64) catch { return 4 }
+    line[size] = 10
+    io.write_stream(ref system.stdout, line[0..size + 1]) catch { return 4 }
+    mut command = [1]u8 { 0 }
+    let n = io.read(ref system.stdin, mut command) catch { return 4 }
+    if n != 1 or command[0] != 'R' { return 4 }
+
+    mut latest = buffer.fill(mut heap, KEYS * FRAME, 0 as u8) catch { return 3 }
+    mut versions = [KEYS]u64 { repeat 0 }
+    for gen in 1..head.gen {
+        replay_one(ref folder, ref head, gen, digests[gen - 1], mut versions, mut latest) catch { return 3 }
+    }
+    for key in 0..KEYS {
+        if versions[key] != 0 {
+            io.write_stream(ref system.stdout, latest[key * FRAME..(key + 1) * FRAME]) catch { return 4 }
+        }
+    }
+    return 0
+}

@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module generations
+// The writer owns ACTIVE. Each completed generation has an immutable seal.
+// The exporter publishes one independent manifest per generation, so a
+// concurrent cutover cannot overwrite a checkpoint or lose its ancestry.
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "col:store" as storage
+import journal.{MAX_GENERATIONS, CBJ2, FRAME, HEADER, FOOTER64, GROUP, Prefix, count_after, verify}
+import journal_pax.{PaxError}
+import generation_pax.{restore_generation}
+import layout.{SEED, hash_from}
+
+pub const SPAN: usize = 65536
+pub const MAX: usize = MAX_GENERATIONS
+const HEAD_BYTES: usize = (5 + 2 * MAX) * 8
+const ACTIVE: u64 = 0x31474243
+const MANIFEST: u64 = 0x314d4247
+
+pub error GenError { include PaxError, BadGeneration }
+
+pub type Head {
+    gen: usize
+    sizes: [MAX]u64
+    seals: [MAX]u64
+}
+
+pub fn file_name(prefix: u8, gen: usize) -> [17]u8 {
+    mut name = storage.segment_name(gen as u64)
+    name[0] = prefix
+    return name
+}
+
+fn read_exact(file: mut host.FileAccess, data: mut []u8) -> GenError!void {
+    if try fs.size(ref file) != data.len as u64 { fail GenError.BadGeneration }
+    try fs.read_exact(mut file, mut data)
+    let end = data.len - 8
+    if try binary.read_u64(data, end, binary.Endian.Little) != hash_from(SEED, data[0..end]) {
+        fail GenError.BadGeneration
+    }
+}
+
+fn encode(words: []u64, data: mut []u8) -> GenError!void {
+    for i in 0..words.len {
+        let written = try binary.write_u64(mut data, 8 * i, words[i], binary.Endian.Little)
+    }
+    let end = words.len * 8
+    let digest = hash_from(SEED, data[0..end])
+    let written = try binary.write_u64(mut data, end, digest, binary.Endian.Little)
+}
+
+pub fn active(folder: ref host.DirectoryAccess) -> GenError!Head {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "ACTIVE")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    mut data = [HEAD_BYTES]u8 { repeat 0 }
+    try read_exact(mut file, mut data)
+    mut words = [4 + 2 * MAX]u64 { repeat 0 }
+    for i in 0..words.len {
+        words[i] = try binary.read_u64(data, i * 8, binary.Endian.Little)
+    }
+    if words[0] != ACTIVE or words[1] != 1 or words[2] != SPAN as u64 or words[3] < 1 or words[3] > MAX as u64 {
+        fail GenError.BadGeneration
+    }
+    mut head = Head { gen: words[3] as usize, sizes: [MAX]u64 { repeat 0 }, seals: [MAX]u64 { repeat 0 } }
+    for i in 0..MAX {
+        let size = words[4 + i]
+        let seal = words[4 + MAX + i]
+        if i + 1 < head.gen {
+            let payload = (SPAN * FRAME) as u64
+            let overhead = (HEADER + FOOTER64) as u64
+            if size < payload or (size - payload) % overhead != 0 { fail GenError.BadGeneration }
+            let groups = (size - payload) / overhead
+            if groups > SPAN as u64 or groups * GROUP as u64 < SPAN as u64 { fail GenError.BadGeneration }
+        } else if size != 0 or seal != 0 { fail GenError.BadGeneration }
+        head.sizes[i] = size
+        head.seals[i] = seal
+    }
+    return head
+}
+
+// Zero means the journal is still the authoritative source. A published
+// marker must match the pinned ACTIVE seal, even if a newer ACTIVE exists.
+pub fn checkpoint(folder: ref host.DirectoryAccess, head: ref Head, gen: usize) -> GenError!u64 {
+    if gen == 0 or gen >= head.gen or gen > MAX { fail GenError.BadGeneration }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name('m', gen))
+    mut file = dir.open_read(ref folder, ref name) catch |why| {
+        if why == fs.Error.NotFound { return 0 }
+        fail why
+    }
+    defer fs.discard(move file)
+    mut data = [64]u8 { repeat 0 }
+    try read_exact(mut file, mut data)
+    let expected = [6]u64 { MANIFEST, 1, SPAN as u64, gen as u64, head.sizes[gen - 1], head.seals[gen - 1] }
+    for i in 0..expected.len {
+        if try binary.read_u64(data, i * 8, binary.Endian.Little) != expected[i] { fail GenError.BadGeneration }
+    }
+    let digest = try binary.read_u64(data, 48, binary.Endian.Little)
+    if digest == 0 { fail GenError.BadGeneration }
+    return digest
+}
+
+pub fn publish(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, digest: u64) -> GenError!void {
+    if digest == 0 or try checkpoint(ref folder, ref head, gen) != 0 { fail GenError.BadGeneration }
+    let words = [7]u64 { MANIFEST, 1, SPAN as u64, gen as u64, head.sizes[gen - 1], head.seals[gen - 1], digest }
+    mut data = [64]u8 { repeat 0 }
+    try encode(words, mut data)
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name('m', gen))
+    // Persist the observed cutover as well as both PAX names before publication.
+    try dir.sync(ref folder)
+    try dir.replace_file(ref folder, ref name, data)
+    try dir.sync(ref folder)
+}
+
+// Create a successor or reuse the empty orphan of a failed cutover.
+// Never truncate a successor, even if ACTIVE still points at its parent.
+pub fn switch_to(folder: ref host.DirectoryAccess, head: ref Head) -> GenError!void {
+    if head.gen == 0 or head.gen > MAX { fail GenError.BadGeneration }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name('j', head.gen))
+    mut file = try dir.append(ref folder, ref name)
+    let result = sync_empty(mut file)
+    let closed = fs.close(move file)
+    try result
+    try closed
+    try dir.sync(ref folder)
+    mut words = [4 + 2 * MAX]u64 { repeat 0 }
+    words[0] = ACTIVE
+    words[1] = 1
+    words[2] = SPAN as u64
+    words[3] = head.gen as u64
+    for i in 0..MAX {
+        words[4 + i] = head.sizes[i]
+        words[4 + MAX + i] = head.seals[i]
+    }
+    mut data = [HEAD_BYTES]u8 { repeat 0 }
+    try encode(words, mut data)
+    let target = try path.parse(mut heap, "ACTIVE")
+    try dir.replace_file(ref folder, ref target, data)
+    try dir.sync(ref folder)
+}
+
+fn sync_empty(file: mut host.FileAccess) -> GenError!void {
+    if try fs.size(ref file) != 0 { fail GenError.BadGeneration }
+    try fs.sync(mut file)
+}
+
+pub fn replay_log(folder: ref host.DirectoryAccess, gen: usize, versions: mut []u64, latest: mut []u8) -> GenError!Prefix {
+    if gen == 0 or gen > MAX or versions.len != 64 or (latest.len != 0 and latest.len != 64 * FRAME) {
+        fail GenError.BadGeneration
+    }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name('j', gen))
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    let length = try fs.size(ref file)
+    let base = (gen - 1) * SPAN
+    mut frame = try buffer.fill(mut heap, HEADER + GROUP * FRAME + FOOTER64, 0 as u8)
+    mut result = Prefix { rows: base, valid_bytes: 0, trailing_bytes: length, ancestry: SEED, groups: 0 }
+    while result.trailing_bytes > 0 {
+        try fs.read_exact(mut file, mut frame[0..HEADER])
+        let first = result.rows as u64 + 1
+        let rows = try count_after(CBJ2, frame[0..HEADER], base, first)
+        let size = HEADER + rows * FRAME + FOOTER64
+        if rows > base + SPAN - result.rows or size as u64 > result.trailing_bytes { fail GenError.BadGeneration }
+        try fs.read_exact(mut file, mut frame[HEADER..size])
+        try verify(CBJ2, frame[0..size], first, rows, mut versions, mut latest)
+        result.ancestry = hash_from(result.ancestry, frame[0..HEADER])
+        result.ancestry = hash_from(result.ancestry, frame[size - FOOTER64..size])
+        result.valid_bytes += size as u64
+        result.trailing_bytes -= size as u64
+        result.rows += rows
+        result.groups += 1
+    }
+    return result
+}
+
+pub fn replay_one(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, digest: u64, versions: mut []u64, latest: mut []u8) -> GenError!void {
+    if gen == 0 or gen >= head.gen or gen > MAX { fail GenError.BadGeneration }
+    if digest == 0 {
+        let prefix = try replay_log(ref folder, gen, mut versions, mut latest)
+        if prefix.rows != gen * SPAN or prefix.valid_bytes != head.sizes[gen - 1] or prefix.ancestry != head.seals[gen - 1] {
+            fail GenError.BadGeneration
+        }
+    } else {
+        let actual = try restore_generation(ref folder, gen, (gen - 1) * SPAN, SPAN, mut versions, mut latest)
+        if digest != actual { fail GenError.BadGeneration }
+    }
+}
+
+pub fn replay_sealed(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, versions: mut []u64, latest: mut []u8) -> GenError!void {
+    if gen >= head.gen or gen > MAX { fail GenError.BadGeneration }
+    for i in 0..gen {
+        let digest = try checkpoint(ref folder, ref head, i + 1)
+        try replay_one(ref folder, ref head, i + 1, digest, mut versions, mut latest)
+    }
+}

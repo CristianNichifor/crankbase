@@ -46,7 +46,7 @@ def memory(pid):
     return dict(rss_kib=fields["VmRSS"], peak_kib=fields["VmHWM"])
 
 
-def drive(peers, period, pid, *, rows=None, request=None, sample_at=None, drain=DRAIN):
+def drive(peers, period, pid, *, rows=None, request=None, sample_at=None, drain=DRAIN, on_sample=None):
     """Keep immutable due times even if the driver or a socket falls behind."""
     count = len(peers)
     if rows is None:
@@ -100,6 +100,8 @@ def drive(peers, period, pid, *, rows=None, request=None, sample_at=None, drain=
                 completed += 1
                 if completed in sample_at:
                     rss.append(memory(pid))
+                    if on_sample is not None:
+                        on_sample(completed)
         for peer in available:
             i = index[peer]
             slot = sending[i]
@@ -167,7 +169,7 @@ def epoch(root, compiler, binary, count, period):
     return result
 
 
-def verify_schedule(data, count, period, rows, memory_samples, drain=DRAIN):
+def verify_schedule(data, count, period, rows, memory_samples, drain=DRAIN, *, base=0):
     samples = data["samples"]
     if len(samples) != rows or len(data["memory"]) != memory_samples:
         raise ValueError("incomplete Hybrid stress epoch")
@@ -189,15 +191,15 @@ def verify_schedule(data, count, period, rows, memory_samples, drain=DRAIN):
             prev = samples[i - count]
             if prev["submitted_ns"] > s["send_ns"] or prev["end_ns"] >= s["end_ns"] or prev["high"] >= seq:
                 raise ValueError("out-of-order TCP stream")
-        if not 1 <= seq <= high <= rows or records[seq - 1] is not None:
+        if not base < seq <= high <= base + rows or records[seq - base - 1] is not None:
             raise ValueError("invalid or duplicate Hybrid sequence")
-        records[seq - 1] = i
+        records[seq - base - 1] = i
         replies.extend(REPLY.pack(seq, high))
     at = 0
     while at < rows:
-        end = samples[records[at]]["high"]
+        end = samples[records[at]]["high"] - base
         group = [samples[k] for k in records[at:end]]
-        if end - at > count or any(s["high"] != end for s in group):
+        if end - at > count or any(s["high"] != base + end for s in group):
             raise ValueError("inconsistent durable group")
         if max(s["send_ns"] for s in group) >= min(s["end_ns"] for s in group):
             raise ValueError("group acknowledged before submission")

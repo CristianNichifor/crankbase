@@ -9,6 +9,7 @@ import "core:host"
 import "core:io"
 import "core:path"
 import layout.{SEED, hash_from}
+import journal.{MAX_GENERATIONS}
 
 // CVM1 is separate from the bounded CBH1 tail. The WAL sequence is
 // global. A key's version advances only when that key changes.
@@ -166,7 +167,13 @@ pub fn reopen(folder: ref host.DirectoryAccess, latest: mut []u8) -> VersionErro
     let entries = try dir.entries(ref folder, mut heap)
     for i in 0..dir.count(entries) {
         let entry = dir.name(entries, i)
-        if entry == "JOURNAL" or entry == "JOURNAL.NEXT" or entry == "CBJ2.MANIFEST" or entry == "CBJ2.ROTATING" or entry == "CBJ2.STAGED" or entry == "s0000000000000001" or entry == "c0000000000000001" {
+        if entry == "ACTIVE" or entry == "GENERATION.EXPORT" or (entry.len == 6 and entry[0..4] == "PIN.") {
+            fail VersionError.BadHistory
+        }
+        if entry.len == 17 and (entry[0] == 's' or entry[0] == 'c' or entry[0] == 'j' or entry[0] == 'm') {
+            fail VersionError.BadHistory
+        }
+        if entry == "JOURNAL" or entry == "JOURNAL.NEXT" or entry == "CBJ2.MANIFEST" or entry == "CBJ2.ROTATING" or entry == "CBJ2.STAGED" {
             fail VersionError.BadHistory
         }
     }
@@ -184,7 +191,12 @@ pub fn reopen(folder: ref host.DirectoryAccess, latest: mut []u8) -> VersionErro
 // The journal scanner has already checked each sequence and version.
 // Only the CVM1 writer needs a rolling digest in its publication state.
 pub fn from_journal(rows: usize, base: usize, counters: [KEYS]u64) -> VersionError!Versions {
-    if base > LIMIT or rows < base or rows - base > LIMIT { fail VersionError.BadHistory }
+    if base > LIMIT { fail VersionError.BadHistory }
+    return try from_generation(rows, base, counters)
+}
+
+pub fn from_generation(rows: usize, base: usize, counters: [KEYS]u64) -> VersionError!Versions {
+    if base > (MAX_GENERATIONS - 1) * LIMIT or rows < base or rows - base > LIMIT { fail VersionError.BadHistory }
     mut total: u64 = 0
     for v in counters {
         if v > rows as u64 { fail VersionError.BadHistory }
@@ -206,6 +218,12 @@ pub fn mark_synced(state: mut Versions) -> VersionError!void {
 // A retry of the latest version may match a staged row in this same turn.
 // The caller cannot reply to either until publication succeeds.
 pub fn stage_update(state: mut Versions, latest: mut []u8, group: mut []u8, request: []u8) -> VersionError!u64 {
+    let capacity = state.base + LIMIT
+    return try stage_bounded(mut state, mut latest, mut group, request, capacity)
+}
+
+pub fn stage_bounded(state: mut Versions, latest: mut []u8, group: mut []u8, request: []u8, capacity: usize) -> VersionError!u64 {
+    if capacity < state.rows or capacity > MAX_GENERATIONS * LIMIT { fail VersionError.BadHistory }
     if latest.len != KEYS * FRAME or group.len != GROUP * FRAME { fail VersionError.BadBuffer }
     if request.len != FRAME or !valid_update(request) { return 0 }
     let token = try binary.read_u64(request, 20, binary.Endian.Little)
@@ -219,7 +237,7 @@ pub fn stage_update(state: mut Versions, latest: mut []u8, group: mut []u8, requ
         return try binary.read_u64(latest, start + 12, binary.Endian.Little)
     }
     if version != state.versions[key] + 1 { return 0 }
-    if state.rows == state.base + LIMIT { return (state.base + LIMIT + 1) as u64 }
+    if state.rows == capacity { return (capacity + 1) as u64 }
     let at = (state.rows - state.committed.rows) * FRAME
     if at == group.len { fail VersionError.BadBuffer }
     let sequence = (state.rows + 1) as u64

@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// A separate process exports one sealed generation per invocation. It
+// never acquires the writer lock or reads the active journal.
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+import generations.{GenError, Head, SPAN, active, checkpoint, file_name, publish, replay_log, replay_one}
+import generation_pax.{build_generation, restore_generation}
+import journal.{FRAME}
+import pins.{PinError, pinned}
+import versions.{KEYS}
+
+error ExportError { include GenError, include PinError, BadExport }
+
+fn remove(folder: ref host.DirectoryAccess, prefix: u8, gen: usize) -> ExportError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name(prefix, gen))
+    dir.delete_file(ref folder, ref name) catch |why| {
+        if why != fs.Error.NotFound { fail why }
+    }
+}
+
+fn exists(folder: ref host.DirectoryAccess, prefix: u8, gen: usize) -> ExportError!bool {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name(prefix, gen))
+    let file = dir.open_read(ref folder, ref name) catch |why| {
+        if why == fs.Error.NotFound { return false }
+        fail why
+    }
+    fs.discard(move file)
+    return true
+}
+
+fn convert(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, versions: mut []u64, latest: mut []u8) -> ExportError!void {
+    let base = (gen - 1) * SPAN
+    mut checked = [KEYS]u64 { repeat 0 }
+    mut source = [KEYS]u64 { repeat 0 }
+    for i in 0..KEYS {
+        checked[i] = versions[i]
+        source[i] = versions[i]
+    }
+    mut heap = system_allocator()
+    mut restored = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    // Keys untouched by this generation keep their previous values.
+    for i in 0..latest.len { restored[i] = latest[i] }
+    let prefix = try replay_log(ref folder, gen, mut source, mut latest)
+    if prefix.trailing_bytes != 0 or prefix.rows != base + SPAN or prefix.valid_bytes != head.sizes[gen - 1] or prefix.ancestry != head.seals[gen - 1] {
+        fail ExportError.BadExport
+    }
+    // A prior interrupted build can leave partial files. No manifest names
+    // them, and we just verified the complete, still authoritative journal.
+    try remove(ref folder, 's', gen)
+    try remove(ref folder, 'c', gen)
+    let digest = try build_generation(ref folder, gen, base, SPAN, prefix, mut checked)
+    let actual = try restore_generation(ref folder, gen, base, SPAN, mut versions, mut restored)
+    if actual != digest or digest == 0 { fail ExportError.BadExport }
+    for key in 0..KEYS {
+        if versions[key] != checked[key] or checked[key] != source[key] { fail ExportError.BadExport }
+        let start = key * FRAME
+        if restored[start..start + FRAME] != latest[start..start + FRAME] { fail ExportError.BadExport }
+    }
+    try publish(ref folder, ref head, gen, digest)
+    if try checkpoint(ref folder, ref head, gen) != digest { fail ExportError.BadExport }
+}
+
+fn run(folder: ref host.DirectoryAccess) -> ExportError!usize {
+    let head = try active(ref folder)
+    // Complete a writer's directory barrier if its cutover rename was
+    // visible but its final sync did not finish before a process crash.
+    try dir.sync(ref folder)
+    mut done: usize = 0
+    mut heap = system_allocator()
+    mut versions = [KEYS]u64 { repeat 0 }
+    mut latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    for gen in 1..head.gen {
+        let digest = try checkpoint(ref folder, ref head, gen)
+        if digest == 0 { continue }
+        // A published prefix is contiguous. A surviving parent must
+        // still validate against its seal before we can reclaim it.
+        if done + 1 != gen { fail ExportError.BadExport }
+        if try exists(ref folder, 'j', gen) {
+            mut prior = versions
+            mut empty = [1]u8 { 0 }
+            try replay_one(ref folder, ref head, gen, 0, mut prior, mut empty[0..0])
+        }
+        try replay_one(ref folder, ref head, gen, digest, mut versions, mut latest)
+        done = gen
+    }
+    mut exported: usize = 0
+    if done + 1 < head.gen {
+        exported = done + 1
+        try convert(ref folder, ref head, exported, mut versions, mut latest)
+        done = exported
+    }
+    // Also cover a crash between a prior manifest rename and directory
+    // sync. Readers acquire pins before selecting their snapshot files.
+    try dir.sync(ref folder)
+    if done > 0 and !try pinned(ref folder) {
+        for gen in 1..done + 1 { try remove(ref folder, 'j', gen) }
+        try dir.sync(ref folder)
+    }
+    return exported
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "GENERATION.EXPORT") catch { return 1 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let exported = run(ref folder) catch { return 3 }
+    print(exported)
+    return 0
+}
