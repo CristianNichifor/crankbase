@@ -9,6 +9,8 @@ proceed in parallel without delaying this milestone.
 
 [Architecture, cost model and next experiments](architecture.md)
 
+[Single-shard execution and optional adapters](adapters.md)
+
 ## What runs today
 
 The [Column guide](column.md) explains how to run the generated scan and

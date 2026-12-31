@@ -14,6 +14,8 @@ from time import perf_counter_ns, sleep
 
 import latency
 import caps
+import cadence
+import wal_trial
 import commit_probe
 import commit_timing
 import checkpoint_budget
@@ -33,7 +35,8 @@ LIMITS = {name: "1MiB" for name in ("rowserver", "rowreader", "session", "rowgat
 LIMITS.update({name: "4MiB" for name in ("server", "reader")})
 LIMITS.update({name: "8MiB" for name in ("updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
                                          "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe", "deferred",
-                                         "sliced", "blocked", "paced")})
+                                         "sliced", "blocked", "paced", "nagle", "nodelay",
+                                         "digest_trial", "journal_trial", "recover")})
 PERIOD = 4_000_000
 TAILS = (1, 17, 255, 256)
 
@@ -170,6 +173,8 @@ def render(data, profile):
             "commit variants must have distinct binaries")
     require(len({hashes[key] for key in ("archive", "blocked", "paced")}) == 3
             and hashes["loader"] != hashes["sliced"], "archive variants reused a binary")
+    require(len({hashes[key] for key in ("updates", "nagle", "nodelay")}) == 3,
+            "TCP controls reused a binary")
     require(data["sizes"] == checkpoint_sizes(), "compact checkpoint sizes or hashes differ")
     sizes = ["### Compact checkpoint files", "", "| Rows | Live bytes | Checkpoint bytes | Retained WAL bytes |",
              "| ---: | ---: | ---: | ---: |"]
@@ -183,6 +188,7 @@ def render(data, profile):
         "Nearest-rank p99.9 equals the maximum below 1,000 observations.",
         sustained.render(data["sustained"], profile),
         commit_timing.render(data["timing"], profile), caps.render(data["caps"], profile),
+        cadence.render(data["cadence"], profile, cpus), wal_trial.render(data["wal_trial"]),
         history.render(data["archive"], data["sustained"]["runs"][-1]["samples"], profile, cpus),
         checkpoint_budget.render(data["checkpoint_budget"], profile),
         stress.render(data["stress"], profile), render_row(data["row"]),
@@ -218,6 +224,8 @@ def measure(compiler, bins, profile):
         for name, fn, args in (
             ("timing", commit_timing.collect, (compiler, bins, profile)),
             ("caps", caps.collect, (compiler, bins, profile)),
+            ("cadence", cadence.collect, (compiler, bins, profile)),
+            ("wal_trial", wal_trial.collect, (bins,)),
             ("checkpoint_budget", checkpoint_budget.collect, (compiler, bins, profile)),
             ("row", lambda work: [row_trial(work, compiler, bins["rowserver"], n) for n in (1, 4)], ()),
             ("sizes", checkpoint_sizes, (bins,)), ("reads", read_load.collect, (compiler, bins, profile)),
