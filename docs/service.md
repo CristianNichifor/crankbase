@@ -1,0 +1,73 @@
+# Loopback service experiments
+
+Use trusted Linux loopback clients and a dedicated directory for each
+writer. The experimental endpoints have no authentication or encryption.
+Each binary opens the existing `store` directory under its working directory.
+The benchmark launches release executables with the pinned compiler's
+listener helper and an IPv4 loopback grant. Untrusted users on the same
+host may also be able to connect. Keep these tests isolated.
+
+## Durable requests
+
+All integers use little-endian byte order. A connection can pipeline
+requests. The writer holds its exclusive lock for the session, recovers
+the published prefix once and buffers at most one request and one reply
+per peer. A fragmented request keeps its original deadline. Processing
+and storage calls are synchronous. A 30-second peer deadline cannot bound
+a blocked filesystem call.
+
+| Server | Request | Successful reply |
+| --- | --- | --- |
+| [Row](../engine/row/server.crk) | Three u64 words containing magic 0x31524243, unique key and value | Two u64 words containing original sequence and durable group high watermark |
+| [Hybrid explicit](../engine/hybrid/server.crk) | One 12,020-byte [CBH1](hybrid.md) request with one 1,500-column row and increasing batch ID | One u64 committed row count |
+| Hybrid automatic | CBA1, width 1500, flags zero, one row, ID zero, then 1,500 u64 values. The first cell is an immutable insertion token. | Two u64 words containing assigned sequence and durable group high watermark |
+
+Row permits eight peers and 128 unique inserts. Reopening requires one
+insert per frame, sequential IDs and distinct keys. Hybrid permits 64
+peers and 256 total rows. Its first successful request selects the wire
+mode for that session. Automatic assignment requires an empty history
+or one single-row batch per sequence starting at one with distinct tokens.
+The committed WAL uses CBH1. Keep stores dedicated to one mode, including
+across restarts.
+
+Row and automatic Hybrid coalesce new inserts from the same readiness
+turn. Explicit Hybrid publishes each new batch individually. Acknowledgements
+follow WAL sync, manifest replacement and directory sync. Retrying identical
+content returns the original identity where applicable and the current
+durable high watermark. A conflict, malformed request or capacity refusal
+closes the affected connection. There is no explicit busy response.
+Disconnection can also mean a lost acknowledgement. Retry the original
+bytes after resolving the writer's status. On an uncertain publication
+the whole writer stops. Establish exclusive ownership and confirm the old
+process has exited before removing any stale marker.
+
+## Reading the Linux stress receipt
+
+The chunk benchmark runs [service.py](../benchmarks/service.py) and
+includes `service.json` in the [verified evidence](ci.md#verify-a-linux-run).
+The smoke profile shortens scheduled reads, flush size and stress repetitions.
+The same native binaries are required. The workflow records their SHA-256
+values, heap limits, host and CPU assignments. The two test-only WAL gates
+and the checkpoint gate are linked separately from release binaries.
+
+| Question | Workload and interpretation |
+| --- | --- |
+| Can writers keep up? | 16, 32 and 64 persistent TCP clients each schedule a wide insert every 4 ms. A fourth mode schedules all 256 immediately on 64 connections. Four independent stores per mode produce 1,024 samples. Report achieved replies/s including drain, observed group sizes, p50 below 1.5 ms and p99 below 6 ms. These are short append-only runs. |
+| Where does pressure appear? | Count outstanding scheduled arrivals, send lag and sampled client TCP output queue bytes. Sample server RSS and Linux high-water RSS during each run. Verify every reply, both committed files, overflow refusal and a retry on another peer. Client socket metrics cannot reveal the server's whole queue. |
+| Do checkpoints interfere? | Compare matched schedules with and without checkpoints. Measure loopback wide writes and fresh whole-prefix reads on the same growing tail. Separately measure selective queries on a pinned Column generation during adjacent 255-row checkpoints and during an indexed 65,536-row bulk publication. A p99 increase of 15% or more misses the target. The last trial consumes generated input in another store. |
+| What survives interruption? | A test-only write wrapper stops a process partway through a group or during overlapping WAL and checkpoint writes. SIGKILL, reap, verify the prefix and retry with a release server. The two-second target covers kill through the first new durable reply, including test marker cleanup. Detection and operator response are excluded. |
+
+Scheduled latency starts at the original arrival time. Late sends retain
+their original slots. Raw timestamps support replay of nearest-rank
+percentiles and noncumulative histogram buckets, whose numeric keys are
+inclusive upper bounds in nanoseconds. The last bucket is overflow.
+The driver and TCP server use separate Linux CPUs where available.
+Background workers share the server CPU when a third core is unavailable.
+The separate historical Row pipe trial uses ordinary host scheduling.
+No shared-host result establishes a production latency guarantee.
+
+The current store cannot sustain updates across unlimited generations.
+A complete rotation test needs immutable page retirement, retained retry
+identities, recovery during a generation switch and a common visibility
+rule for hot and cold rows. The benchmark keeps the WAL intact and reports
+each bounded epoch separately in the raw receipt.

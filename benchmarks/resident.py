@@ -44,7 +44,7 @@ def build_control(compiler, work):
 
 
 @contextmanager
-def serve(compiler, binary, root):
+def serve(compiler, binary, root, *, on_start=None, places=4, stderr=None):
     # Use the pinned compiler's loopback grant helper with the prebuilt
     # release executable. The source launcher uses different compiler flags.
     sys.path.insert(0, str(compiler.resolve()))
@@ -53,16 +53,20 @@ def serve(compiler, binary, root):
     finally:
         sys.path.pop(0)
     family, address, _ = _listen.local_endpoint("127.0.0.1:0")
-    with _listen.bound_listener(family, address, 0, 4) as listener:
+    with _listen.bound_listener(family, address, 0, places) as listener:
         port = listener.getsockname()[1]
         ranges = _listen.peer_ranges(["127.0.0.0/8"], address)
-        grant = _listen.grant_text(listener.fileno(), 4, address, port, ranges, 4)
+        grant = _listen.grant_text(listener.fileno(), places, address, port, ranges, places)
         start = perf_counter_ns()
-        child = _listen.start(binary, [], root, listener, grant, _listen.SERVER_VARIABLE)
+        from latency import launching
+        with launching():
+            child = _listen.start(binary, [], root, listener, grant, _listen.SERVER_VARIABLE, stderr=stderr)
         listener.close()
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=15) as peer:
                 peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if on_start is not None:
+                    on_start(child)
                 yield peer, start
         finally:
             if child.poll() is None:

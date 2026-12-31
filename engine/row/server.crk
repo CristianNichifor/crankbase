@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:net_address"
+import "core:path"
+import "core:server"
+import frame.{decode, encode}
+import index.{Change, RowError, State, apply, empty, get}
+import manifest.{Head}
+import publication.{WriteError, append_group, initialize}
+import store.{LOG_BYTES, StoreError, read_head, recover}
+
+const CLIENTS: usize = 8
+const MAGIC: u64 = 0x31524243
+const REQUEST: usize = 24
+const REPLY: usize = 16
+const FRAME: usize = 80
+const GROUP_BYTES: usize = CLIENTS * FRAME
+
+// The key identifies a single immutable insert. No separate retry log is
+// needed because the bounded index retains every version since sequence 1.
+fn reopen(folder: ref host.DirectoryAccess, state: mut State) -> WriteError!Head {
+    let head = read_head(ref folder) catch |why| {
+        if why != StoreError.NotFound { fail why }
+        return try initialize(ref folder)
+    }
+    if head.end != head.sequence as usize * FRAME { fail WriteError.BadGroup }
+    mut heap = system_allocator()
+    mut log = try buffer.fill(mut heap, LOG_BYTES, 0 as u8)
+    let prior = try recover(ref folder, head, mut log, mut state, "")
+
+    // General Row recovery also accepts updates, deletes and arbitrary batch
+    // IDs. Validate the stricter insert-only history before serving retries.
+    mut changes = [1]Change { Change { key: 0, value: 0, deleted: false } }
+    for i in 0..head.sequence as usize {
+        let header = try decode(log[i * FRAME..(i + 1) * FRAME], mut changes)
+        if header.batch_id != header.sequence or changes[0].deleted { fail WriteError.BadGroup }
+        let older = try get(ref state, changes[0].key, i as u64)
+        if older.found { fail WriteError.BadGroup }
+    }
+    return head
+}
+
+// For an existing key, visibility is monotone across snapshots.
+fn original(state: ref State, key: u64) -> WriteError!u64 {
+    mut low: u64 = 1
+    mut high = state.sequence
+    while low < high {
+        let middle = low + (high - low) / 2
+        let record = try get(ref state, key, middle)
+        if record.found { high = middle } else { low = middle + 1 }
+    }
+    return low
+}
+
+type Group {
+    data: [GROUP_BYTES]u8
+    used: usize
+    sequences: [CLIENTS]u64
+}
+
+// A zero return rejects only this request. A nonzero sequence may refer
+// to an insert staged by another peer earlier in the very same turn.
+fn stage(state: mut State, group: mut Group, request: []u8) -> WriteError!u64 {
+    if try binary.read_u64(request, 0, binary.Endian.Little) != MAGIC { return 0 }
+    let key = try binary.read_u64(request, 8, binary.Endian.Little)
+    let value = try binary.read_u64(request, 16, binary.Endian.Little)
+    let record = try get(ref state, key, state.sequence)
+    if record.found {
+        if record.value != value { return 0 }
+        return try original(ref state, key)
+    }
+    let changes = [1]Change { Change { key, value, deleted: false } }
+    apply(mut state, changes) catch |why| {
+        if why == RowError.KeyLimit or why == RowError.VersionLimit { return 0 }
+        fail why
+    }
+    let size = try encode(state.sequence, state.sequence, changes, mut group.data[group.used..])
+    group.used += size
+    return state.sequence
+}
+
+type Client {
+    peer: server.Peer
+    request: [REQUEST]u8
+    received: usize
+    reply: [REPLY]u8
+    sent: usize
+}
+
+fn blank(peer: server.Peer) -> Client {
+    return Client {
+        peer, request: [REQUEST]u8 { repeat 0 }, received: 0,
+        reply: [REPLY]u8 { repeat 0 }, sent: 0,
+    }
+}
+
+// One socket operation per ready peer. Stop reading until the entire
+// previous reply drains. A fragmented request keeps its original deadline.
+fn step(door: mut server.Server, event: server.Event, client: mut Client, clock: time.Clock) -> server.Error!bool {
+    if event.expired { fail server.Error.Lost }
+    if client.received < REQUEST {
+        let size = try server.read(mut door, event.peer, mut client.request[client.received..])
+        if size == 0 { fail server.Error.Lost }
+        client.received += size
+        return client.received == REQUEST
+    }
+    client.sent += try server.write(mut door, event.peer, client.reply[client.sent..])
+    if client.sent == REPLY {
+        client.received = 0
+        client.sent = 0
+        server.watch(mut door, event.peer, true, false)
+        server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
+    }
+    return false
+}
+
+fn local(door: ref server.Server, peer: server.Peer) -> bool {
+    let address = server.address(ref door, peer) catch return false
+    match address {
+        net_address.Address.IPv4(ip) { return ip.octets[0] == 127 }
+        net_address.Address.IPv6(ip) { return false }
+    }
+}
+
+fn accept_peers(door: mut server.Server, clients: mut []Client, clock: time.Clock) -> server.Error!void {
+    for i in 0..CLIENTS {
+        let peer = server.accept(mut door) catch |why| {
+            if why == server.Error.NotReady or why == server.Error.Full or why == server.Error.Stopping { break }
+            fail why
+        }
+        if !local(ref door, peer) {
+            server.drop(mut door, peer)
+            continue
+        }
+        clients[server.place(peer)] = blank(peer)
+        server.watch(mut door, peer, true, false)
+        server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+    }
+}
+
+error Failure {
+    include WriteError,
+    include server.Error,
+}
+
+fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void {
+    mut heap = system_allocator()
+    let lock = try path.parse(mut heap, "ROW.WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    try dir.sync(ref folder)
+    mut state = empty()
+    mut head = try reopen(ref folder, mut state)
+
+    let none = server.nobody()
+    let idle = blank(none.peer)
+    mut clients = [CLIENTS]Client { repeat idle }
+    mut events = [CLIENTS]server.Event { repeat none }
+    mut stopping = false
+    while !stopping or server.count(door) > 0 {
+        let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
+        if turn.stopping and !stopping {
+            stopping = true
+            server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
+            for client in clients {
+                if client.received < REQUEST { server.drop(mut door, client.peer) }
+            }
+        }
+        mut group = Group {
+            data: [GROUP_BYTES]u8 { repeat 0 }, used: 0, sequences: [CLIENTS]u64 { repeat 0 },
+        }
+        for event in events[0..turn.count] {
+            let at = server.place(event.peer)
+            if stopping and clients[at].received < REQUEST { continue }
+            let ready = step(mut door, event, mut clients[at], clock) catch |why| {
+                if why == server.Error.NotReady { continue }
+                server.drop(mut door, event.peer)
+                clients[at] = idle
+                continue
+            }
+            if ready {
+                let seq = try stage(mut state, mut group, clients[at].request)
+                if seq > 0 {
+                    group.sequences[at] = seq
+                    continue
+                }
+            } else if !stopping or clients[at].received == REQUEST { continue }
+            server.drop(mut door, event.peer)
+            clients[at] = idle
+        }
+
+        // Every complete request in this readiness set shares publication.
+        // On any storage failure, discard the private index and close all
+        // peers without enabling a single reply for this group.
+        if group.used > 0 {
+            head = try append_group(ref folder, head, group.data[0..group.used], state.sequence)
+        }
+        for at in 0..CLIENTS {
+            if group.sequences[at] == 0 { continue }
+            let first = try binary.write_u64(mut clients[at].reply, 0, group.sequences[at], binary.Endian.Little)
+            let end = try binary.write_u64(mut clients[at].reply, first, head.sequence, binary.Endian.Little)
+            let peer = clients[at].peer
+            server.watch(mut door, peer, false, true)
+            server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+        }
+        if turn.incoming and !stopping { try accept_peers(mut door, mut clients, clock) }
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > CLIENTS { return 2 }
+    serve(mut door, clock, ref folder) catch { return 3 }
+    return 0
+}

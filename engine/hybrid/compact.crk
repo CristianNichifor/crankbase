@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module compact
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import layout.{HEAD_BYTES, HEADER_BYTES, SEED, Head, decode, encode, hash_from, header}
+import store.{StoreError, read_head, recover}
+
+// HCP1, version, the exact source manifest, live column strips, FNV-1a
+// over all preceding bytes. The column stride is rows * 8, even at one row.
+const MAGIC: u64 = 0x31504348
+const PREFIX: usize = 16 + HEAD_BYTES
+
+fn transpose(head: Head, log: []u8, data: mut []u8) -> StoreError!void {
+    // recover already checked each batch, its bounds and the complete row count.
+    mut at: usize = 0
+    mut row: usize = 0
+    while at < log.len {
+        let batch = try header(log[at..])
+        mut src = at + HEADER_BYTES
+        for i in 0..batch.rows {
+            for column in 0..head.width {
+                let dest = 8 * (column * head.rows + row)
+                for byte in 0..8 { data[dest + byte] = log[src + byte] }
+                src += 8
+            }
+            row += 1
+        }
+        at += batch.bytes
+    }
+}
+
+// Serialize checkpoints before pinning so an older head cannot overwrite a
+// newer checkpoint. No writer lock is needed while prefixes remain immutable.
+pub fn checkpoint(folder: ref host.DirectoryAccess) -> StoreError!usize {
+    mut heap = system_allocator()
+    let lock = try path.parse(mut heap, "HYBRID.CHECKPOINT.WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    let head = try read_head(ref folder)
+    if head.rows == 0 { fail StoreError.BadHead }
+    mut log = try buffer.fill(mut heap, head.end, 0 as u8)
+    let matched = try recover(ref folder, head, mut log, "")
+    try dir.sync(ref folder)
+
+    let end = PREFIX + head.rows * head.width * 8
+    mut data = try buffer.fill(mut heap, end + 8, 0 as u8)
+    let magic = try binary.write_u64(mut data, 0, MAGIC, binary.Endian.Little)
+    let version = try binary.write_u64(mut data, 8, 1, binary.Endian.Little)
+    try encode(head, mut data[16..PREFIX])
+    try transpose(head, log, mut data[PREFIX..end])
+    let digest = hash_from(SEED, data[0..end])
+    let written = try binary.write_u64(mut data, end, digest, binary.Endian.Little)
+    let name = try path.parse(mut heap, "HYBRID.CHECKPOINT")
+    try dir.replace_file(ref folder, ref name, data)
+    try dir.sync(ref folder)
+    return head.rows
+}
+
+// Pin a single file across replacement. Decode dimensions before allocating
+// and validate the entire checkpoint before emitting the first row.
+pub fn restore(folder: ref host.DirectoryAccess, output: ref host.Stream) -> StoreError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "HYBRID.CHECKPOINT")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    mut prefix = [PREFIX]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut prefix)
+    if try binary.read_u64(prefix, 0, binary.Endian.Little) != MAGIC or try binary.read_u64(prefix, 8, binary.Endian.Little) != 1 {
+        fail StoreError.BadHead
+    }
+    let head = try decode(prefix[16..])
+    let size = head.rows * head.width * 8
+    let batches = (head.end - size) / HEADER_BYTES
+    if head.rows == 0 or head.last < batches as u64 or try fs.size(ref file) != (PREFIX + size + 8) as u64 {
+        fail StoreError.BadHead
+    }
+    mut data = try buffer.fill(mut heap, size + 8, 0 as u8)
+    try fs.read_exact(mut file, mut data)
+    let digest = hash_from(hash_from(SEED, prefix), data[0..size])
+    if try binary.read_u64(data, size, binary.Endian.Little) != digest { fail StoreError.BadLog }
+
+    mut row = try buffer.fill(mut heap, head.width * 8, 0 as u8)
+    for i in 0..head.rows {
+        for column in 0..head.width {
+            let src = 8 * (column * head.rows + i)
+            for byte in 0..8 { row[8 * column + byte] = data[src + byte] }
+        }
+        try io.write_stream(ref output, row)
+    }
+}
