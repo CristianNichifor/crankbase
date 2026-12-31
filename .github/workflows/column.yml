@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 name: CrankBase CI
 run-name: >-
-  ${{ format('{0} · {1}{2}{3}',
+  ${{ format('{0} · {1}{2}{3}{4}',
       github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.event.pull_request.title)
       || github.event_name == 'schedule' && 'Daily compatibility · dev'
       || github.event_name == 'push' && format('Integration · {0}', github.ref_name)
@@ -9,7 +9,8 @@ run-name: >-
       || format('Benchmark · {0} · {1}', inputs.profile, github.ref_name),
       (github.event_name == 'schedule' || inputs.upstream) && 'Crank dev' || 'pinned Crank',
       inputs.append_matrix && ' · append matrix' || '',
-      inputs.platforms && ' · native platforms' || '') }}
+      inputs.platforms && ' · native platforms' || '',
+      inputs.kernel_trials && ' · kernel trials' || '') }}
 on:
   pull_request:
   schedule:
@@ -23,6 +24,10 @@ on:
         type: choice
         options: [chunk, full, scale-sim, macos-intel]
         default: chunk
+      kernel_trials:
+        description: Compare generation and checked four-lane scans on the chunk profile
+        type: boolean
+        default: false
       append_matrix:
         description: Run three rounds of persisted append measurements on the chunk profile
         type: boolean
@@ -62,9 +67,9 @@ jobs:
       - name: Check license boundaries
         run: python3 tools/check_licenses.py
       - name: Validate benchmark options
-        if: inputs.append_matrix && inputs.profile != 'chunk'
+        if: (inputs.append_matrix || inputs.kernel_trials) && inputs.profile != 'chunk'
         run: |
-          echo "::error::Select chunk for the persisted append matrix."
+          echo "::error::Select chunk for the append matrix and kernel trials."
           exit 1
       - name: Resolve immutable revisions
         id: resolve
@@ -279,6 +284,7 @@ jobs:
         run: |
           peers=()
           if [[ "$PROFILE" == chunk ]]; then peers=(--peers "$GITHUB_WORKSPACE/peers"); fi
+          if [[ "${{ inputs.kernel_trials }}" == true ]]; then peers+=(--assembly "$RUNNER_TEMP/peers-asm"); fi
           python3 benchmarks/column.py --timed --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" "${peers[@]}" > "$RUNNER_TEMP/evidence.json"
           python3 -m json.tool "$RUNNER_TEMP/evidence.json"
       - name: Replay the persisted Column MVP across a logical chunk
@@ -293,12 +299,26 @@ jobs:
         run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
       - name: Validate benchmark receipts and publish the run summary
         run: python3 benchmarks/summary.py --ci "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check out the isolated SIMD trial compiler
+        if: inputs.kernel_trials
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: CristianNichifor/crank-lang
+          ref: ebcd2340f1e16b7bc75ac06e21d9d0bd2b0a8a47
+          path: crank-trial
+          persist-credentials: false
+      - name: Compare checked scalar and four-lane generated scans
+        if: inputs.kernel_trials
+        run: |
+          python3 benchmarks/trials.py ../crank-lang ../crank-trial "$RUNNER_TEMP/trials" >> "$GITHUB_STEP_SUMMARY"
       - name: Archive Linux measurements and recovery traces
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: crankbase-linux-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
+            ${{ runner.temp }}/trials/
+            ${{ runner.temp }}/peers-asm/
             ${{ runner.temp }}/mvp.json
             ${{ runner.temp }}/appends.json
             ${{ runner.temp }}/query/stages.csv

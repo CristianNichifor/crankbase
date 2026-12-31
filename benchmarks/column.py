@@ -73,7 +73,7 @@ PEER_ORDERS = (
 )
 
 
-def compare_peers(checkout, folder, engine, rows, answer):
+def compare_peers(checkout, folder, engine, rows, answer, assembly=None):
     """Use unmodified CrankScope sources from a separately identified checkout."""
     sources = checkout / "benchmarks" / "crankdb"
     commands = {
@@ -91,6 +91,11 @@ def compare_peers(checkout, folder, engine, rows, answer):
             "flags": command[1:], "source_sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
             "bytes": binary.stat().st_size, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         }
+    if assembly is not None:
+        assembly.mkdir()
+        for name, binary in programs.items():
+            with (assembly / f"{name}.asm").open("w") as stream:
+                subprocess.run(["objdump", "-d", binary], stdout=stream, check=True)
     for binary in programs.values():
         for count in VALID_ROWS:
             if count <= rows:
@@ -162,7 +167,7 @@ def run(args, folder):
 
     if args.peers:
         result["peers"] = compare_peers(args.peers.resolve(), folder, binaries["engine"], rows,
-                                         answers[rows])
+                                         answers[rows], args.assembly)
     if args.baseline:
         samples = []
         order = list(binaries)
@@ -188,10 +193,13 @@ def main():
     parser.add_argument("--timed", action="store_true",
                         help="also measure generation and scan in a separate process")
     parser.add_argument("--peers", type=Path, help="CrankScope checkout containing C and Rust sources")
+    parser.add_argument("--assembly", type=Path, help="save disassembly of all three peer binaries")
     parser.add_argument("--baseline", type=Path, help="second CrankBase checkout for paired timing")
     parser.add_argument("--pairs", type=int, choices=(2, 6, 12), default=6)
     args = parser.parse_args()
     args.compiler = args.compiler.resolve()
+    if args.assembly and not args.peers:
+        parser.error("--assembly requires --peers")
     if platform.system() != "Linux":
         parser.error("requires Linux and GNU time")
     if args.profile in ("full", "scale-sim") and (args.baseline or args.peers):
