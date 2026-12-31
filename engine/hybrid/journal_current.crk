@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Offline latest-value export. Hold the writer lock through replay and output.
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:io"
+import "core:path"
+import journal.{FRAME}
+import rotation.{restore}
+import versions.{KEYS}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 1 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    mut latest = buffer.fill(mut heap, KEYS * FRAME, 0 as u8) catch { return 3 }
+    mut versions = [KEYS]u64 { repeat 0 }
+    let snapshot = restore(ref folder, mut versions, mut latest) catch { return 3 }
+    for key in 0..KEYS {
+        if versions[key] != 0 {
+            io.write_stream(ref system.stdout, latest[key * FRAME..(key + 1) * FRAME]) catch { return 4 }
+        }
+    }
+    return 0
+}

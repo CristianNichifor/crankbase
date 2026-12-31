@@ -200,13 +200,23 @@ one journal sync before replies. An uncertain append closes the session.
 A complete group may survive a lost reply. Retry the identical latest
 version to recover its sequence. Torn or corrupt tails prevent startup.
 There is no automatic repair. Loss of an entire final group can leave a
-valid shorter file. An independent durable watermark, checkpoint ancestry
-and rotation remain open before replacing the default CVM1 path.
+valid shorter file. The first offline rotation preserves checkpoint ancestry. A separate
+durable high watermark for the active tail remains open.
 
 The paired chunk trial uses fresh stores and 4,096 scheduled updates per
 run in CVM1, CBJ2, CBJ2, CVM1 order. Verify all 64 latest retries after
 restart and compare reconstructed file hashes. These short trials exclude
 restart and do not estimate sustained capacity.
+
+The full chunk trial schedules 1,024 waves of 64 updates on one CBJ2 writer.
+It tests capacity and exact retries before and after restart, then runs the
+[offline checkpoint](hybrid.md#cbj2-checkpoint-and-rotation) in that store.
+Replay independently rebuilds each journal group, the PAX bytes, all column
+checksums and the successor journal. Rotation timing includes command startup
+and excludes the earlier write window. The next update must receive LSN
+65,537. Both before that update and after a further restart, all 64 latest
+retries must return their original assigned sequences and the current high
+watermark. The smoke trial uses 1,280 writes and checks the same transition.
 
 ## Sustained write stalls
 

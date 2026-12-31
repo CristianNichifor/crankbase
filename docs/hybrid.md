@@ -136,3 +136,40 @@ Two read-only programs run in the directory containing the WAL.
 
 The WAL remains authoritative. No automatic generation switch, history
 reclamation or transactional updates across multiple keys are available.
+
+## CBJ2 checkpoint and rotation
+
+The experimental [CBJ2 writer](../engine/hybrid/journal_server.crk) uses
+the same 64-key update protocol in a dedicated store. Its initial journal
+holds 65,536 versions. Stop the writer, keep the same working directory
+containing `store/` and run [rotate](../engine/hybrid/rotate.crk).
+The command accepts any nonempty, fully validated first journal. Its
+output is the sealed log sequence number (LSN). Rerunning the command
+verifies the existing checkpoint and completes any remaining cleanup.
+It does not create a second checkpoint.
+
+1. Acquire `VERSIONS.WRITER`, scan the entire journal and sync a rotation
+   intent. A second pass checks the same group boundaries and seals while
+   transposing every version into 256-row pages. Row order gives the LSN.
+   The first two columns retain key and version.
+2. Sync the CBS1 segment, CCX1 index, successor header and staged manifest.
+   Sync the directory, rename the staged file to `CBJ2.MANIFEST` and sync
+   the directory again. The 64-byte CBR1 record contains eight little-endian
+   u64 words. They encode magic, format, `sealed_up_to_lsn`, segment
+   checksum, parent byte length, FNV-1a over the verified group headers
+   and footers, group count and FNV-1a over the preceding 56 bytes.
+   `JOURNAL.NEXT` starts with exactly that record.
+3. Reopen through the recovery path, validate the parent if present,
+   rebuild latest values from the segment and verify the index and tail.
+   Only then remove the parent journal and intent and sync the directory.
+   Further updates start at the next global LSN. The successor holds at
+   most another 65,536 updates.
+
+After a crash, confirm the prior process has exited before clearing a stale
+writer lock. Retry an interrupted rotation with the same command. An
+unpublished intent blocks ordinary opens. Corrupt or torn active groups
+require intervention. A complete lost suffix cannot be detected from the
+remaining journal alone. The [offline current reader](../engine/hybrid/journal_current.crk)
+takes the same exclusive lock and emits the latest assigned CBU1 records
+in key order. It cannot run alongside the writer. There is no automatic
+migration, online checkpointing or repeated rotation in this experiment.

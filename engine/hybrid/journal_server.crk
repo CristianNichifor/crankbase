@@ -8,13 +8,15 @@ import "core:fs"
 import "core:host"
 import "core:path"
 import "core:server"
-import journal.{CBJ2, HEADER, FOOTER64, JournalError, replay_journal, seal}
+import journal.{CBJ2, HEADER, FOOTER64, seal_after}
+import rotation.{RotationError, restore}
 import transport.{REQUEST, CLIENTS, LONG, Failure, Reply, Writer, run}
 import versions.{KEYS, LIMIT, GROUP, VersionError, Versions, from_journal, journal_high, mark_synced, stage_update, valid_update}
 
-error OpenError { include VersionError, include JournalError, include Failure }
+error OpenError { include VersionError, include RotationError, include Failure }
 
 type Journal {
+    base: usize
     state: Versions
     latest: Buffer(u8)
     group: Buffer(u8)
@@ -27,9 +29,11 @@ fn write_group(file: mut host.FileAccess, end: u64, data: []u8) -> OpenError!voi
     try fs.sync(mut file)
 }
 
-fn append(folder: ref host.DirectoryAccess, end: u64, data: []u8) -> OpenError!void {
+fn append(folder: ref host.DirectoryAccess, base: usize, end: u64, data: []u8) -> OpenError!void {
     mut heap = system_allocator()
-    let name = try path.parse(mut heap, "JOURNAL")
+    mut label: []u8 = "JOURNAL"
+    if base != 0 { label = "JOURNAL.NEXT" }
+    let name = try path.parse(mut heap, label)
     mut file = try dir.append(ref folder, ref name)
     let written = write_group(mut file, end, data)
     let closed = fs.close(move file)
@@ -45,7 +49,7 @@ impl Writer for Journal {
 
     fn submit(self: mut Journal, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
         let sequence = stage_update(mut self.state, mut self.latest, mut self.group[HEADER..HEADER + GROUP * REQUEST], request) catch fail Failure.Storage
-        if sequence == (LIMIT + 1) as u64 { return Reply { accepted: true, sequence: 0 } }
+        if sequence == (self.base + LIMIT + 1) as u64 { return Reply { accepted: true, sequence: 0 } }
         return Reply { accepted: sequence > 0, sequence }
     }
 
@@ -54,8 +58,8 @@ impl Writer for Journal {
         let count = self.state.rows - high
         if count == 0 { return high as u64 }
         let size = HEADER + count * REQUEST + FOOTER64
-        seal(CBJ2, mut self.group[0..size], (high + 1) as u64, count) catch fail Failure.Storage
-        append(ref folder, self.end, self.group[0..size]) catch fail Failure.Storage
+        seal_after(CBJ2, mut self.group[0..size], self.base, (high + 1) as u64, count) catch fail Failure.Storage
+        append(ref folder, self.base, self.end, self.group[0..size]) catch fail Failure.Storage
         self.end += size as u64
         mark_synced(mut self.state) catch fail Failure.Storage
         return self.state.rows as u64
@@ -65,30 +69,15 @@ impl Writer for Journal {
 fn reopen(folder: ref host.DirectoryAccess) -> OpenError!Journal {
     mut heap = system_allocator()
     mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
-    let entries = try dir.entries(ref folder, mut heap)
-    mut existing = false
-    for i in 0..dir.count(entries) {
-        let name = dir.name(entries, i)
-        if name == "VERSIONS.WRITER" { continue }
-        if name != "JOURNAL" or dir.kind(entries, i) != dir.Kind.File { fail OpenError.BadHistory }
-        existing = true
-    }
     mut versions = [KEYS]u64 { repeat 0 }
-    mut rows: usize = 0
-    mut end: u64 = 0
-    if existing {
-        let prefix = try replay_journal(CBJ2, ref folder, mut versions, mut latest)
-        if prefix.trailing_bytes != 0 { fail OpenError.BadHistory }
-        rows = prefix.rows
-        end = prefix.valid_bytes
-    }
+    let recovered = try restore(ref folder, mut versions, mut latest)
     // Establish the directory entry once. Re-sync before serving retries
     // because a previous writer may have exited after a complete write.
-    try append(ref folder, end, "")
+    try append(ref folder, recovered.base, recovered.end, "")
     try dir.sync(ref folder)
-    let state = try from_journal(rows, versions)
+    let state = try from_journal(recovered.rows, recovered.base, versions)
     let group = try buffer.fill(mut heap, HEADER + REQUEST * GROUP + FOOTER64, 0 as u8)
-    return Journal { state, latest: move latest, group: move group, end }
+    return Journal { base: recovered.base, state, latest: move latest, group: move group, end: recovered.end }
 }
 
 fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {

@@ -26,6 +26,7 @@ import history
 import sustained
 import stalls
 import journal_load
+import rotation_load
 from mvp import ROOT, PROFILES, host, revision
 from resident import serve
 from session import verify_store
@@ -38,7 +39,7 @@ from writers import validate_context, row_store, FRAMES
 
 LIMITS = {name: "1MiB" for name in ("rowserver", "rowreader", "session", "rowgate")}
 LIMITS.update({name: "4MiB" for name in ("server", "reader")})
-LIMITS.update({name: "8MiB" for name in ("stall", "journal_server", "updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
+LIMITS.update({name: "8MiB" for name in ("stall", "journal_server", "rotate", "journal_current", "updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
                                          "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe", "deferred",
                                          "sliced", "blocked", "paced", "nagle", "nodelay",
                                          "digest_trial", "journal_trial", "recover", "policy",
@@ -199,6 +200,7 @@ def render(data, profile):
         sustained.render(data["sustained"], profile),
         stalls.render(data["stall"], data["sustained"]["runs"][-1], profile, cpus),
         journal_load.render(data["journal_load"], profile, cpus),
+        rotation_load.render(data["rotation"], data["journal_load"]["endurance"]),
         commit_timing.render(data["timing"], profile), caps.render(data["caps"], profile),
         cadence.render(data["cadence"], profile, cpus), wal_trial.render(data["wal_trial"]),
         admission_load.render(data["admission"], profile), tenant_cost.render(data["tenants"], profile),
@@ -235,10 +237,13 @@ def measure(compiler, bins, profile):
                       affinity=plan, heap_limits=LIMITS,
                       binary_sha256={k: sha256(v.read_bytes()).hexdigest() for k, v in bins.items()})
     with latency.pinned(plan):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            result["journal_load"] = journal_load.collect(work, compiler, bins, profile)
+            result["rotation"] = rotation_load.collect(work, compiler, bins, result["journal_load"]["endurance"])
         for name, fn, args in (
             ("timing", commit_timing.collect, (compiler, bins, profile)),
             ("stall", stalls.collect, (compiler, bins, profile)),
-            ("journal_load", journal_load.collect, (compiler, bins, profile)),
             ("caps", caps.collect, (compiler, bins, profile)),
             ("cadence", cadence.collect, (compiler, bins, profile)),
             ("wal_trial", wal_trial.collect, (bins,)),

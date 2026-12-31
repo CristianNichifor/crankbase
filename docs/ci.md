@@ -98,7 +98,7 @@ with `python3 benchmarks/summary.py DIRECTORY` under their original contract.
 | `native.jsonl` | Each deferred ID must subsequently pass against a native build. Both vector builds run. Repeated methods count once. |
 | `checks.json` | Required Linux step outcomes and fault totals checked against the event sequences. Fault cases, Python methods and job steps are different units. |
 | `proof.json` | Selected profile and options, revisions, run attempt, byte sizes and SHA-256 for the expected files. |
-| `service.json` | [4,096-peer admission, 1,024-tenant routing, retained storage, TCP cadence, syscall overlap during reply gaps, paired CVM1 and CBJ2 writers, journal barriers, checksum costs, commit stage timings, batch caps, paced history export, checkpoint interference and process recovery](service.md). |
+| `service.json` | [4,096-peer admission, 1,024-tenant routing, retained storage, TCP cadence, syscall overlap during reply gaps, paired CVM1 and CBJ2 writers, sustained CBJ2 writes and offline checkpoint recovery, journal barriers, checksum costs, commit stage timings, batch caps, paced history export, checkpoint interference and process recovery](service.md). |
 | `resident.json` | Observed reply hashes for each projection path including warm-up. Row writes use pipes. A four-request send measures time to its final durable reply. Hybrid appends include process startup. |
 
 When comparing latency, first hold the checksum implementation fixed.
@@ -226,3 +226,15 @@ Row stores must have identical WAL and manifest digests. A Row frame
 changes one key/value pair. A Hybrid append writes 1,500 values, starts
 a new process and replays its growing tail. Neither measures TCP writes.
 The benchmark reports nearest-rank p50, p95 and p99 with sample counts.
+
+
+### CBJ2 checkpoint evidence
+
+The Hybrid collection imports Column encoders through a local lock.
+After a Column source change or compiler pin update, run
+`../crank-lang/crank lock engine/hybrid` and review the resulting diff.
+Pinned CI checks the lock. The rotation test records the complete operation
+order and emits a selected trace in `hybrid/rotation.txt`. It injects
+faults at every traced publication operation and samples the first, middle
+and last of 750 repeated page writes. Each selected operation gets a kill
+before and after plus an I/O failure. Writes also get short and torn cases.
