@@ -66,6 +66,7 @@ def revision(value):
 def render(root, steps, engine="", compiler=""):
     rows = []
     counts = Counter()
+    completed_faults = []
     for key, description in CHECKS.items():
         outcome = steps.get(key, {}).get("outcome")
         status = STATUS.get(outcome, "Not run" if outcome is None else "Unknown")
@@ -76,10 +77,13 @@ def render(root, steps, engine="", compiler=""):
             if None in values:
                 faults = " + ".join("Unavailable" if v is None else str(v) for v in values)
             else:
+                completed_faults.append(sum(values))
                 faults = f"{sum(values):,}"
         rows.append((status, f"| {status} | {description} | {faults} |"))
     summary = " · ".join(f"{counts[label]} {label.lower()}" for label in (*STATUS.values(), "Not run", "Unknown")
                          if counts[label])
+    if completed_faults:
+        summary += f" · {sum(completed_faults):,} injected faults verified"
     lines = ["## Engine checks", "", f"**{summary}**", "",
              f"CrankBase {revision(engine)} · Crank {revision(compiler)}", "",
              "| Result | Check | Fault cases |", "| --- | --- | ---: |"]

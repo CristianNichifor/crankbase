@@ -53,7 +53,7 @@ class EngineChecks(unittest.TestCase):
         self.trace("indexer/recovery.txt", "index events=WFRDDWFRDD segments=2 cases=34\n")
         steps = {key: {"outcome": "success"} for key in check_summary.CHECKS}
         report = check_summary.render(self.root, steps)
-        self.assertIn("17 passed", report)
+        self.assertIn("17 passed · 276 injected faults verified", report)
         for count in (104, 82, 56, 34):
             self.assertIn(f"| {count} |", report)
         for outcome in ("failure", "cancelled", "skipped"):
