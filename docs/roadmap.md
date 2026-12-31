@@ -153,10 +153,11 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
    on clustered, random, skewed and incompressible data. Include metadata,
    validation and decode cost. Retain plain fallback and reject malformed
    encodings. Require evidence before adding a layout to persisted segments.
-2. **Row.** Add `engine/row/main.crk`, a bounded arena, primary index, atomic
-   batches, WAL and checkpoints. Use seeded schedules, simulated time, torn
-   writes, OOM and failed syncs. Replay must match the model and retain
-   every acknowledged batch.
+2. **Row.** [Bounded WAL replay](row.md) now supports atomic batches,
+   historical point reads and exact retries. Test the acknowledgement
+   boundary with seeded schedules, torn writes, OOM and failed syncs.
+   Next define checkpoint retention and replay after a generation switch.
+   Preserve every acknowledged batch within the documented history model.
 3. **Hybrid.** Add `engine/hybrid/main.crk`. Pin a Column snapshot and merge
    row versions and tombstones before filtering. Bound compaction and verify
    concurrent queries against their original snapshot while measuring scan

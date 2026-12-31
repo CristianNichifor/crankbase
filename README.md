@@ -4,7 +4,7 @@ An experimental database written in [Crank](https://github.com/CristianNichifor/
 The first question is how much work a scan can skip when only a few columns
 of a wide table matter.
 
-**Status** · Experimental Column MVP on Linux. Load a batch, reopen a
+**Status** · Experimental Column MVP and bounded Row replay on Linux. Load a batch, reopen a
 snapshot and verify its projected sums. The file format is experimental.
 
 [Persisted benchmark](docs/mvp.md) · [Streaming receipts](docs/streaming.md) · [Storage and recovery](docs/storage.md)
@@ -14,7 +14,7 @@ snapshot and verify its projected sums. The file format is experimental.
 | Profile | First milestone | Evidence |
 | --- | --- | --- |
 | Column | Read-only scans of immutable pages | Match an independent row model on full and partial pages |
-| Row | Indexed lookups and durable batches | Recover every acknowledged batch under simulated failures |
+| [Row](docs/row.md) | Indexed lookups and durable batches | Recover every acknowledged batch under simulated failures |
 | Hybrid | Consistent reads during compaction | Match snapshot results while measuring commit latency and scan throughput |
 
 The profiles share schema, predicate and aggregate logic. Separate entry points

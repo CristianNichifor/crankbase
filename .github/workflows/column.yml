@@ -115,6 +115,43 @@ jobs:
           done
           python3 -m unittest discover -s benchmarks
           python3 tools/check_zone_borrows.py ../crank-lang/crank
+      - name: Replay bounded Row batches and check historical reads
+        if: env.PROFILE == 'chunk'
+        run: |
+          for file in engine/row/*.crk; do
+            ../crank-lang/crank fmt --check "$file"
+            ../crank-lang/crank check "$file"
+            if grep -q '^test ' "$file"; then
+              ../crank-lang/crank test "$file" --backend all --steps 50000000
+            fi
+          done
+          out="$RUNNER_TEMP/row"
+          ../crank-lang/crank build engine/row/main.crk --target native --release --memory-limit 1MiB -o "$out"
+          wc -c "$out/program"
+          python3 benchmarks/test_row.py "$out/program"
+      - name: Recover Row writes across faults and pinned readers
+        if: env.PROFILE == 'chunk'
+        run: |
+          out="$RUNNER_TEMP/row-store"
+          for entry in writer reader; do
+            for limit in 1MiB 16KiB; do
+              ../crank-lang/crank build "engine/row/$entry.crk" --target native --release \
+                --memory-limit "$limit" -o "$out/$entry-$limit"
+            done
+          done
+          writer="$out/writer-1MiB/program"
+          reader="$out/reader-1MiB/program"
+          python3 benchmarks/test_row_store.py "$writer" "$reader"
+          python3 benchmarks/test_row_oom.py "$writer" "$out/writer-16KiB/program" "$reader" "$out/reader-16KiB/program"
+          clang -std=gnu11 -O1 "$out/writer-1MiB/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
+          python3 benchmarks/test_row_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
+          python3 benchmarks/test_row_schedule.py "$out/faults" "$reader" > "$out/schedule.json"
+          python3 -m json.tool "$out/schedule.json" > /dev/null
+      - name: Record fresh-process Row latency
+        if: env.PROFILE == 'chunk'
+        run: |
+          python3 benchmarks/row.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile sample > "$RUNNER_TEMP/row-store/latency.json"
       - name: Build freestanding exports and record object sizes
         run: |
           for entry in freestanding pack rle tail dictionary bitpack; do
@@ -233,6 +270,9 @@ jobs:
             ${{ runner.temp }}/appends.json
             ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/loader/recovery.txt
+            ${{ runner.temp }}/row-store/recovery.txt
+            ${{ runner.temp }}/row-store/schedule.json
+            ${{ runner.temp }}/row-store/latency.json
             ${{ runner.temp }}/vector/host.txt
             ${{ runner.temp }}/vector/disassembly.txt
             ${{ runner.temp }}/vector/samples.csv
