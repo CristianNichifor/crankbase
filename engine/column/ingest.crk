@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module ingest
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import encode.{EncodeError, transfer}
+import layout.{Manifest, Segment, MAX_SEGMENTS}
+import pax.{COLUMNS, CHUNK_ROWS}
+import publication.{PublishError, fresh, publish}
+import store.{StoreError, read_manifest, segment_name, validate_segments}
+import stripes.{read_checks, write_checks}
+
+pub error LoadError {
+    include EncodeError,
+    include PublishError,
+    InvalidRequest,
+    BatchConflict,
+    StoreFull,
+    ManifestChanged,
+}
+
+type Request { width: usize, rows: usize, batch_id: u64, indexed: bool }
+
+fn parse_request(header: []u8) -> LoadError!Request {
+    if header.len != 20 or header[0] != 'C' or header[1] != 'B' or (header[2] != 'L' and header[2] != 'I') or header[3] != '1' {
+        fail LoadError.InvalidRequest
+    }
+    let width = try binary.read_u16(header, 4, binary.Endian.Little)
+    let flags = try binary.read_u16(header, 6, binary.Endian.Little)
+    let rows = try binary.read_u32(header, 8, binary.Endian.Little)
+    let batch = try binary.read_u64(header, 12, binary.Endian.Little)
+    if flags != 0 or batch == 0 or width == 0 or width as usize > COLUMNS or rows == 0 or rows as usize > CHUNK_ROWS {
+        fail LoadError.InvalidRequest
+    }
+    return Request { width: width as usize, rows: rows as usize, batch_id: batch, indexed: header[2] == 'I' }
+}
+
+// Keep the same descriptor list for validation, retry and publication.
+// Only a missing manifest can start a store. A missing segment is fatal.
+fn current(folder: ref host.DirectoryAccess, entries: mut []Segment, width: usize) -> LoadError!Manifest {
+    let manifest = read_manifest(ref folder, mut entries) catch |why| {
+        if why == StoreError.NotFound { return Manifest { width: width, count: 0 } }
+        fail why
+    }
+    if manifest.width != width { fail LoadError.InvalidRequest }
+    try validate_segments(ref folder, manifest.width, entries[0..manifest.count])
+    return manifest
+}
+
+fn write_segment(input: ref host.Stream, file: host.FileAccess, width: usize, entry: Segment, checks: mut []u32, session: bool) -> LoadError!u64 {
+    mut dest = move file
+    let hash = transfer(ref input, mut dest, width, entry, false, mut checks, session) catch |why| {
+        fs.discard(move dest)
+        fail why
+    }
+    fs.sync(mut dest) catch |why| {
+        fs.discard(move dest)
+        fail why
+    }
+    try fs.close(move dest)
+    return hash
+}
+
+// A retry has already matched every serialized byte of the segment.
+// Repair only missing or damaged derived data. Propagate other I/O errors.
+fn index_matches(folder: ref host.DirectoryAccess, entry: Segment, checks: []u32) -> StoreError!bool {
+    mut actual = [COLUMNS]u32 { repeat 0 }
+    read_checks(ref folder, entry, checks.len, mut actual) catch |why| {
+        if why == StoreError.NotFound or why == StoreError.WrongFileLength or why == StoreError.ChecksumMismatch or why == StoreError.SegmentMismatch {
+            return false
+        }
+        fail why
+    }
+    for i in 0..checks.len {
+        if checks[i] != actual[i] { return false }
+    }
+    return true
+}
+
+fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, request: Request, prior: Manifest, entries: mut []Segment, session: bool) -> LoadError!usize {
+    mut heap = system_allocator()
+    mut checks = [COLUMNS]u32 { repeat 0 }
+    mut count: usize = 0
+    if request.indexed { count = request.width }
+    for i in 0..prior.count {
+        let old = entries[i]
+        if old.batch_id == request.batch_id {
+            if old.rows != request.rows { fail LoadError.BatchConflict }
+            let name = try path.parse(mut heap, segment_name(old.segment_id))
+            mut existing = try dir.open_read(ref folder, ref name)
+            defer fs.discard(move existing)
+            let hash = try transfer(ref input, mut existing, prior.width, old, true, mut checks[0..count], session)
+            if request.indexed {
+                let matches = try index_matches(ref folder, old, checks[0..count])
+                if !matches { try write_checks(ref folder, old, prior.width, checks[0..count]) }
+            }
+            return prior.count
+        }
+    }
+    if prior.count == MAX_SEGMENTS { fail LoadError.StoreFull }
+    mut id: u64 = 0
+    let file = try fresh(ref folder, entries[0..prior.count], mut id)
+    mut entry = Segment { batch_id: request.batch_id, segment_id: id, rows: request.rows, checksum: 0 }
+    let hash = write_segment(ref input, move file, request.width, entry, mut checks[0..count], session) catch |why| {
+        // Only this pre-publication path knows the new name is unreferenced.
+        let name = try path.parse(mut heap, segment_name(id))
+        let _ = dir.delete_file(ref folder, ref name)
+        fail why
+    }
+    entry.checksum = hash
+    // Publish the index first so the manifest never exposes a new
+    // indexed segment before its checks are complete and durable.
+    if request.indexed {
+        try write_checks(ref folder, entry, request.width, checks[0..count])
+    }
+    entries[prior.count] = entry
+    let generation = prior.count + 1
+    try publish(ref folder, request.width, entries[0..generation])
+    return generation
+}
+
+fn same_snapshot(width: usize, cached: []Segment, head: Manifest, actual: []Segment) -> bool {
+    if head.width != width or head.count != cached.len or actual.len != cached.len { return false }
+    for i in 0..cached.len {
+        let a = actual[i]
+        let b = cached[i]
+        if a.segment_id != b.segment_id or a.batch_id != b.batch_id or a.rows != b.rows or a.checksum != b.checksum {
+            return false
+        }
+    }
+    return true
+}
+
+// The writer retains its lock continuously. Published payloads are immutable
+// under this contract. Re-read all metadata before accepting the next batch
+// so a changed manifest can never silently replace the validated prefix.
+fn confirm(folder: ref host.DirectoryAccess, width: usize, cached: []Segment) -> LoadError!void {
+    let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut actual = [MAX_SEGMENTS]Segment { repeat blank }
+    let head = try read_manifest(ref folder, mut actual)
+    if !same_snapshot(width, cached, head, actual[0..head.count]) { fail LoadError.ManifestChanged }
+}
+
+// A short header is always an error. EOF between requests ends a session.
+fn read_header(input: ref host.Stream, header: mut []u8) -> LoadError!bool {
+    let n = try io.read(ref input, mut header)
+    if n == 0 { return false }
+    if n < header.len {
+        mut received: usize = 0
+        try io.read_exact(ref input, mut header[n..], mut received)
+    }
+    return true
+}
+
+pub fn load(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream, session: bool) -> LoadError!usize {
+    mut header = [20]u8 { repeat 0 }
+    let ready = try read_header(ref input, mut header)
+    if !ready {
+        if session { return 0 }
+        fail LoadError.InvalidRequest
+    }
+    mut request = try parse_request(header)
+    mut heap = system_allocator()
+    let lock = try path.parse(mut heap, "WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    // Refuse hosts without directory sync before attempting publication.
+    try dir.sync(ref folder)
+    let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX_SEGMENTS]Segment { repeat blank }
+    mut prior = try current(ref folder, mut entries, request.width)
+    mut reply = [8]u8 { repeat 0 }
+    while true {
+        let generation = try append_batch(ref folder, ref input, request, prior, mut entries, session)
+        if !session { return generation }
+        prior.count = generation
+        let end = try binary.write_u64(mut reply, 0, generation as u64, binary.Endian.Little)
+        try io.write_stream(ref output, reply)
+        let more = try read_header(ref input, mut header)
+        if !more { return generation }
+        request = try parse_request(header)
+        if request.width != prior.width { fail LoadError.InvalidRequest }
+        try confirm(ref folder, prior.width, entries[0..generation])
+    }
+}
+
+test "equal generation must preserve width and every descriptor field" {
+    let head = Manifest { width: 3, count: 2 }
+    let cached = [2]Segment {
+        Segment { batch_id: 8, segment_id: 4, rows: 256, checksum: 31 },
+        Segment { batch_id: 9, segment_id: 5, rows: 1, checksum: 77 },
+    }
+    mut actual = cached
+    assert(same_snapshot(3, cached, head, actual))
+    assert(!same_snapshot(4, cached, head, actual))
+    assert(!same_snapshot(3, cached[0..1], head, actual[0..1]))
+    actual[0].batch_id += 1
+    assert(!same_snapshot(3, cached, head, actual))
+    actual = cached
+    actual[1].segment_id += 1
+    assert(!same_snapshot(3, cached, head, actual))
+    actual = cached
+    actual[0].rows += 1
+    assert(!same_snapshot(3, cached, head, actual))
+    actual = cached
+    actual[1].checksum += 1
+    assert(!same_snapshot(3, cached, head, actual))
+}

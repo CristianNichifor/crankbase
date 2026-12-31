@@ -171,3 +171,25 @@ Plain loads skip table generation and CRC updates. The indexer and
 selective reader retain the four-bit implementation. Split updates,
 odd column counts, padding and both readers are checked against the
 same on-disk bytes. CRC agreement is a correctness requirement.
+
+## Persistent Column writer
+
+[session.crk](../engine/column/session.crk) accepts a stream of complete
+`CBL1` or `CBI1` requests. The existing header determines the exact
+payload length. A successful request gets one little-endian u64 generation
+after publication or exact retry. A caller can wait for that reply before
+sending the next header. EOF between requests ends the session. A short
+request or failure ends it with status 1. Earlier commits remain visible.
+
+The session takes the exclusive `WRITER` marker on the first request,
+validates every referenced segment and caches at most 256 descriptors.
+It keeps the marker until exit. Before each subsequent request it reopens
+the manifest and checks its checksum, width, count and every descriptor
+against its cached state. A new segment joins the cache after publication.
+An exact retry still compares every supplied byte with the original segment.
+
+This optimization assumes cooperating writers and immutable published files.
+A payload modified outside the protocol during a session can escape detection
+until a strict read or writer restart. Use the single-request loader when
+every append must revalidate all payloads. Both paths use the same encoder,
+lock, atomic publication and sync order. Never remove a live writer's lock.

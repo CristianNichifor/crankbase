@@ -154,6 +154,16 @@ jobs:
           python3 benchmarks/test_row_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
           python3 benchmarks/test_row_schedule.py "$out/faults" "$reader" > "$out/schedule.json"
           python3 -m json.tool "$out/schedule.json" > /dev/null
+      - name: Row · coalesce pipelined frames and recover interrupted groups
+        id: automatic
+        run: |
+          out="$RUNNER_TEMP/row-store"
+          ../crank-lang/crank build engine/row/automatic.crk --target native --release --memory-limit 1MiB -o "$out/automatic"
+          reader="$out/reader-1MiB/program"
+          python3 benchmarks/test_automatic.py "$out/automatic/program" "$reader"
+          clang -std=gnu11 -O1 "$out/automatic/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/automatic-faults"
+          python3 benchmarks/test_auto_crashes.py "$out/automatic-faults" "$reader" | tee "$out/automatic.txt"
       - name: Build freestanding exports and record object sizes
         id: exports
         run: |
@@ -223,6 +233,37 @@ jobs:
           reader="$RUNNER_TEMP/reader/program"
           python3 benchmarks/test_indexed_loader.py "$out/program" "$selective" "$reader" "$RUNNER_TEMP/indexer/program"
           python3 benchmarks/test_ingest_crashes.py "$out/faults" "$selective" "$reader" | tee "$out/ingest-recovery.txt"
+      - name: Column · validate a pinned snapshot and recover streaming appends
+        id: column_session
+        run: |
+          out="$RUNNER_TEMP/loader"
+          ../crank-lang/crank build engine/column/session.crk --target native --release --memory-limit 8MiB -o "$out/session"
+          reader="$RUNNER_TEMP/reader/program"
+          selective="$RUNNER_TEMP/selective/program"
+          python3 benchmarks/test_column_session.py "$out/session/program" "$out/program" "$reader" "$selective"
+          clang -std=gnu11 -O1 "$out/session/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/session-faults"
+          python3 benchmarks/test_colsession_crashes.py "$out/session-faults" "$selective" "$reader" | tee "$out/column-session.txt"
+      - name: Hybrid · verify bounded tails, full-page export and crash recovery
+        id: hybrid
+        run: |
+          for file in engine/hybrid/*.crk; do
+            ../crank-lang/crank fmt --check "$file"
+            ../crank-lang/crank check "$file"
+            if grep -q '^test ' "$file"; then
+              ../crank-lang/crank test "$file" --backend all --steps 50000000
+            fi
+          done
+          out="$RUNNER_TEMP/hybrid"
+          for entry in main reader seal; do
+            ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
+          done
+          ../crank-lang/crank build engine/hybrid/main.crk --target native --release --memory-limit 1MiB -o "$out/limited"
+          python3 benchmarks/test_hybrid.py "$out/main/program" "$out/reader/program" "$out/seal/program" \
+            "$RUNNER_TEMP/loader/program" "$RUNNER_TEMP/reader/program" --limited "$out/limited/program"
+          clang -std=gnu11 -O1 "$out/main/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
+          python3 benchmarks/test_hybrid_crashes.py "$out/faults" "$out/reader/program" | tee "$out/recovery.txt"
       - name: Check both vector builds and sample the hosted kernel
         id: simd
         run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
@@ -284,6 +325,9 @@ jobs:
         with:
           name: engine-checks-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
+            ${{ runner.temp }}/loader/column-session.txt
+            ${{ runner.temp }}/row-store/automatic.txt
+            ${{ runner.temp }}/hybrid/recovery.txt
             ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/indexer/recovery.txt
             ${{ runner.temp }}/loader/recovery.txt

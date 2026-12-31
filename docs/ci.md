@@ -157,3 +157,14 @@ rebuild. All file hashes matched. The first projections after slicing
 by eight took 7.426 and 7.331 ms. Timing varied across this shared runner,
 including a 117.048 ms projection in the original CRC trial. Compare
 methods within a run and keep the raw observations.
+
+## Writer comparisons
+
+The chunk benchmark records [writers.json](../benchmarks/writers.py).
+It compares four individual Column appends against an exclusive session
+using separate regular-file read traces. It sends 128 single-frame Row
+requests through both writers and reconstructs commit groups from the
+acknowledged sequences. The Hybrid measurement checks WAL and manifest
+sizes at 1, 17, 255 and 256 committed rows and compares the sealed payload
+with the inputs. Each timed path runs once. File lengths and process reads
+cannot establish physical disk traffic.

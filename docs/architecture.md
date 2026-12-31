@@ -173,11 +173,11 @@ paired engine comparison unless both variants are rebuilt with it. Keep
 the scalar default while testing checked loads, masks and tails. A logical
 vector width alone says nothing about emitted instructions.
 
-Keep Column read-only operations independent of the future Row index and
-log. When Row starts, extract shared schema, predicate, checked aggregate
-and error semantics only where both profiles use them. Row owns primary
-keys, a bounded arena, WAL, checkpoints and replay. Verify acknowledged
-atomic batches against a seeded model before starting Hybrid.
+The [Column session](storage.md#persistent-column-writer) owns validated
+immutable descriptors while it holds the writer marker. The [Row writer](row.md#automatic-group-commit)
+owns a bounded version index and publishes complete groups. The
+[Hybrid tail](hybrid.md) keeps full-width rows in a separate compact log
+and hands off one full page through the indexed Column request format.
 
 Hybrid will pin a Column generation and Row sequence together. Resolve
 versions and tombstones before filtering, including when a newer row

@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module layout
+import "core:binary"
+
+pub const HEADER_BYTES: usize = 20
+pub const HEAD_BYTES: usize = 64
+pub const PAGE_ROWS: usize = 256
+const COLUMNS: usize = 1500
+const MAX_BYTES: usize = PAGE_ROWS * (HEADER_BYTES + COLUMNS * 8)
+const MAGIC: u64 = 0x314d4843
+pub const SEED: u64 = 14695981039346656037
+
+pub error LayoutError {
+    include binary.Error,
+    BadRequest,
+    BadHead,
+    BadLog,
+}
+
+pub type Batch { width: usize, rows: usize, id: u64, bytes: usize }
+pub type Head { end: usize, width: usize, rows: usize, last: u64, checksum: u64 }
+
+pub fn hash_from(seed: u64, data: []u8) -> u64 {
+    mut hash = seed
+    for byte in data { hash = int.wrapping_mul(hash ^ byte as u64, 1099511628211) }
+    return hash
+}
+
+pub fn header(data: []u8) -> LayoutError!Batch {
+    if data.len < HEADER_BYTES or data[0..4] != "CBH1" { fail LayoutError.BadRequest }
+    let width = try binary.read_u16(data, 4, binary.Endian.Little)
+    let flags = try binary.read_u16(data, 6, binary.Endian.Little)
+    let rows = try binary.read_u32(data, 8, binary.Endian.Little)
+    let id = try binary.read_u64(data, 12, binary.Endian.Little)
+    if flags != 0 or width == 0 or width as usize > COLUMNS or rows == 0 or rows > PAGE_ROWS as u32 or id == 0 {
+        fail LayoutError.BadRequest
+    }
+    let bytes = HEADER_BYTES + width as usize * rows as usize * 8
+    return Batch { width: width as usize, rows: rows as usize, id: id, bytes: bytes }
+}
+
+fn validate(head: Head) -> LayoutError!void {
+    if head.width == 0 or head.width > COLUMNS or head.rows > PAGE_ROWS { fail LayoutError.BadHead }
+    if head.rows == 0 {
+        if head.end != 0 or head.last != 0 or head.checksum != SEED { fail LayoutError.BadHead }
+        return
+    }
+    let payload = head.width * head.rows * 8
+    if head.last == 0 or head.end < payload + HEADER_BYTES or head.end > payload + head.rows * HEADER_BYTES {
+        fail LayoutError.BadHead
+    }
+    if (head.end - payload) % HEADER_BYTES != 0 { fail LayoutError.BadHead }
+}
+
+pub fn encode(head: Head, dest: mut []u8) -> LayoutError!void {
+    try validate(head)
+    if dest.len != HEAD_BYTES { fail LayoutError.BadHead }
+    let words = [7]u64 { MAGIC, 1, head.end as u64, head.width as u64, head.rows as u64, head.last, head.checksum }
+    for i in 0..words.len {
+        let written = try binary.write_u64(mut dest, i * 8, words[i], binary.Endian.Little)
+    }
+    let digest = hash_from(SEED, dest[0..56])
+    let written = try binary.write_u64(mut dest, 56, digest, binary.Endian.Little)
+}
+
+pub fn decode(data: []u8) -> LayoutError!Head {
+    if data.len != HEAD_BYTES { fail LayoutError.BadHead }
+    mut words = [8]u64 { repeat 0 }
+    for i in 0..words.len {
+        words[i] = try binary.read_u64(data, i * 8, binary.Endian.Little)
+    }
+    if words[0] != MAGIC or words[1] != 1 or words[7] != hash_from(SEED, data[0..56]) {
+        fail LayoutError.BadHead
+    }
+    if words[2] > MAX_BYTES as u64 or words[3] > COLUMNS as u64 or words[4] > PAGE_ROWS as u64 {
+        fail LayoutError.BadHead
+    }
+    let head = Head { end: words[2] as usize, width: words[3] as usize, rows: words[4] as usize, last: words[5], checksum: words[6] }
+    try validate(head)
+    return head
+}
+
+// Scan to the end even after a retry matches. No partial prefix can be served.
+pub fn verify(head: Head, log: []u8, request: []u8) -> LayoutError!bool {
+    try validate(head)
+    if log.len != head.end or hash_from(SEED, log) != head.checksum { fail LayoutError.BadLog }
+    mut matched = false
+    mut at: usize = 0
+    mut rows: usize = 0
+    mut last: u64 = 0
+    while at < log.len {
+        let batch = try header(log[at..])
+        if batch.width != head.width or batch.rows > head.rows - rows or batch.id <= last or batch.bytes > log.len - at {
+            fail LayoutError.BadLog
+        }
+        let end = at + batch.bytes
+        if log[at..end] == request { matched = true }
+        last = batch.id
+        rows += batch.rows
+        at = end
+    }
+    if rows != head.rows or last != head.last { fail LayoutError.BadLog }
+    return matched
+}
+
+test "empty head and fixed page bound" {
+    mut bytes = [HEAD_BYTES]u8 { repeat 0 }
+    let empty = Head { end: 0, width: 1500, rows: 0, last: 0, checksum: SEED }
+    try encode(empty, mut bytes)
+    let decoded = try decode(bytes)
+    assert_equal(decoded.end, 0)
+    assert(!try verify(decoded, "", ""))
+    let full = Head { end: MAX_BYTES, width: 1500, rows: 256, last: 256, checksum: 99 }
+    try encode(full, mut bytes)
+    let read = try decode(bytes)
+    assert_equal(read.end, 3077120)
+}
+
+fn rejected(head: Head, log: []u8) -> bool {
+    let matched = verify(head, log, log[0..28]) catch { return true }
+    return false
+}
+
+test "a matching request cannot hide a corrupt or reordered later batch" {
+    mut log = [56]u8 { repeat 0 }
+    for offset in 0..2 {
+        let at = offset * 28
+        let magic = try binary.write_u32(mut log, at, 0x31484243, binary.Endian.Little)
+        log[at + 4] = 1
+        log[at + 8] = 1
+        log[at + 12] = (offset + 1) as u8
+    }
+    mut head = Head { end: 56, width: 1, rows: 2, last: 2, checksum: hash_from(SEED, log) }
+    assert(try verify(head, log, log[0..28]))
+    log[40] = 1
+    assert(rejected(head, log))
+    head.checksum = hash_from(SEED, log)
+    assert(rejected(head, log))
+}

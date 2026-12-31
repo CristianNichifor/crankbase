@@ -111,7 +111,7 @@ fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64, tab
 // The caller starts at file offset zero. Fresh writes target an unpublished
 // file. Retries require only read access and compare every serialized byte.
 // Pass one zero-initialized CRC per column, or an empty slice to skip indexing.
-pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize, entry: Segment, retry: bool, checks: mut []u32) -> EncodeError!u64 {
+pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize, entry: Segment, retry: bool, checks: mut []u32, session: bool) -> EncodeError!u64 {
     if checks.len != 0 and checks.len != width { fail EncodeError.InvalidLength }
     mut header = [HEADER_BYTES]u8 { repeat 0 }
     mut hash = try make_header(mut header, width, entry)
@@ -132,7 +132,10 @@ pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize,
         remaining -= rows
     }
     mut extra = [1]u8 { 0 }
-    if try io.read(ref input, mut extra) != 0 { fail EncodeError.TrailingRows }
+    // A session leaves the next header untouched and can reply before EOF.
+    if !session {
+        if try io.read(ref input, mut extra) != 0 { fail EncodeError.TrailingRows }
+    }
     if retry {
         if try fs.read(mut file, mut extra) != 0 { fail EncodeError.RetryMismatch }
         if hash != entry.checksum { fail EncodeError.RetryMismatch }

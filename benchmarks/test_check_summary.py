@@ -34,11 +34,11 @@ class EngineChecks(unittest.TestCase):
                              env={**os.environ, "STEPS_JSON": json.dumps(steps),
                                   "ENGINE_REV": "a" * 40, "COMPILER_REV": "b" * 40},
                              text=True, capture_output=True, check=True, timeout=30)
-        self.assertIn("1 failed · 1 cancelled · 1 passed · 1 skipped · 13 not run", run.stdout)
+        self.assertIn("1 failed · 1 cancelled · 1 passed · 1 skipped · 16 not run", run.stdout)
         self.assertIn("CrankBase `aaaaaaaaaaaa` · Crank `bbbbbbbbbbbb`", run.stdout)
         self.assertNotIn("secret", run.stdout)
         rows = [line for line in run.stdout.splitlines() if line.startswith("| ")][2:]
-        self.assertEqual(len(rows), 17)
+        self.assertEqual(len(rows), 20)
         self.assertTrue(rows[0].startswith("| Failed | Persisted snapshot"))
         self.assertIn("| Not run | Column formatting", run.stdout)
 
@@ -51,10 +51,14 @@ class EngineChecks(unittest.TestCase):
                    "generation=1 events=DWWWFDWFRDD cases=41\n")
         self.trace("loader/ingest-recovery.txt", "indexed generation=2 events=DWWWFWFRDDWFRDD cases=56\n")
         self.trace("indexer/recovery.txt", "index events=WFRDDWFRDD segments=2 cases=34\n")
+        self.trace("loader/column-session.txt", "column session events=WWWFWFRDDDWFRDD cases=55\n")
+        self.trace("row-store/automatic.txt", "automatic events=WFWFRDD cases=25\n")
+        self.trace("hybrid/recovery.txt", "hybrid first events=DFDWFRDDWFWFRDD cases=51\n"
+                   "hybrid second events=DWFWFRDD cases=28\n")
         steps = {key: {"outcome": "success"} for key in check_summary.CHECKS}
         report = check_summary.render(self.root, steps)
-        self.assertIn("17 passed · 276 injected faults verified", report)
-        for count in (104, 82, 56, 34):
+        self.assertIn("20 passed · 435 injected faults verified", report)
+        for count in (104, 82, 56, 34, 55, 25, 79):
             self.assertIn(f"| {count} |", report)
         for outcome in ("failure", "cancelled", "skipped"):
             steps["ingest"] = {"outcome": outcome}
@@ -65,9 +69,12 @@ class EngineChecks(unittest.TestCase):
         self.trace("indexer/recovery.txt", "index events=WFRDDWFRDD segments=2 cases=34 extra\n")
         self.trace("row-store/recovery.txt", "row first events=DFDWFRDDWFWFRDD cases=51\n"
                    "row second events=DWFWFRDD cases=28\n")
+        self.trace("hybrid/recovery.txt", "hybrid first events=DFDWFRDDWFWFRDD cases=51\n")
+        self.trace("row-store/automatic.txt", "automatic events=WFWFRDD cases=0\n")
         steps = {key: {"outcome": "success"} for key in check_summary.TRACES}
         report = check_summary.render(self.root, steps)
-        self.assertEqual(report.count("| Unavailable |"), 3)
+        self.assertEqual(report.count("| Unavailable |"), 6)
+        self.assertNotIn("injected faults verified", report)
         self.assertIn("| 79 + Unavailable |", report)
         self.assertNotIn("| 41 |", report)
         self.assertNotIn("| 34 |", report)

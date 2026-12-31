@@ -300,7 +300,7 @@ def load_json(path):
 
 
 CHUNK_FILES = ("row-store/latency.json", "row-store/session.json", "mvp.json",
-               "appends.json", "ingest.json", "widths.json")
+               "appends.json", "ingest.json", "widths.json", "writers.json")
 
 
 def render_directory(directory, ci=False):
@@ -373,6 +373,19 @@ def render_directory(directory, ci=False):
                 first = statistics.median(r["samples"][-2]["elapsed_ns"] for r in runs)
                 lines.append(f"| First indexed projection | {first/1e6:,.3f} ms | "
                              "Key and last column after load, no query warm-up, OS cache uncontrolled |")
+
+    if (directory / "writers.json").exists():
+        from writers import groups, render as render_writers
+        writers = receipt("writers.json")
+        sections.append(("Column sessions, automatic commits and Hybrid storage", render_writers(writers)))
+        col = writers["column"]
+        replies = writers["row"]["automatic"]["sequences"]
+        tail = writers["hybrid"][0]
+        lines.extend([f"| Column session reads | {col['column']['file_bytes_read']:,} B | "
+                      f"Four appends vs {col['loader']['file_bytes_read']:,} B in fresh processes |",
+                      f"| Automatic Row commits | {groups(replies, 16)} | {len(replies)} pipelined requests |",
+                      f"| Hybrid single row | {tail['wal_bytes']:,} B | WAL plus a separate "
+                      f"{tail['manifest_bytes']} B manifest, 1,500 columns |"])
 
     if (directory / "widths.json").exists():
         if __package__:

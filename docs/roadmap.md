@@ -50,8 +50,9 @@ segment before manifest publication. CI compares it with a standalone
 rebuild and checks interrupted publication across both renames. The indexed
 loader compares a portable slicing-by-eight CRC against the original
 four-bit loop in the same benchmark. The standalone reader retains an
-independent implementation. Next, isolate the cost of validating prior
-segments on every append. Preserve strict verification. The width sweep covers 1 through 1,500 columns.
+independent implementation. The [persistent writer](storage.md#persistent-column-writer)
+validates prior segments once per exclusive session. CI counts file bytes
+read over four appends and checks the final files against the single-request loader. The width sweep covers 1 through 1,500 columns.
 Larger widths need a bounded transpose and a reviewed file format limit.
 
 Each row is an independently testable PR batch. Work can be prepared
@@ -170,18 +171,20 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
    replays once and publishes up to 16 caller-grouped frames per sync
    cycle. The [scorecard](ci.md#scorecard-and-regression-baseline)
    compares session acknowledgements with fresh-process writes.
-   P0 still needs separate queue and sync timings, automatic batching
+   [Automatic grouping](row.md#automatic-group-commit) coalesces buffered
+   requests on one stream. P0 still needs separate queue and sync timings
    and a sustained workload beyond the fixed history limit.
    Keep the arena bounded, reject overflow before publication and never
    acknowledge a batch before its sync succeeds. Define checkpoint
    retention and replay after a generation switch.
    Preserve every acknowledged batch within the documented history model.
-3. **Hybrid.** Add `engine/hybrid/main.crk`. Pin a Column snapshot and merge
+3. **Hybrid.** The [bounded tail](hybrid.md) stores up to 256 wide rows,
+   replays a pinned committed prefix and exports a full indexed batch.
+   Next, pin a Column snapshot and merge
    row versions and tombstones before filtering. Bound compaction and verify
    concurrent queries against their original snapshot while measuring scan
    throughput, commit latency and compaction backlog together.
-   For P1, compare the fixed-page baseline with retaining 1–255 wide rows
-   in a bounded, WAL-backed tail. Seal full 256-row pages within the
+   CI measures the WAL footprint at 1, 17, 255 and 256 rows. Seal full 256-row pages within the
    65,536-row chunk. Test a compact, versioned forced checkpoint at 1,
    17 and 255 rows. Verify recovery across each switch, including pinned
    readers and retries, before adopting any new disk format. Today's
