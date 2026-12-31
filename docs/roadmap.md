@@ -45,9 +45,13 @@ Linux MVP gate. The four batches merged through [M1](https://github.com/Cristian
 The [append matrix](scorecard.md) varies tail size and segment count.
 The [indexed projection trial](database-comparison.md#indexed-projection-trial)
 measures the cost of checking only the columns used by a query.
-Next, measure index construction during ingestion against the standalone
-rebuild. Preserve the interrupted publication checks and keep the manifest
-authoritative and preserve strict verification for complete snapshots.
+[Indexed ingestion](storage.md#index-during-ingestion) prepares each new
+segment before manifest publication. CI compares it with a standalone
+rebuild and checks interrupted publication across both renames. Next,
+measure CRC computation separately and compare wider update loops against
+the scalar baseline. Preserve byte identity, the authoritative manifest
+and strict verification. The width sweep covers 1 through 1,500 columns.
+Larger widths need a bounded transpose and a reviewed file format limit.
 
 Each row is an independently testable PR batch. Work can be prepared
 in parallel. Integrate in order, one CI PR at a time.

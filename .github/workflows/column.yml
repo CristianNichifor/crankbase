@@ -259,6 +259,21 @@ jobs:
           python3 benchmarks/test_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
           ../crank-lang/crank build engine/column/loader.crk --target native --memory-limit 4MiB -o "$out/limited"
           python3 benchmarks/check_oom.py "$out/program" "$out/limited/program" "$reader"
+      - name: Column · recover indexed appends across index and manifest publication
+        if: env.PROFILE == 'chunk'
+        run: |
+          out="$RUNNER_TEMP/loader"
+          selective="$RUNNER_TEMP/selective/program"
+          reader="$RUNNER_TEMP/reader/program"
+          python3 benchmarks/test_indexed_loader.py "$out/program" "$selective" "$reader" "$RUNNER_TEMP/indexer/program"
+          python3 benchmarks/test_ingest_crashes.py "$out/faults" "$selective" "$reader" | tee "$out/ingest-recovery.txt"
+      - name: Column · compare indexing during ingest with rebuilding after load
+        if: env.PROFILE == 'chunk'
+        run: |
+          python3 benchmarks/ingest.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \
+            --receipt "$RUNNER_TEMP/ingest.json" >> "$GITHUB_STEP_SUMMARY"
+          python3 benchmarks/widths.py --loader "$RUNNER_TEMP/loader/program" --reader "$RUNNER_TEMP/reader/program" \
+            --selective "$RUNNER_TEMP/selective/program" --receipt "$RUNNER_TEMP/widths.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Check both vector builds and sample the hosted kernel
         run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
       - name: Check RLE encodings and time verified decodes
@@ -358,6 +373,9 @@ jobs:
             ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/indexer/recovery.txt
             ${{ runner.temp }}/loader/recovery.txt
+            ${{ runner.temp }}/loader/ingest-recovery.txt
+            ${{ runner.temp }}/ingest.json
+            ${{ runner.temp }}/widths.json
             ${{ runner.temp }}/row-store/recovery.txt
             ${{ runner.temp }}/row-store/schedule.json
             ${{ runner.temp }}/row-store/latency.json

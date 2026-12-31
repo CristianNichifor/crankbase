@@ -57,7 +57,7 @@ tooling and makes no durability guarantee.
 ## Bulk append
 
 The [loader](../engine/column/loader.crk) owns the write capability for a
-dedicated local directory. Its 20-byte stdin header contains ASCII `CBL1`,
+dedicated local directory. Its 20-byte stdin header contains ASCII `CBL1` or `CBI1`,
 width (u16), zero flags (u16), row count (u32) and nonzero batch ID (u64).
 Follow it with exactly rows × width u64 cells in row-major order and EOF.
 All integers are little-endian. The first batch fixes the width. Append one
@@ -101,10 +101,35 @@ missing. Investigate the damage before any writes. A failed unlink of the
 writer marker can also leave it behind after a successful publication.
 The same exclusive recovery procedure applies.
 
+## Index during ingestion
+
+Use `CBI1` for every batch to make the snapshot ready for selective
+reads at publication. The remaining fields and payload are identical
+to `CBL1`. The loader computes a running CRC per column over the encoded
+bytes, including padding. After syncing and closing the new segment,
+it atomically replaces and syncs its index before publishing the manifest.
+A crash before the manifest rename can leave an unreferenced segment
+and index. Readers use only the segments named by the manifest.
+The [two-rename recovery sweep](../benchmarks/test_ingest_crashes.py)
+checks both readers before and after retry.
+
+The index covers just this batch. The loader still validates all prior
+segments on append. A `CBI1` retry compares the complete request with
+the committed segment before repairing a missing or damaged index for
+that segment. A valid index stays untouched. Plain `CBL1` bypasses CRC
+construction and leaves any existing indexes alone. For mixed snapshots,
+backfill missing indexes by retrying the original batches with `CBI1`
+or rebuild all indexes with the standalone indexer.
+
+The location of a stripe is fixed by the page layout. For zero-based
+page p and column c its byte offset is `80 + (p * width + c) * 2048`.
+No offset table is necessary. The CRC covers the column across all pages.
+It contains no min/max statistics and cannot prune pages.
+
 ## Indexed projections
 
 Run the native `engine/column/indexer.crk` executable in a writable snapshot
-directory after loading or appending. It validates each complete segment,
+directory to rebuild all indexes. It validates each complete segment,
 including length, checksum and padding, before atomically replacing its
 index and syncing the directory. Reserve names starting with `c` followed
 by the segment ID in 16 lowercase hex digits. The indexer prints the number

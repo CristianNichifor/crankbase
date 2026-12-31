@@ -7,6 +7,7 @@ import "core:host"
 import "core:io"
 import layout.{HEADER_BYTES, LayoutError, Segment, check_header, mix}
 import pax.{PAGE_ROWS, ScanError}
+import stripes.{crc}
 import transpose.{transpose}
 
 pub error EncodeError {
@@ -19,7 +20,8 @@ pub error EncodeError {
     RetryMismatch = "batch differs from the published segment",
 }
 
-const BLOCK_BYTES: usize = 4096
+const STRIPE_BYTES: usize = PAGE_ROWS * 8
+const BLOCK_BYTES: usize = 2 * STRIPE_BYTES
 
 // Validate the exact bytes with the reader's format checks before using
 // dimensions for allocation or committing any bytes to the new file.
@@ -79,7 +81,16 @@ fn pack(values: []u64, dest: mut []u8, seed: u64) -> EncodeError!u64 {
     return hash
 }
 
-fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64) -> EncodeError!u64 {
+// Each block holds two whole stripes, or one for an odd final column.
+// Hash the same bytes emitted for this page, including all zero padding.
+fn update_stripes(block: []u8, checks: mut []u32) {
+    for i in 0..checks.len {
+        let start = i * STRIPE_BYTES
+        checks[i] = crc(checks[i], block[start..start + STRIPE_BYTES])
+    }
+}
+
+fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64, checks: mut []u32) -> EncodeError!u64 {
     mut block = [BLOCK_BYTES]u8 { repeat 0 }
     mut hash = seed
     mut offset: usize = 0
@@ -88,6 +99,10 @@ fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64) -> 
         if cells > block.len / 8 { cells = block.len / 8 }
         hash = try pack(page[offset..offset + cells], mut block, hash)
         try emit(mut file, block[0..cells * 8], retry)
+        if checks.len != 0 {
+            let first = offset / PAGE_ROWS
+            update_stripes(block[0..cells * 8], mut checks[first..first + cells / PAGE_ROWS])
+        }
         offset += cells
     }
     return hash
@@ -95,7 +110,9 @@ fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64) -> 
 
 // The caller starts at file offset zero. Fresh writes target an unpublished
 // file. Retries require only read access and compare every serialized byte.
-pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize, entry: Segment, retry: bool) -> EncodeError!u64 {
+// Pass one zero-initialized CRC per column, or an empty slice to skip indexing.
+pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize, entry: Segment, retry: bool, checks: mut []u32) -> EncodeError!u64 {
+    if checks.len != 0 and checks.len != width { fail EncodeError.InvalidLength }
     mut header = [HEADER_BYTES]u8 { repeat 0 }
     mut hash = try make_header(mut header, width, entry)
     mut heap = system_allocator()
@@ -109,7 +126,7 @@ pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize,
         let cells = rows * width
         try read_rows(ref input, mut values[0..cells])
         try prepare(values[0..cells], rows, width, mut page)
-        hash = try emit_page(mut file, page, retry, hash)
+        hash = try emit_page(mut file, page, retry, hash, mut checks)
         remaining -= rows
     }
     mut extra = [1]u8 { 0 }
@@ -152,4 +169,18 @@ test "word checksum includes zeros across block boundaries" {
     assert_equal(data[7], 1)
     for i in 8..16 { assert_equal(data[i], 0) }
     for i in 16..24 { assert_equal(data[i], 255) }
+}
+
+test "independent column CRCs continue across a single-stripe block" {
+    mut block = [BLOCK_BYTES]u8 { repeat 0 }
+    mut checks = [2]u32 { repeat 0 }
+    block[0] = 1
+    block[BLOCK_BYTES - 1] = 2
+    update_stripes(block, mut checks)
+    assert_equal(checks[0], 0x795e00fd)
+    assert_equal(checks[1], 0x1fe6dbb2)
+    block[0] = 0
+    update_stripes(block[0..STRIPE_BYTES], mut checks[0..1])
+    assert_equal(checks[0], 0x9dc4a93d)
+    assert_equal(checks[1], 0x1fe6dbb2)
 }
