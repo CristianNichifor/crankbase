@@ -1,0 +1,30 @@
+{
+  "ok": true,
+  "compiler": {
+    "commit": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+    "dirty": false
+  },
+  "engine": {
+    "commit": "24101bd054e590205e3ad1ffaa29c571b05c4d89",
+    "dirty": false
+  },
+  "host": {
+    "system": "Windows",
+    "release": "2025Server",
+    "machine": "AMD64",
+    "python": "3.14.0"
+  },
+  "checks": {
+    "storage": "refused before publication",
+    "column_rows": [
+      1,
+      255,
+      256,
+      257
+    ],
+    "column_invalid": true,
+    "row_history": true,
+    "row_tombstone": true,
+    "row_rejected_corrupt": true
+  }
+}

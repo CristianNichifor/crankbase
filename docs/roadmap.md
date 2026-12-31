@@ -7,6 +7,8 @@ with an independent row model and reports where the time and memory went.
 The scalar implementation must pass on its own. Planned wider SIMD can
 proceed in parallel without delaying this milestone.
 
+[Architecture, cost model and next experiments](architecture.md)
+
 ## What runs today
 
 The [Column guide](column.md) explains how to run the generated scan and
@@ -93,7 +95,7 @@ the input seed, manifest generation and result bytes for replay.
 | Hosted correctness | 65,535, 65,536 and 65,537 rows, seeded widths and tails, invalid dimensions, overflow, exhausted buffers, corrupt segments and fault schedules | Require exact results and unchanged output on rejection. Run portable tests on all four backends and native sanitizer checks. |
 | Kernel comparison | Prebuilt pages, 0/25/50/75/100% selectivity, clustered and shuffled keys, narrow and wide projections | Compare scalar, verified bounds and each supported vector variant. Separate map construction from reuse. |
 | Storage comparison | Identical persisted snapshots with warm and cold cache conditions recorded separately | Report load, sync, reopen, first query and repeated query times, actual I/O, rows/s and logical bytes/s. Record syscall and device measurements separately if available. |
-| Manual scale | 100 million generated rows, 1.2 TB logical payload | Hosted dispatch only. A streaming generation run gives no disk-throughput result. Budget disk space separately before a persisted trial. |
+| Manual scale | [Full or scale-sim](streaming.md), about 1.2 TB logical payload | Hosted dispatch only. A streaming generation run gives no disk-throughput result. Budget disk space separately before a persisted trial. |
 
 Use the [CrankScope workload](https://github.com/CristianNichifor/crank-lang/tree/70307d3ef73463b34a3bc5c2e7c5908d40a5b1da/benchmarks/crankdb)
 for equal-work generated comparisons with C and Rust. A kernel or storage
@@ -113,9 +115,15 @@ safety checks enabled.
 ## Crank alignment and wider SIMD
 
 CI pins [6057e13](https://github.com/CristianNichifor/crank-lang/tree/6057e1315eb661cef838f783994c6f9b3f2bf5d3).
-The reviewed Crank dev revision [a32a05e](https://github.com/CristianNichifor/crank-lang/tree/a32a05e834ef83b2b9887477b8a5840905c6c753)
-has the same [explicit SIMD specification](https://github.com/CristianNichifor/crank-lang/blob/a32a05e834ef83b2b9887477b8a5840905c6c753/SPEC.md#explicit-simd).
-Only the 128-bit shape is implemented there. Update the compiler pin in
+That pin admits two u64 lanes. Crank dev at
+[4c2ab07](https://github.com/CristianNichifor/crank-lang/tree/4c2ab07d8df92d5a29aba873db8167ba6960bb0c)
+also implements [portable 256-bit vectors](https://github.com/CristianNichifor/crank-lang/blob/4c2ab07d8df92d5a29aba873db8167ba6960bb0c/SPEC.md#explicit-simd)
+and [checked slice transfers](https://github.com/CristianNichifor/crank-lang/blob/4c2ab07d8df92d5a29aba873db8167ba6960bb0c/docs/reference/simd-slice.md).
+Both vector widths have 16-byte alignment. The wider value may lower to
+two 128-bit blocks or scalar lanes. The [wider SIMD design](https://github.com/CristianNichifor/crank-lang/blob/4c2ab07d8df92d5a29aba873db8167ba6960bb0c/docs/design/wider-simd.md)
+leaves 512 bits and dedicated AVX2 and AVX-512 paths open.
+
+Update the compiler pin in
 a dedicated qualification PR after a new revision passes the unchanged
 scalar corpus. Never depend on a moving compiler branch.
 
@@ -123,7 +131,7 @@ scalar corpus. Never depend on a moving compiler branch.
 | --- | ---: | --- |
 | Scalar | 1 | Always available. Keep a direct scalar call and checked arithmetic. |
 | 128-bit | 2 | Retain the isolated comparison. The current freestanding profile lowers vectors to scalar operations. Inspect hosted native code separately. |
-| Planned 256-bit | 4 | Once specified and implemented, compare against scalar and 128 on the same host. Test 3/4/5-row tails and every live length. |
+| Portable 256-bit candidate | 4 | On a qualified pin, compare with scalar, one 128-bit block and two grouped 128-bit blocks on the same host. Test 3/4/5-row tails and every live length. |
 | Planned 512-bit | 8 | Qualify independently against scalar, 128 and 256 on capable hardware. Test 7/8/9-row tails, frequency effects and sustained bandwidth. |
 
 Keep vector types internal and the slice ABI unchanged. Choose the supported
@@ -139,20 +147,51 @@ compiler reproducers to crank-lang and keep compiler fixes there.
 
 ## After the Column MVP
 
-1. **Column extensions.** Measure dictionary, RLE and bit packing separately
+See [proposed profile interfaces and scale tests](architecture.md#interfaces-beyond-the-mvp) for the adapter, WAL and flush boundaries.
+
+1. **Column extensions.** Measure [dictionary, RLE and bit packing](codecs.md) separately
    on clustered, random, skewed and incompressible data. Include metadata,
    validation and decode cost. Retain plain fallback and reject malformed
    encodings. Require evidence before adding a layout to persisted segments.
-2. **Row.** Add `engine/row/main.crk`, a bounded arena, primary index, atomic
-   batches, WAL and checkpoints. Use seeded schedules, simulated time, torn
-   writes, OOM and failed syncs. Replay must match the model and retain
-   every acknowledged batch.
+2. **Row.** [Bounded WAL replay](row.md) now supports atomic batches,
+   historical point reads and exact retries. Test the acknowledgement
+   boundary with seeded schedules, torn writes, OOM and failed syncs.
+   P0 measures a long-lived single writer against the fresh-process
+   [scorecard](ci.md#scorecard-and-regression-baseline). Record queue,
+   sync and acknowledgement latency for single requests and group commit.
+   Keep the arena bounded, reject overflow before publication and never
+   acknowledge a batch before its sync succeeds. Define checkpoint
+   retention and replay after a generation switch.
+   Preserve every acknowledged batch within the documented history model.
 3. **Hybrid.** Add `engine/hybrid/main.crk`. Pin a Column snapshot and merge
    row versions and tombstones before filtering. Bound compaction and verify
    concurrent queries against their original snapshot while measuring scan
    throughput, commit latency and compaction backlog together.
+   For P1, compare the fixed-page baseline with retaining 1–255 wide rows
+   in a bounded, WAL-backed tail. Seal full 256-row pages within the
+   65,536-row chunk. Test a compact, versioned forced checkpoint at 1,
+   17 and 255 rows. Verify recovery across each switch, including pinned
+   readers and retries, before adopting any new disk format. Today's
+   key/value WAL cannot represent a 1,500-column row.
 
 Keep one modular engine in Crank with explicit imports and no third-party
 runtime dependencies. Follow Crank's [layering and count rules](https://github.com/CristianNichifor/crank-lang/blob/a32a05e834ef83b2b9887477b8a5840905c6c753/ROADMAP.md#standing-rules).
 Defer protocol adapters, compatibility promises, a stable release and
 self-hosted compiler qualification until separate evidence supports them.
+
+## Following Crank development
+
+The CrankBase CI workflow runs an upstream compatibility check daily at 04:23
+UTC and on manual dispatch with `upstream` enabled. The scheduled job
+resolves the CrankBase and crank-lang `dev` branches to immutable commits
+before building. It runs the chunk checks, four-backend tests, fault sweep
+and persisted MVP replay. Each run records the two revisions. Pushes and
+PRs continue to use the qualified compiler pin.
+
+On divergence, rerun with the pinned compiler on the same engine commit.
+Reduce a compiler-specific failure to a small Crank reproducer with the
+failing target and flags. Compare output bytes, diagnostics, memory,
+artifact sizes and generated operations. Report regressions upstream.
+When a candidate passes, propose a signed pin-only PR from the latest
+CrankBase `dev` and rerun checks before building features that depend on
+it. A scheduled run cannot change the pin, open a PR or merge code.

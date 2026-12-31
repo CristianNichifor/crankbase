@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module index
+
+const MAX_VERSIONS: usize = 256
+const MAX_KEYS: usize = 128
+const MAX_BATCH: usize = 16
+const NO_VERSION: usize = 256
+
+pub type Change {
+    key: u64
+    value: u64
+    deleted: bool
+}
+
+pub type Lookup {
+    found: bool
+    value: u64
+}
+
+pub error RowError {
+    BadBatch = "batch must contain one through sixteen distinct changes",
+    InvalidDelete = "deleted rows must have zero value",
+    VersionLimit = "version arena is full",
+    KeyLimit = "primary key index is full",
+    SequenceLimit = "sequence number is exhausted",
+    FutureSnapshot = "snapshot is newer than current state",
+}
+
+type Version {
+    sequence: u64
+    value: u64
+    deleted: bool
+    previous: usize
+}
+
+pub type State {
+    sequence: u64
+    used: usize
+    private key_count: usize
+    private keys: [MAX_KEYS]u64
+    private heads: [MAX_KEYS]usize
+    private versions: [MAX_VERSIONS]Version
+}
+
+pub fn empty() -> State {
+    let blank = Version { sequence: 0, value: 0, deleted: false, previous: NO_VERSION }
+    return State {
+        sequence: 0,
+        used: 0,
+        key_count: 0,
+        keys: [MAX_KEYS]u64 { repeat 0 },
+        heads: [MAX_KEYS]usize { repeat NO_VERSION },
+        versions: [MAX_VERSIONS]Version { repeat blank },
+    }
+}
+
+// Return the lower-bound insertion point in the sorted key array.
+fn locate(state: ref State, key: u64) -> usize {
+    mut low: usize = 0
+    mut high = state.key_count
+    while low < high {
+        let middle = low + (high - low) / 2
+        if state.keys[middle] < key { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+fn has_key(state: ref State, key: u64) -> bool {
+    let at = locate(ref state, key)
+    return at < state.key_count and state.keys[at] == key
+}
+
+pub fn apply(state: mut State, changes: []Change) -> RowError!void {
+    if changes.len == 0 or changes.len > MAX_BATCH { fail RowError.BadBatch }
+    if state.sequence == int.max_value(u64) { fail RowError.SequenceLimit }
+    if changes.len > MAX_VERSIONS - state.used { fail RowError.VersionLimit }
+
+    mut new_keys: usize = 0
+    for i in 0..changes.len {
+        if changes[i].deleted and changes[i].value != 0 { fail RowError.InvalidDelete }
+        for j in 0..i {
+            if changes[i].key == changes[j].key { fail RowError.BadBatch }
+        }
+        if !has_key(ref state, changes[i].key) { new_keys += 1 }
+    }
+    if new_keys > MAX_KEYS - state.key_count { fail RowError.KeyLimit }
+
+    let next_sequence = state.sequence + 1
+    for change in changes {
+        let at = locate(ref state, change.key)
+        mut previous = NO_VERSION
+        if at < state.key_count and state.keys[at] == change.key {
+            previous = state.heads[at]
+        } else {
+            mut i = state.key_count
+            while i > at {
+                state.keys[i] = state.keys[i - 1]
+                state.heads[i] = state.heads[i - 1]
+                i -= 1
+            }
+            state.keys[at] = change.key
+            state.heads[at] = NO_VERSION
+            state.key_count += 1
+        }
+
+        let slot = state.used
+        state.versions[slot] = Version {
+            sequence: next_sequence,
+            value: change.value,
+            deleted: change.deleted,
+            previous: previous,
+        }
+        state.heads[at] = slot
+        state.used += 1
+    }
+    state.sequence = next_sequence
+}
+
+pub fn get(state: ref State, key: u64, at: u64) -> RowError!Lookup {
+    if at > state.sequence { fail RowError.FutureSnapshot }
+    let position = locate(ref state, key)
+    if position == state.key_count or state.keys[position] != key {
+        return Lookup { found: false, value: 0 }
+    }
+    mut version = state.heads[position]
+    while version != NO_VERSION {
+        let item = state.versions[version]
+        if item.sequence <= at {
+            if item.deleted { return Lookup { found: false, value: 0 } }
+            return Lookup { found: true, value: item.value }
+        }
+        version = item.previous
+    }
+    return Lookup { found: false, value: 0 }
+}
+
+fn apply_error(state: mut State, changes: []Change, expected: RowError) -> bool {
+    apply(mut state, changes) catch |why| { return why == expected }
+    return false
+}
+
+fn get_error(state: ref State, key: u64, at: u64, expected: RowError) -> bool {
+    get(ref state, key, at) catch |why| { return why == expected }
+    return false
+}
+
+test "atomic batch, sorted keys, and historical snapshots" {
+    mut state = empty()
+    let first = [3]Change {
+        Change { key: 90, value: 9, deleted: false },
+        Change { key: 3, value: 30, deleted: false },
+        Change { key: 40, value: 0, deleted: true },
+    }
+    try apply(mut state, first)
+    assert_equal(state.sequence, 1)
+    assert_equal(state.used, 3)
+    let found = try get(ref state, 90, 1)
+    assert(found.found)
+    assert_equal(found.value, 9)
+    assert(!(try get(ref state, 40, 1)).found)
+    let second = [2]Change {
+        Change { key: 90, value: 99, deleted: false },
+        Change { key: 3, value: 0, deleted: true },
+    }
+    try apply(mut state, second)
+    assert_equal(state.sequence, 2)
+    assert_equal((try get(ref state, 90, 1)).value, 9)
+    assert_equal((try get(ref state, 90, 2)).value, 99)
+    assert((try get(ref state, 3, 1)).found)
+    assert(!(try get(ref state, 3, 2)).found)
+    assert(get_error(ref state, 3, 3, RowError.FutureSnapshot))
+}
+
+test "invalid and duplicate changes preserve the entire state" {
+    mut state = empty()
+    let valid = [1]Change { Change { key: 5, value: 12, deleted: false } }
+    try apply(mut state, valid)
+    let before = state
+    let duplicate = [2]Change {
+        Change { key: 7, value: 1, deleted: false },
+        Change { key: 7, value: 2, deleted: false },
+    }
+    let invalid_delete = [1]Change { Change { key: 8, value: 1, deleted: true } }
+    assert(apply_error(mut state, duplicate, RowError.BadBatch))
+    assert(apply_error(mut state, invalid_delete, RowError.InvalidDelete))
+    assert(apply_error(mut state, [0]Change {}, RowError.BadBatch))
+    assert_equal(state.sequence, before.sequence)
+    assert_equal(state.used, before.used)
+    assert_equal((try get(ref state, 5, 1)).value, 12)
+    assert(!(try get(ref state, 7, 1)).found)
+}
+
+test "deleting absent keys consumes bounded versions and remains a tombstone" {
+    mut state = empty()
+    let deletion = [1]Change { Change { key: 123, value: 0, deleted: true } }
+    try apply(mut state, deletion)
+    assert_equal(state.used, 1)
+    assert_equal(state.sequence, 1)
+    assert(!(try get(ref state, 123, 1)).found)
+}
+
+test "arena limit rejects a whole batch before changing state" {
+    let blank = Change { key: 0, value: 0, deleted: false }
+    mut changes = [16]Change { repeat blank }
+    for i in 0..16 { changes[i] = Change { key: i as u64, value: i as u64, deleted: false } }
+    mut versions = empty()
+    for batch in 0..16 { try apply(mut versions, changes) }
+    assert_equal(versions.used, 256)
+    assert(apply_error(mut versions, changes[0..1], RowError.VersionLimit))
+    assert_equal(versions.used, 256)
+    assert_equal(versions.sequence, 16)
+    for i in 0..16 {
+        let found = try get(ref versions, i as u64, 16)
+        assert(found.found)
+        assert_equal(found.value, i as u64)
+    }
+
+}
+
+test "key limit rejects a whole batch before changing state" {
+    let blank = Change { key: 0, value: 0, deleted: false }
+    mut changes = [16]Change { repeat blank }
+    mut keys = empty()
+    for batch in 0..8 {
+        for i in 0..16 { changes[i] = Change { key: (batch * 16 + i) as u64, value: 7, deleted: false } }
+        try apply(mut keys, changes)
+    }
+    assert_equal(keys.used, 128)
+    let extra = [1]Change { Change { key: 1000, value: 1, deleted: false } }
+    assert(apply_error(mut keys, extra, RowError.KeyLimit))
+    assert_equal(keys.used, 128)
+    assert_equal(keys.sequence, 8)
+    for i in 0..128 {
+        assert_equal((try get(ref keys, i as u64, 8)).value, 7)
+    }
+    assert(!(try get(ref keys, 1000, 8)).found)
+}

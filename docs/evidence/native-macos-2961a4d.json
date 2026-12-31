@@ -1,0 +1,30 @@
+{
+  "ok": true,
+  "compiler": {
+    "commit": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+    "dirty": false
+  },
+  "engine": {
+    "commit": "2961a4da6d306000e999519b27cdd5d4eebbb63d",
+    "dirty": false
+  },
+  "host": {
+    "system": "Darwin",
+    "release": "24.6.0",
+    "machine": "x86_64",
+    "python": "3.14.0"
+  },
+  "checks": {
+    "storage": "append, retry and reopen verified",
+    "column_rows": [
+      1,
+      255,
+      256,
+      257
+    ],
+    "column_invalid": true,
+    "row_history": true,
+    "row_tombstone": true,
+    "row_rejected_corrupt": true
+  }
+}

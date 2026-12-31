@@ -173,6 +173,32 @@ class Loader(unittest.TestCase):
             path.write_bytes(original)
         self.load(third, 3)
 
+    def test_old_nonprojected_corruption(self):
+        first = [(256, 42)]
+        second = request(2, [(1, 3)])
+        third = request(3, [(2, 4)])
+        self.load(request(1, first), 1)
+        self.load(second, 2)
+        self.retry(second, 2)
+
+        # Flip a live value in column one, outside the key projection and
+        # on a rejected row. The length, header and zero padding stay valid.
+        first_id = struct.unpack_from("<Q", self.manifest.read_bytes(), 9 * 8)[0]
+        oldest = segment_path(self.root, first_id)
+        original = oldest.read_bytes()
+        damaged = bytearray(original)
+        damaged[80 + 256 * 8] ^= 1
+        oldest.write_bytes(damaged)
+        names = set(self.root.iterdir())
+        for operation, data in (("retry", second), ("append", third)):
+            with self.subTest(operation=operation):
+                self.load(data)
+                self.assertEqual(set(self.root.iterdir()), names)
+
+        oldest.write_bytes(original)
+        self.retry(second, 2)
+        self.load(third, 3)
+
     def test_exhausted_names(self):
         for segment in range(1, 513):
             segment_path(self.root, segment).write_bytes(b"orphan")

@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module dictionary
+import pax.{PAGE_ROWS}
+
+pub error CodecError {
+    BadRows = "expected one through 256 live rows",
+    BadOutput = "reserve one tag plus one word per row",
+    BadShape = "invalid payload size",
+    BadDictionary = "invalid dictionary encoding",
+    BadIndex = "invalid dictionary index",
+}
+
+fn find_value(values: []u64, len: usize, value: u64) -> usize {
+    for i in 0..len {
+        if values[i] == value { return i }
+    }
+    return len
+}
+
+export extern "C" fn cb_dict_encode(values: []u64, output: mut []u64) -> CodecError!usize {
+    if values.len == 0 or values.len > PAGE_ROWS { fail CodecError.BadRows }
+    if output.len < values.len + 1 { fail CodecError.BadOutput }
+
+    mut dictionary: [PAGE_ROWS]u64 = [PAGE_ROWS]u64 { repeat 0 }
+    mut indices: [PAGE_ROWS]usize = [PAGE_ROWS]usize { repeat 0 }
+    mut unique: usize = 0
+    for row in 0..values.len {
+        let found = find_value(dictionary[0..unique], unique, values[row])
+        if found == unique {
+            dictionary[unique] = values[row]
+            unique += 1
+        }
+        indices[row] = found
+    }
+
+    let packed_words = (values.len + 7) / 8
+    if unique + packed_words >= values.len {
+        output[0] = 0
+        for row in 0..values.len { output[row + 1] = values[row] }
+        return values.len + 1
+    }
+
+    output[0] = unique as u64
+    for i in 0..unique { output[i + 1] = dictionary[i] }
+    for word in 0..packed_words {
+        mut packed: u64 = 0
+        for byte in 0..8 {
+            let row = word * 8 + byte
+            if row < values.len {
+                packed |= (indices[row] as u64) << ((byte * 8) as u64)
+            }
+        }
+        output[unique + 1 + word] = packed
+    }
+    return unique + 1 + packed_words
+}
+
+fn validate_dictionary(encoded: []u64, rows: usize, unique: usize, packed_words: usize) -> CodecError!void {
+    if unique == 0 or unique > PAGE_ROWS { fail CodecError.BadDictionary }
+    if unique + packed_words >= rows { fail CodecError.BadDictionary }
+    if encoded.len != unique + 1 + packed_words { fail CodecError.BadShape }
+
+    for i in 0..unique {
+        for j in 0..i {
+            if encoded[i + 1] == encoded[j + 1] { fail CodecError.BadDictionary }
+        }
+    }
+
+    mut next_first: usize = 0
+    for row in 0..rows {
+        let packed = encoded[unique + 1 + row / 8]
+        let index = ((packed >> (((row % 8) * 8) as u64)) & 255) as usize
+        if index >= unique { fail CodecError.BadIndex }
+        if index > next_first { fail CodecError.BadDictionary }
+        if index == next_first {
+            next_first += 1
+        }
+    }
+    if next_first != unique { fail CodecError.BadDictionary }
+
+    let remainder = rows % 8
+    if remainder != 0 {
+        let last = encoded[encoded.len - 1]
+        let used_bits = remainder * 8
+        if (last >> (used_bits as u64)) != 0 { fail CodecError.BadIndex }
+    }
+}
+
+export extern "C" fn cb_dict_decode(encoded: []u64, output: mut []u64) -> CodecError!void {
+    if output.len == 0 or output.len > PAGE_ROWS { fail CodecError.BadRows }
+    if encoded.len == 0 { fail CodecError.BadShape }
+    if encoded[0] == 0 {
+        if encoded.len != output.len + 1 { fail CodecError.BadShape }
+        for row in 0..output.len { output[row] = encoded[row + 1] }
+        return
+    }
+    if encoded[0] > PAGE_ROWS as u64 { fail CodecError.BadDictionary }
+    let unique = encoded[0] as usize
+    let packed_words = (output.len + 7) / 8
+    try validate_dictionary(encoded, output.len, unique, packed_words)
+    for row in 0..output.len {
+        let packed = encoded[unique + 1 + row / 8]
+        let index = ((packed >> (((row % 8) * 8) as u64)) & 255) as usize
+        output[row] = encoded[index + 1]
+    }
+}
+
+test "dictionary order, packed bytes, and exact size" {
+    let values = [10]u64 { 8, 3, 8, 5, 3, 8, 5, 3, 8, 5 }
+    mut words = [11]u64 { repeat 77 }
+    let used = try cb_dict_encode(values, mut words)
+    assert_equal(used, 6)
+    assert_equal(words[0], 3)
+    assert_equal(words[1], 8)
+    assert_equal(words[2], 3)
+    assert_equal(words[3], 5)
+    assert_equal(words[4], 0x0102000102000100)
+    assert_equal(words[5], 0x0000000000000200)
+    assert_equal(words[6], 77)
+    mut restored = [10]u64 { repeat 0 }
+    try cb_dict_decode(words[0..used], mut restored)
+    for row in 0..values.len { assert_equal(restored[row], values[row]) }
+}
+
+test "plain fallback, one value, and 256 rows" {
+    mut words = [257]u64 { repeat 91 }
+    let single = [1]u64 { int.max_value(u64) }
+    assert_equal(try cb_dict_encode(single, mut words), 2)
+    assert_equal(words[0], 0)
+    assert_equal(words[1], int.max_value(u64))
+    mut restored_single = [1]u64 { repeat 0 }
+    try cb_dict_decode(words[0..2], mut restored_single)
+    assert_equal(restored_single[0], single[0])
+
+    mut repeated: [PAGE_ROWS]u64 = [PAGE_ROWS]u64 { repeat 42 }
+    assert_equal(try cb_dict_encode(repeated, mut words), 34)
+    assert_equal(words[0], 1)
+    mut restored = [PAGE_ROWS]u64 { repeat 0 }
+    try cb_dict_decode(words[0..34], mut restored)
+    for i in 0..PAGE_ROWS { assert_equal(restored[i], 42) }
+}
+
+test "plain decode is accepted when values would compress" {
+    let words = [5]u64 { 0, 4, 4, 4, 4 }
+    mut output = [4]u64 { repeat 0 }
+    try cb_dict_decode(words, mut output)
+    for value in output { assert_equal(value, 4) }
+}
+
+fn decode_error(words: []u64, output: mut []u64, expected: CodecError) -> bool {
+    cb_dict_decode(words, mut output) catch |why| { return why == expected }
+    return false
+}
+
+test "all malformed dictionaries leave destination unchanged" {
+    mut output = [9]u64 { repeat 88 }
+    let unused = [4]u64 { 2, 4, 5, 0x0000000000000000 }
+    let duplicate = [4]u64 { 2, 4, 4, 0x0000000000000000 }
+    let wrong_order = [4]u64 { 2, 4, 5, 0x0000000000000001 }
+    let bad_index = [4]u64 { 2, 4, 5, 0x0000000000000002 }
+    let bad_padding = [3]u64 { 1, 4, 0x0000000100000000 }
+    assert(decode_error(unused, mut output[0..8], CodecError.BadDictionary))
+    assert(decode_error(duplicate, mut output[0..8], CodecError.BadDictionary))
+    assert(decode_error(wrong_order, mut output[0..8], CodecError.BadDictionary))
+    assert(decode_error(bad_index, mut output[0..8], CodecError.BadIndex))
+    assert(decode_error(bad_padding, mut output[0..3], CodecError.BadIndex))
+    let non_saving = [4]u64 { 2, 4, 5, 0 }
+    assert(decode_error(non_saving, mut output[0..3], CodecError.BadDictionary))
+    for value in output { assert_equal(value, 88) }
+}

@@ -10,7 +10,7 @@ import encode.{EncodeError, transfer}
 import layout.{Manifest, Segment, MAX_SEGMENTS}
 import pax.{COLUMNS, CHUNK_ROWS}
 import publication.{PublishError, fresh, publish}
-import store.{StoreError, read_manifest, read_snapshot, segment_name}
+import store.{StoreError, read_manifest, segment_name, validate_segments}
 
 error LoadError {
     include EncodeError,
@@ -36,15 +36,15 @@ fn parse_request(header: []u8) -> LoadError!Request {
     return Request { width: width as usize, rows: rows as usize, batch_id: batch }
 }
 
-// The lock excludes replacement between metadata lookup and validation.
-// Project only the key so even maximal payload values cannot overflow a sum.
+// Keep the same descriptor list for validation, retry and publication.
+// Only a missing manifest can start a store. A missing segment is fatal.
 fn current(folder: ref host.DirectoryAccess, entries: mut []Segment, width: usize) -> LoadError!Manifest {
     let manifest = read_manifest(ref folder, mut entries) catch |why| {
         if why == StoreError.NotFound { return Manifest { width: width, count: 0 } }
         fail why
     }
     if manifest.width != width { fail LoadError.InvalidRequest }
-    let checked = try read_snapshot(ref folder, 0)
+    try validate_segments(ref folder, manifest.width, entries[0..manifest.count])
     return manifest
 }
 

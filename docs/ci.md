@@ -1,0 +1,108 @@
+# CrankBase CI
+
+[CrankBase CI](../.github/workflows/column.yml) identifies each run by
+PR number and title, integration branch, scheduled compiler check or
+manual benchmark profile. The run name also distinguishes the pinned
+compiler from upstream Crank. The summary records both exact revisions.
+
+## What each platform checks
+
+| Platform | When | Coverage |
+| --- | --- | --- |
+| Linux x64 | PR, integration, daily and manual | Required PR jobs `check` and `verify`. The chunk run checks four backends, sanitizers, persisted snapshots, WAL recovery, allocation failures and benchmarks. |
+| macOS | Daily and manual with `platforms` | Native Column scan, Row replay, file-backed append, exact retry and historical reads after reopening. |
+| Windows | Daily and manual with `platforms` | Native Column scan and Row replay. A valid write must fail without an acknowledgement or published files. |
+
+PRs share one concurrency group. Only the PR jobs use the protected
+check names. Pushes and manual runs have descriptive job names so
+their results cannot satisfy a PR check by accident. macOS and Windows queue
+independently so a runner delay on one platform leaves the other free
+to finish. A platform failure fails its run. Neither platform is a
+required PR check.
+
+The [native smoke](../benchmarks/platform_smoke.py) builds with the same
+engine and compiler revisions as Linux. It sends raw bytes through pipes,
+including CR, LF and Ctrl-Z as data. It compares all seven scan fields,
+checks a rejected request, verifies historical reads and deletions, and
+rejects a damaged log frame. Each platform records its actual machine
+architecture in a JSON artifact.
+
+The [pinned runtime](https://github.com/CristianNichifor/crank-lang/blob/6057e1315eb661cef838f783994c6f9b3f2bf5d3/runtime/c/c_files_runtime.h)
+cannot sync a directory on Windows. The Row writer requires that operation
+before publication. Revisit the refusal test when the runtime changes.
+Successful macOS reopen checks alone cannot establish power-loss safety.
+Require filesystem-specific fault tests before claiming either platform
+supports durable deployments.
+
+## Run and read a benchmark
+
+Use the Actions menu or dispatch from a branch containing this workflow.
+
+```bash
+gh workflow run column.yml --ref dev -f profile=chunk -f platforms=true
+gh workflow run column.yml --ref dev -f profile=chunk -f append_matrix=true
+gh workflow run column.yml --ref dev -f profile=full
+gh workflow run column.yml --ref dev -f profile=macos-intel
+```
+
+When Apple Silicon runners have no capacity, `macos-intel` runs only
+the native smoke checks on a [GitHub-hosted Intel Mac](https://github.com/actions/runner-images).
+This manual profile still resolves both revisions and checks licenses.
+It skips Linux and Windows, so it cannot produce a benchmark receipt or
+qualify an ARM64 build. The usual daily and PR checks are unchanged.
+
+The daily run resolves both development branches once. A manual run
+uses the pinned compiler unless `upstream=true`. The scheduled trigger
+takes effect when this workflow reaches the default branch.
+
+Read the run summary for [generated scan throughput](streaming.md),
+peer medians, persisted append costs and [Row latency](row.md#latency-receipt). Keep the raw
+Linux artifact for reproduction. Compare repeated observations on
+matched machines, compiler revisions and data. A change in the timing
+on a shared runner alone does not fail CI. The RSS threshold is reported
+separately from the one-page heap control.
+
+To validate and regenerate the summary after downloading and extracting
+one Linux artifact, run `python3 benchmarks/summary.py DIRECTORY` on
+the directory containing `evidence.json`. The two scale profiles omit
+peer rounds and persisted Row measurements. The optional append matrix
+requires the chunk profile. Artifacts expire after 14 days.
+
+
+## Scorecard and regression baseline
+
+Use the chunk run to compare the paths below. The scale profiles exercise
+only the generated scan and its timed counterpart.
+
+| Question | Measurement | Correctness check |
+| --- | --- | --- |
+| Where does CPU work go? | Whole-process GB/s, generation ms and scan-only GB/s | Both executables match seven oracle fields. |
+| How much memory is needed? | Peak RSS and explicit heap limit | The one-byte-under control must fail. |
+| What does persistence cost? | Load, reopen and checksum after append and retry | The second manifest and file lengths stay unchanged on retry. |
+| How much does one row cost? | Net file growth per payload byte, padding and filesystem output counters | Check segment lengths and reopen results against the model. |
+| How long do writes take? | Row write, read and exact retry p50/p95/p99 | Keep fresh-process samples separate from future long-lived sessions. |
+| What survived faults? | Count of injected Column and Row recovery cases | The fault harness must pass before publication of the summary. |
+
+The [unaltered smoke receipt](evidence/appends-3cedf98.json) from
+[run 52986228459](https://github.com/CristianNichifor/crankbase/actions/runs/52986228459)
+is the fixed-page baseline. Adding one 12,000-byte row grew the file set
+by 3,072,112 bytes (256.009×), including 3,060,000 padding bytes. That
+run recorded 6,016 filesystem output units for append and zero for retry.
+OS counters depend on the host. File growth excludes temporary writes
+and metadata I/O. Reads use fresh processes after file verification has
+warmed the cache. Avoid interpreting them as cold-device latency.
+
+Run `python3 benchmarks/summary.py --ci DIRECTORY` to require the current
+receipt set. Historical runs without separate timings still render with
+the default command.
+
+## Native smoke observations
+
+The [Intel Mac run](https://github.com/CristianNichifor/crankbase/actions/runs/52990297038)
+[verified](evidence/native-macos-2961a4d.json) append, exact retry and
+reopen on x86-64. The [Windows job](https://github.com/CristianNichifor/crankbase/actions/runs/52988047637/job/164063468400)
+[verified](evidence/native-windows-24101bd.json) safe refusal before
+publication on AMD64. Both ran the boundary scans and in-memory replay.
+The JSON files preserve the fields with consistent indentation and LF
+endings. GitHub canceled the ARM64 Mac jobs before assigning a runner.
+The two successful x86-64 jobs provide no Apple Silicon result.

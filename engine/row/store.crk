@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module store
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import index.{Change, State, RowError, apply}
+import frame.{FrameError, decode, hash_bytes}
+import manifest.{Head, ManifestError, decode_head}
+
+pub const LOG_BYTES: usize = 20480
+
+pub error StoreError {
+    include fs.Error,
+    include path.Error,
+    include FrameError,
+    include ManifestError,
+    include RowError,
+    BadManifestSize,
+    BadCommittedRange,
+    BadFrameOrder,
+}
+
+// Pin the opened manifest. The writer never changes a committed prefix.
+pub fn read_head(folder: ref host.DirectoryAccess) -> StoreError!Head {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "ROW.MANIFEST")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    mut data = [48]u8 { repeat 0 }
+    if try fs.size(ref file) != data.len as u64 { fail StoreError.BadManifestSize }
+    try fs.read_exact(mut file, mut data)
+    return try decode_head(data)
+}
+
+pub type Recovered { last: u64, matched: bool }
+
+// Rebuild into a private, initially empty index. A failure invalidates
+// the entire invocation. Never expose a partial result to the caller.
+pub fn recover(folder: ref host.DirectoryAccess, head: Head, bytes: mut []u8, state: mut State, retry: []u8) -> StoreError!Recovered {
+    if head.end > LOG_BYTES or head.end > bytes.len { fail StoreError.BadCommittedRange }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "ROW.WAL")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    if try fs.size(ref file) < head.end as u64 { fail StoreError.BadCommittedRange }
+    if head.end != 0 { try fs.read_exact(mut file, mut bytes[0..head.end]) }
+    if hash_bytes(bytes[0..head.end]) != head.log_hash { fail StoreError.BadCommittedRange }
+    mut at: usize = 0
+    mut last: u64 = 0
+    mut matched = false
+    let blank = Change { key: 0, value: 0, deleted: false }
+    mut changes = [16]Change { repeat blank }
+    while at < head.end {
+        if head.end - at < 80 { fail StoreError.BadCommittedRange }
+        let length = try binary.read_u64(bytes, at + 16, binary.Endian.Little)
+        if length < 80 or length > 440 or length > (head.end - at) as u64 {
+            fail StoreError.BadCommittedRange
+        }
+        let end = at + length as usize
+        let header = try decode(bytes[at..end], mut changes)
+        if header.sequence != state.sequence + 1 or header.batch_id <= last {
+            fail StoreError.BadFrameOrder
+        }
+        try apply(mut state, changes[0..header.count])
+        if bytes[at..end] == retry { matched = true }
+        last = header.batch_id
+        at = end
+    }
+    if state.sequence != head.sequence { fail StoreError.BadCommittedRange }
+    return Recovered { last: last, matched: matched }
+}

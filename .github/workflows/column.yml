@@ -1,16 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Column
+name: CrankBase CI
+run-name: >-
+  ${{ format('{0} · {1}{2}{3}',
+      github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.event.pull_request.title)
+      || github.event_name == 'schedule' && 'Daily compatibility · dev'
+      || github.event_name == 'push' && format('Integration · {0}', github.ref_name)
+      || inputs.profile == 'macos-intel' && format('Native smoke · Intel Mac · {0}', github.ref_name)
+      || format('Benchmark · {0} · {1}', inputs.profile, github.ref_name),
+      (github.event_name == 'schedule' || inputs.upstream) && 'Crank dev' || 'pinned Crank',
+      inputs.append_matrix && ' · append matrix' || '',
+      inputs.platforms && ' · native platforms' || '') }}
 on:
   pull_request:
+  schedule:
+    - cron: "23 4 * * *"
   push:
     branches: [main, dev]
   workflow_dispatch:
     inputs:
       profile:
-        description: Native scan size (full processes 100 million rows)
+        description: Run a generated scan or an Intel Mac smoke test alone
         type: choice
-        options: [chunk, full]
+        options: [chunk, full, scale-sim, macos-intel]
         default: chunk
+      append_matrix:
+        description: Run three rounds of persisted append measurements on the chunk profile
+        type: boolean
+        default: false
+      platforms:
+        description: Include native macOS and Windows smoke tests
+        type: boolean
+        default: false
+      upstream:
+        description: Qualify the current crank-lang dev revision without changing the pin
+        type: boolean
+        default: false
 
 # One shared PR slot across branches. Push and manual runs have separate groups.
 concurrency:
@@ -21,17 +45,47 @@ permissions:
   contents: read
 
 jobs:
+  # Preserve protected PR contexts. Other events get descriptive job names
+  # so a manual benchmark cannot substitute for Linux PR verification.
   check:
+    name: ${{ github.event_name == 'pull_request' && 'check' || 'Licenses and revisions' }}
+    outputs:
+      engine: ${{ steps.resolve.outputs.engine }}
+      compiler: ${{ steps.resolve.outputs.compiler }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out CrankBase for license checks
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event_name == 'schedule' && 'refs/heads/dev' || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - run: python3 tools/check_licenses.py
+      - name: Check license boundaries
+        run: python3 tools/check_licenses.py
+      - name: Validate benchmark options
+        if: inputs.append_matrix && inputs.profile != 'chunk'
+        run: |
+          echo "::error::Select chunk for the persisted append matrix."
+          exit 1
+      - name: Resolve immutable revisions
+        id: resolve
+        env:
+          UPSTREAM: ${{ github.event_name == 'schedule' || inputs.upstream == true }}
+          PIN: 6057e1315eb661cef838f783994c6f9b3f2bf5d3
+        run: |
+          set -euo pipefail
+          engine=$(git rev-parse HEAD)
+          compiler=$PIN
+          if [[ "$UPSTREAM" == true ]]; then
+            compiler=$(git ls-remote --exit-code https://github.com/CristianNichifor/crank-lang.git refs/heads/dev | cut -f1)
+          fi
+          [[ "$compiler" =~ ^[0-9a-f]{40}$ ]]
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
+          echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
+          echo "CrankBase $engine · compiler $compiler · default pin $PIN" >> "$GITHUB_STEP_SUMMARY"
   verify:
+    if: github.event_name != 'workflow_dispatch' || inputs.profile != 'macos-intel'
+    name: ${{ github.event_name == 'pull_request' && 'verify' || format('Linux · engine tests and {0} benchmarks', inputs.profile || 'chunk') }}
     needs: check
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -40,16 +94,18 @@ jobs:
         shell: bash
     env:
       PYTHONDONTWRITEBYTECODE: '1'
-      ENGINE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
-      COMPILER_REV: 6057e1315eb661cef838f783994c6f9b3f2bf5d3
+      ENGINE_REV: ${{ needs.check.outputs.engine }}
+      COMPILER_REV: ${{ needs.check.outputs.compiler }}
       PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chunk' }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out the tested engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           path: crankbase
           ref: ${{ env.ENGINE_REV }}
           persist-credentials: false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out the matching Crank compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: CristianNichifor/crank-lang
           path: crank-lang
@@ -61,10 +117,12 @@ jobs:
           git -C ../crank-lang log -1 --format=%H
           test "$(git rev-parse HEAD)" = "$ENGINE_REV"
           test "$(git -C ../crank-lang rev-parse HEAD)" = "$COMPILER_REV"
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.14.0'
-      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+      - name: Select Node.js for Wasm tests
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
         with:
           node-version: '24.11.1'
           package-manager-cache: false
@@ -87,9 +145,46 @@ jobs:
           done
           python3 -m unittest discover -s benchmarks
           python3 tools/check_zone_borrows.py ../crank-lang/crank
+      - name: Replay bounded Row batches and check historical reads
+        if: env.PROFILE == 'chunk'
+        run: |
+          for file in engine/row/*.crk; do
+            ../crank-lang/crank fmt --check "$file"
+            ../crank-lang/crank check "$file"
+            if grep -q '^test ' "$file"; then
+              ../crank-lang/crank test "$file" --backend all --steps 50000000
+            fi
+          done
+          out="$RUNNER_TEMP/row"
+          ../crank-lang/crank build engine/row/main.crk --target native --release --memory-limit 1MiB -o "$out"
+          wc -c "$out/program"
+          python3 benchmarks/test_row.py "$out/program"
+      - name: Recover Row writes across faults and pinned readers
+        if: env.PROFILE == 'chunk'
+        run: |
+          out="$RUNNER_TEMP/row-store"
+          for entry in writer reader; do
+            for limit in 1MiB 16KiB; do
+              ../crank-lang/crank build "engine/row/$entry.crk" --target native --release \
+                --memory-limit "$limit" -o "$out/$entry-$limit"
+            done
+          done
+          writer="$out/writer-1MiB/program"
+          reader="$out/reader-1MiB/program"
+          python3 benchmarks/test_row_store.py "$writer" "$reader"
+          python3 benchmarks/test_row_oom.py "$writer" "$out/writer-16KiB/program" "$reader" "$out/reader-16KiB/program"
+          clang -std=gnu11 -O1 "$out/writer-1MiB/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
+          python3 benchmarks/test_row_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
+          python3 benchmarks/test_row_schedule.py "$out/faults" "$reader" > "$out/schedule.json"
+          python3 -m json.tool "$out/schedule.json" > /dev/null
+      - name: Row · measure fresh-process write, read and retry latency
+        if: env.PROFILE == 'chunk'
+        run: |
+          python3 benchmarks/row.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile sample > "$RUNNER_TEMP/row-store/latency.json"
       - name: Build freestanding exports and record object sizes
         run: |
-          for entry in freestanding pack rle; do
+          for entry in freestanding pack rle tail dictionary bitpack; do
             src="engine/column/$entry.crk"
             out="$RUNNER_TEMP/$entry"
             ../crank-lang/crank build "$src" --profile freestanding --target native --release -o "$out"
@@ -117,11 +212,13 @@ jobs:
           "$out/stages" > "$out/stages.csv"
           test "$(wc -l < "$out/stages.csv")" -eq 13
       - name: Reopen immutable snapshots and reject corrupt files
+        if: env.PROFILE == 'chunk'
         run: |
           out="$RUNNER_TEMP/reader"
           ../crank-lang/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out"
           python3 benchmarks/test_store.py "$out/program"
       - name: Publish batches and exercise crash recovery
+        if: env.PROFILE == 'chunk'
         run: |
           out="$RUNNER_TEMP/loader"
           reader="$RUNNER_TEMP/reader/program"
@@ -142,6 +239,24 @@ jobs:
           clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/rle.c "$out/module.so" -o "$out/trial"
           "$out/trial" > "$out/decode.csv"
           test "$(wc -l < "$out/decode.csv")" -eq 61
+      - name: Verify dictionary and packed columns against independent models
+        run: |
+          for codec in dictionary bitpack; do
+            out="$RUNNER_TEMP/$codec"
+            python3 "benchmarks/test_$codec.py" "$out" > "$out/sizes.json"
+            python3 -m json.tool "$out/sizes.json" > /dev/null
+          done
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$RUNNER_TEMP" benchmarks/codecs.c \
+            "$RUNNER_TEMP"/{rle,dictionary,bitpack}/module.so -o "$RUNNER_TEMP/codecs"
+          "$RUNNER_TEMP/codecs" > "$RUNNER_TEMP/codecs.csv"
+          test "$(wc -l < "$RUNNER_TEMP/codecs.csv")" -eq 193
+      - name: Check compact page tails and measure both conversions
+        run: |
+          out="$RUNNER_TEMP/tail"
+          python3 benchmarks/test_tail.py "$out" > "$out/lengths.json"
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/tail.c "$out/module.so" -o "$out/trial"
+          "$out/trial" > "$out/conversions.csv"
+          test "$(wc -l < "$out/conversions.csv")" -eq 85
       - name: Sanitize the hosted scan across a page boundary
         run: |
           out="$RUNNER_TEMP/sanitize"
@@ -151,26 +266,107 @@ jobs:
           printf '257\n' | "$out/scan" > "$out/actual"
           PYTHONPATH=benchmarks python3 -c 'import oracle, sys; sys.stdout.buffer.write(oracle.expected(257))' > "$out/expected"
           diff -u "$out/expected" "$out/actual"
-      - name: Verify release executable against the row model
+      - name: Check out the public CrankScope C and Rust sources
+        if: env.PROFILE == 'chunk'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: CristianNichifor/crank-lang
+          ref: 4c2ab07d8df92d5a29aba873db8167ba6960bb0c
+          path: peers
+          sparse-checkout: benchmarks/crankdb
+          persist-credentials: false
+      - name: Column · verify generated scan and record throughput
         run: |
-          python3 benchmarks/column.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" > "$RUNNER_TEMP/evidence.json"
+          peers=()
+          if [[ "$PROFILE" == chunk ]]; then peers=(--peers "$GITHUB_WORKSPACE/peers"); fi
+          python3 benchmarks/column.py --timed --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" "${peers[@]}" > "$RUNNER_TEMP/evidence.json"
           python3 -m json.tool "$RUNNER_TEMP/evidence.json"
       - name: Replay the persisted Column MVP across a logical chunk
+        if: env.PROFILE == 'chunk'
         run: |
           python3 benchmarks/mvp.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile chunk > "$RUNNER_TEMP/mvp.json"
           python3 -m json.tool "$RUNNER_TEMP/mvp.json"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - name: Verify the physical cost of append and retry
+        if: env.PROFILE == 'chunk'
+        env:
+          APPENDS: ${{ github.event_name == 'workflow_dispatch' && inputs.append_matrix && 'matrix' || 'smoke' }}
+        run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
+      - name: Validate benchmark receipts and publish the run summary
+        run: python3 benchmarks/summary.py --ci "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive Linux measurements and recovery traces
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ github.run_attempt }}
+          name: crankbase-linux-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
             ${{ runner.temp }}/mvp.json
+            ${{ runner.temp }}/appends.json
             ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/loader/recovery.txt
+            ${{ runner.temp }}/row-store/recovery.txt
+            ${{ runner.temp }}/row-store/schedule.json
+            ${{ runner.temp }}/row-store/latency.json
             ${{ runner.temp }}/vector/host.txt
             ${{ runner.temp }}/vector/disassembly.txt
             ${{ runner.temp }}/vector/samples.csv
             ${{ runner.temp }}/rle/sizes.json
             ${{ runner.temp }}/rle/decode.csv
+            ${{ runner.temp }}/dictionary/sizes.json
+            ${{ runner.temp }}/bitpack/sizes.json
+            ${{ runner.temp }}/codecs.csv
+            ${{ runner.temp }}/tail/lengths.json
+            ${{ runner.temp }}/tail/conversions.csv
+          if-no-files-found: error
+          retention-days: 14
+
+  native-smoke:
+    needs: check
+    if: github.event_name == 'schedule' || inputs.platforms || inputs.profile == 'macos-intel'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.profile == 'macos-intel' && '["macos-15-intel"]' || '["macos-latest","windows-latest"]') }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Check out the tested engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crankbase
+          ref: ${{ needs.check.outputs.engine }}
+          persist-credentials: false
+      - name: Check out the matching Crank compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crank-lang
+          ref: ${{ needs.check.outputs.compiler }}
+          repository: CristianNichifor/crank-lang
+          persist-credentials: false
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.14.0'
+      - name: Select preinstalled Windows LLVM
+        if: runner.os == 'Windows'
+        run: echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+      - name: Check Column scans and Row replay
+        working-directory: crankbase
+        run: |
+          clang --version
+          python benchmarks/platform_smoke.py --compiler ../crank-lang > ../native.json
+          python -m json.tool ../native.json
+      - name: Archive native platform result
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-${{ runner.os }}-${{ runner.arch }}-${{ needs.check.outputs.engine }}-${{ github.run_attempt }}
+          path: native.json
           if-no-files-found: error
           retention-days: 14
