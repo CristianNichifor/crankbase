@@ -128,3 +128,11 @@ result fields. Missing, stale or damaged indexes cause failure.
 **Integrity scope matters.** Unselected payload corruption can go undetected
 by this path. Use the default reader for full verification. CRCs detect
 accidental damage and offer no authentication.
+
+The Linux [index recovery sweep](../benchmarks/test_index_crashes.py)
+uses two segments and injects 34 interruptions and I/O faults around
+writes, syncs and renames. The strict reader must still open the snapshot.
+Each final index must be absent or byte-identical to the independent
+model. The selective reader must succeed exactly when both are present.
+A retry must leave two complete indexes. Process kills leave the OS
+cache intact, so these checks do not simulate device power loss.

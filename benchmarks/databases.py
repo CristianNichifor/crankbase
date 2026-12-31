@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -15,7 +16,7 @@ import tempfile
 
 from mvp import FULL, PROFILES, ROOT, build, host, measure, projected, revision
 from oracle import COLUMNS, expected
-from projection_reads import index_and_check
+from projection_reads import index_and_check, validate_reads
 from trials import orders
 
 ENGINES = ("CrankBase", "DuckDB", "ClickHouse")
@@ -124,7 +125,31 @@ def benchmark(args, work):
     return data
 
 
+def validate(data):
+    rows = PROFILES[data["profile"]] + 1
+    if (data["rows"], data["columns"], data["logical_bytes"]) != (rows, COLUMNS, rows * COLUMNS * 8):
+        raise ValueError("inconsistent table dimensions")
+    indexed = "projection_io" in data
+    if indexed:
+        validate_reads(rows, data["projection_io"], data["samples"])
+    for op, answer in (("checksum", expected(rows)), ("projection", projected(rows, LAST))):
+        extra = indexed and op == "projection"
+        variants = (*ENGINES, SELECTIVE) if extra else ENGINES
+        schedule = orders(variants) if extra else itertools.permutations(variants)
+        sequence = [(i, name) for i, order in enumerate([variants, *schedule]) for name in order]
+        samples = [s for s in data["samples"] if s["stage"] == op]
+        if [(s["round"], s["engine"]) for s in samples] != sequence:
+            raise ValueError(f"incomplete or reordered {op} comparison")
+        for sample in samples:
+            result = answer if sample["engine"] in ("CrankBase", SELECTIVE) else sql_answer(answer, op)
+            if sample["stdout"].encode() != result:
+                raise ValueError(f"{op} result differs from oracle")
+            if any(type(sample[k]) is not int or sample[k] <= 0 for k in ("elapsed_ns", "peak_rss_kib")):
+                raise ValueError("invalid time or peak RSS")
+
+
 def render(data):
+    validate(data)
     io = data.get("projection_io")
     rounds = "six checksum and eight projection rounds" if io else "six rounds"
     lines = ["## Persisted reads · one logical CPU", "",
@@ -136,13 +161,13 @@ def render(data):
              "Footprints and verification work differ by engine. OS cache state is uncontrolled.", "",
              "| Query | Engine | Median ms | Median RSS KiB | Logical GB/s |",
              "| --- | --- | ---: | ---: | ---: |"]
+    medians = {}
     for query in ("checksum", "projection"):
         extra = io and query == "projection"
         for engine in ((*ENGINES, SELECTIVE) if extra else ENGINES):
             samples = [s for s in data["samples"] if s["stage"] == query and s["engine"] == engine and s["round"]]
-            if [s["round"] for s in samples] != list(range(1, 9 if extra else 7)):
-                raise ValueError("incomplete database comparison")
             ns = statistics.median(s["elapsed_ns"] for s in samples)
+            medians[query, engine] = ns
             rss = statistics.median(s["peak_rss_kib"] for s in samples)
             rate = f"{data['logical_bytes']/ns:.3f}" if query == "checksum" else "—"
             lines.append(f"| {query} | {engine} | {ns/1e6:.3f} | {rss:,.0f} | {rate} |")
@@ -153,13 +178,20 @@ def render(data):
                   + " · ".join(f"{name} {data['file_bytes_after_load'][name]:,} B" for name in ENGINES)])
     if io:
         strict, selected = io["reader"], io["selective"]
+        saved = medians["projection", "CrankBase"] - medians["projection", SELECTIVE]
+        if saved > 0:
+            reads = math.ceil(io["index_ns"] / saved)
+            crossover = (f"Estimated queries to recover the build cost on an unchanged snapshot "
+                         f"at these medians = {reads:,}.")
+        else:
+            crossover = "At these medians the build cost cannot be recovered by repeating this query."
         lines.extend(["", "### CrankBase projection verification", "",
                       f"Strict verification read {strict['bytes']:,} bytes in {strict['calls']:,} calls. "
                       f"Selective verification read {selected['bytes']:,} bytes in {selected['calls']:,} calls. "
                       "Counts cover regular-file reads in separate instrumented processes, including metadata. "
                       "The selective path verifies only the key and requested column.", "",
                       f"Index preparation took {io['index_ns']/1e6:.3f} ms and added {io['index_bytes']:,} bytes. "
-                      "That one-time cost is excluded from query latency."])
+                      "Query latency excludes this build. " + crossover])
     return "\n".join(lines)
 
 
@@ -171,5 +203,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         result = benchmark(args, Path(temp))
+    report = render(result)
     args.receipt.write_text(json.dumps(result, indent=2) + "\n")
-    print(render(result))
+    print(report)

@@ -243,6 +243,10 @@ jobs:
             ../crank-lang/crank build "engine/column/$entry.crk" --target native --release --memory-limit 4MiB -o "$RUNNER_TEMP/$entry"
           done
           python3 benchmarks/test_selective.py "$RUNNER_TEMP/indexer/program" "$RUNNER_TEMP/selective/program" "$RUNNER_TEMP/reader/program"
+          out="$RUNNER_TEMP/indexer"
+          clang -std=gnu11 -O1 "$out/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
+          python3 benchmarks/test_index_crashes.py "$out/faults" "$RUNNER_TEMP/selective/program" "$RUNNER_TEMP/reader/program" | tee "$out/recovery.txt"
       - name: Publish batches and exercise crash recovery
         if: env.PROFILE == 'chunk'
         run: |
@@ -352,6 +356,7 @@ jobs:
             ${{ runner.temp }}/mvp.json
             ${{ runner.temp }}/appends.json
             ${{ runner.temp }}/query/stages.csv
+            ${{ runner.temp }}/indexer/recovery.txt
             ${{ runner.temp }}/loader/recovery.txt
             ${{ runner.temp }}/row-store/recovery.txt
             ${{ runner.temp }}/row-store/schedule.json

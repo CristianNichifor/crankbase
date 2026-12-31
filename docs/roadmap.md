@@ -42,9 +42,12 @@ Linux MVP gate. The four batches merged through [M1](https://github.com/Cristian
 [M2](https://github.com/CristianNichifor/crankbase/pull/8),
 [M3](https://github.com/CristianNichifor/crankbase/pull/9) and
 [M4](https://github.com/CristianNichifor/crankbase/pull/10).
-The next benchmark should vary batch size and the number of segments
-independently. Measure padding and snapshot revalidation before choosing
-how to optimize either. Preserve the crash and retry checks across changes.
+The [append matrix](scorecard.md) varies tail size and segment count.
+The [indexed projection trial](database-comparison.md#indexed-projection-trial)
+measures the cost of checking only the columns used by a query.
+Next, measure index construction during ingestion against the standalone
+rebuild. Preserve the interrupted publication checks and keep the manifest
+authoritative and preserve strict verification for complete snapshots.
 
 Each row is an independently testable PR batch. Work can be prepared
 in parallel. Integrate in order, one CI PR at a time.

@@ -217,3 +217,22 @@ put a torn WAL write exactly at a frame boundary. Only the prior or
 complete next group may be visible on restart. A fresh retry must leave
 one copy of each frame. The sweep simulates system call failures and
 process termination. Storage-device power loss remains untested.
+
+### Hosted acknowledgement sample
+
+[Run 52999280929](https://github.com/CristianNichifor/crankbase/actions/runs/52999280929)
+used CrankBase `b64397b`, Crank `6057e13` and an Intel Xeon 6975P-C.
+The [fresh writer](evidence/row-b64397b/latency.json) took 0.982 ms
+at p50 and 1.097 ms at p95 across 128 writes including process start
+and exit. The [sessions](evidence/row-b64397b/session.json) committed
+identical bytes. Each row below covers 128 frames in one process.
+
+| Frames per request | First ack ms | Warm samples | Warm p50 ms | Warm p95 ms | Frames per second of new-request time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.199 | 127 | 0.326 | 0.348 | 2,927 |
+| 4 | 1.262 | 31 | 0.337 | 0.425 | 10,454 |
+| 16 | 1.235 | 7 | 0.324 | 0.415 | 34,921 |
+
+The [fault log](evidence/row-b64397b/session-recovery.txt) records
+25 interruptions of the second group. These key/value frames exercise
+the bounded writer. A 1,500-column tail needs a separate representation.

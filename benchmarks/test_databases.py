@@ -56,3 +56,27 @@ class DatabaseTests(unittest.TestCase):
         report = render(data)
         for value in ("521.218", "804.221", "2594.649", "464.068", "52.190", "508.372"):
             self.assertIn(value, report)
+
+    def test_indexed_receipt(self):
+        import json
+        from pathlib import Path
+        from databases import render
+
+        path = Path(__file__).resolve().parents[1] / "docs/evidence/databases-ea0ac0a.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(data["rows"], 65_537)
+        report = render(data)
+        for text in ("789,504,296 bytes", "1,065,104 bytes", "12,136 bytes", "CrankBase selective"):
+            self.assertIn(text, report)
+        # Revalidate the warm-up too, even though its duration is excluded.
+        warmup = next(s for s in data["samples"] if s["stage"] == "projection" and not s["round"])
+        for obj, key, value in ((warmup, "stdout", ""), (warmup, "round", 1),
+                                (warmup, "elapsed_ns", 0), (warmup, "peak_rss_kib", -1),
+                                (data["projection_io"], "index_ns", 1),
+                                (data["projection_io"]["selective"], "bytes", 1)):
+            with self.subTest(key=key):
+                original = obj[key]
+                obj[key] = value
+                with self.assertRaises(ValueError):
+                    render(data)
+                obj[key] = original

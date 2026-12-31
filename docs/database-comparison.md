@@ -86,3 +86,33 @@ This comparison covers two operations and one runner. The 1.509 GB/s
 CrankBase checksum result includes reading the persisted snapshot.
 The generated-page rates in the [scorecard](scorecard.md) cannot be
 substituted into this table.
+
+## Indexed projection trial
+
+[Run 53000270116](https://github.com/CristianNichifor/crankbase/actions/runs/53000270116)
+compared the two CrankBase paths on the same files using one logical CPU
+on an AMD EPYC 9V74. The [receipt](evidence/databases-ea0ac0a.json)
+records CrankBase `ea0ac0a`, Crank `6057e13`, DuckDB 2.0.1 and ClickHouse
+local 26.8.82.12. All warm-ups and timed answers matched the independent
+model. The table shows median latency and median process peak RSS.
+
+| Path | Checksum ms | Projection ms | Projection RSS KiB |
+| --- | ---: | ---: | ---: |
+| CrankBase strict | 565.779 | 439.014 | 4,522 |
+| CrankBase selective | — | 9.840 | 1,902 |
+| DuckDB | 809.114 | 53.132 | 45,908 |
+| ClickHouse local | 2,685.176 | 498.712 | 256,652 |
+
+**The tradeoff is verification coverage.** The strict reader checked
+all payload bytes. The selective reader verified only the key and last
+column along with their metadata. It could miss unrelated damage.
+Regular-file reads fell from 789,504,296 bytes in 192,756 calls to
+1,065,104 bytes in 520 calls, including both indexes. This measures
+bytes returned to the process. Physical disk traffic remains unknown.
+
+The two indexes added 12,136 bytes. Preparing them took 4,669.904 ms,
+including a full validation pass. Dividing by the median saving of
+429.174 ms gives an estimated break-even point of 11 queries against
+the same snapshot. The current indexer rebuilds every segment after
+an append. For occasional queries, the strict reader avoids preparation.
+This estimate assumes the observed cache and timing conditions persist.

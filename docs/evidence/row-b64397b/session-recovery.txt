@@ -1,0 +1,1 @@
+session groups=2 first_events=DFDWFRDDWFWFRDD second_events=WFWFRDD second_fault_cases=25
