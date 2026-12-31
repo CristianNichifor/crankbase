@@ -22,6 +22,7 @@ CHECKS = {
     "append": "Column append, retry and crash recovery",
     "ingest": "Indexed append across index and manifest publication",
     "column_session": "Streaming Column writer recovery across batches",
+    "server": "Loopback projection, pinned metadata and peer isolation",
     "simd": "Vector builds and hosted scan",
     "rle": "Run-length encoding and decoding",
     "codecs": "Dictionary and bit packing against independent models",

@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:binary"
+import "core:dir"
+import "core:host"
+import "core:path"
+import "core:server"
+import crc_wide.{TABLE_WORDS, init}
+import layout.{MAX_SEGMENTS, Manifest, Segment}
+import pax.{COLUMNS}
+import projection.{open_snapshot, project}
+import query.{Summary}
+import store.{StoreError}
+
+const CLIENTS: usize = 8
+const REPLY: usize = 48
+
+// A peer has at most one projection in progress. Once received == 2,
+// the reply must drain before any more bytes leave the socket buffer.
+type Client {
+    peer: server.Peer
+    request: [2]u8
+    received: usize
+    reply: [REPLY]u8
+    sent: usize
+}
+
+fn blank(peer: server.Peer) -> Client {
+    return Client { peer, request: [2]u8 { 0, 0 }, received: 0, reply: [REPLY]u8 { repeat 0 }, sent: 0 }
+}
+
+fn encode(result: Summary, reply: mut []u8) -> StoreError!void {
+    let words = [6]u64 {
+        result.rows as u64, result.selected as u64, result.total,
+        result.key_reads, result.value_reads, result.skipped,
+    }
+    for i in 0..words.len {
+        let end = try binary.write_u64(mut reply, 8 * i, words[i], binary.Endian.Little)
+    }
+}
+
+fn answer(folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32, client: mut Client) -> StoreError!void {
+    let column = try binary.read_u16(client.request, 0, binary.Endian.Little)
+    if column as usize >= manifest.width { fail StoreError.BadColumn }
+    let result = try project(ref folder, manifest, entries, checks, column as usize, table)
+    try encode(result, mut client.reply)
+}
+
+// One bounded turn per ready peer. A fragmented request keeps its original
+// deadline. Unread pipelined requests stay queued until this reply is sent.
+fn step(door: mut server.Server, event: server.Event, client: mut Client, clock: time.Clock, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32) -> server.Error!void {
+    if event.expired { fail server.Error.Lost }
+    if client.received < 2 {
+        let n = try server.read(mut door, event.peer, mut client.request[client.received..])
+        if n == 0 { fail server.Error.Lost }
+        client.received += n
+        if client.received < 2 { return }
+        answer(ref folder, manifest, entries, checks, table, mut client) catch { fail server.Error.Lost }
+        server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
+    }
+    client.sent += try server.write(mut door, event.peer, client.reply[client.sent..])
+    if client.sent < REPLY {
+        server.watch(mut door, event.peer, false, true)
+        return
+    }
+    client.received = 0
+    client.sent = 0
+    server.watch(mut door, event.peer, true, false)
+    server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
+}
+
+fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32) -> server.Error!void {
+    mut table = [TABLE_WORDS]u32 { repeat 0 }
+    init(mut table)
+    let none = server.nobody()
+    let idle = blank(none.peer)
+    mut clients = [CLIENTS]Client { repeat idle }
+    mut events = [CLIENTS]server.Event { repeat none }
+    mut stopping = false
+    while !stopping or server.count(door) > 0 {
+        let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
+        for event in events[0..turn.count] {
+            let at = server.place(event.peer)
+            step(mut door, event, mut clients[at], clock, ref folder, manifest, entries, checks, table) catch |why| {
+                if why == server.Error.NotReady { continue }
+                server.drop(mut door, event.peer)
+                clients[at] = blank(none.peer)
+                continue
+            }
+            if stopping and clients[at].received < 2 {
+                server.drop(mut door, event.peer)
+                clients[at] = blank(none.peer)
+            }
+        }
+        // On shutdown, only pending replies may make progress.
+        if turn.stopping and !stopping {
+            stopping = true
+            server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
+            for client in clients {
+                if client.received < 2 and server.place(client.peer) < CLIENTS {
+                    server.drop(mut door, client.peer)
+                }
+            }
+        }
+        if turn.incoming and !stopping {
+            for i in 0..CLIENTS {
+                let peer = server.accept(mut door) catch |why| {
+                    if why == server.Error.NotReady or why == server.Error.Full or why == server.Error.Stopping { break }
+                    fail why
+                }
+                clients[server.place(peer)] = blank(peer)
+                server.watch(mut door, peer, true, false)
+                server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+            }
+        }
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let store = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    let folder = dir.read_only(ref store) catch {
+        dir.discard(move store)
+        return 1
+    }
+    dir.discard(move store)
+    defer dir.discard(move folder)
+
+    let empty = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX_SEGMENTS]Segment { repeat empty }
+    mut checks = buffer.fill(mut heap, MAX_SEGMENTS * COLUMNS, 0 as u32) catch { return 1 }
+    let manifest = open_snapshot(ref folder, mut entries, mut checks) catch { return 1 }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > CLIENTS { return 2 }
+    serve(mut door, clock, ref folder, manifest, entries, checks) catch { return 3 }
+    return 0
+}

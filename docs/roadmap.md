@@ -32,7 +32,8 @@ python3 benchmarks/mvp.py --compiler ../crank-column --profile smoke > /tmp/colu
 ```
 
 See the [end-to-end benchmark](mvp.md) for results and measurement scope.
-SQL, a network server, concurrent writes, general
+The [read-only loopback experiment](storage.md#pinned-projection-server)
+serves a pinned generation. SQL, network writes, concurrent writes, general
 schemas and stable file compatibility are outside this MVP.
 
 ## Delivery sequence

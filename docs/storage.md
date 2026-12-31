@@ -193,3 +193,32 @@ A payload modified outside the protocol during a session can escape detection
 until a strict read or writer restart. Use the single-request loader when
 every append must revalidate all payloads. Both paths use the same encoder,
 lock, atomic publication and sync order. Never remove a live writer's lock.
+
+## Pinned projection server
+
+The experimental [server](../engine/column/server.crk) uses Crank's
+`core:server`. Put an indexed snapshot under `$ROOT/store`. Run on
+a trusted local machine with the pinned compiler. The example grants
+only a loopback listener and access to the parent directory.
+
+```bash
+../crank-lang/crank-stream --listen 127.0.0.1:0 --accept-from 127.0.0.0/8 \
+  --max-connections 4 --clock --files "$ROOT" engine/column/server.crk
+```
+
+Use the assigned port printed by the launcher. Each request is a
+little-endian u16 column number. Each successful reply is six
+little-endian u64 values in order — rows, qualifying rows, sum, key
+reads, value reads and skipped cells. The server closes the peer on
+invalid input, overflow or verification failure. It retains partial inputs
+and unsent replies, allows at most eight clients and processes projections
+synchronously. One slow query can delay other clients. This local test
+interface has no authentication or transport encryption.
+
+The process pins a manifest and caches its column CRCs at startup. It
+reserves up to 256 × 1,500 × 4 bytes for the CRCs and 8 KiB for the
+slicing-by-eight table. New clients see the same pinned snapshot.
+Restart to pick up appends. Keep all referenced segments immutable and
+available until shutdown. Each query reopens the segment files and
+checks lengths, headers and the full stripes it reads. Unselected
+payload corruption requires a strict read. The server caches no row data.

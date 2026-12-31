@@ -244,6 +244,10 @@ jobs:
           clang -std=gnu11 -O1 "$out/session/module.c" benchmarks/faults.c \
             -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/session-faults"
           python3 benchmarks/test_colsession_crashes.py "$out/session-faults" "$selective" "$reader" | tee "$out/column-session.txt"
+      - name: Column · verify loopback projections and pinned snapshots
+        id: server
+        run: |
+          python3 benchmarks/test_server.py ../crank-lang "$RUNNER_TEMP/loader/program" "$RUNNER_TEMP/selective/program"
       - name: Hybrid · verify bounded tails, full-page export and crash recovery
         id: hybrid
         run: |

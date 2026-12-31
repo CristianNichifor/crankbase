@@ -7,7 +7,7 @@ of a wide table matter.
 **Status** · Experimental Column and Row writer sessions plus a bounded Hybrid tail on Linux. Load a batch, reopen a
 snapshot and verify its projected sums. The file format is experimental.
 
-[Benchmark scorecard](docs/scorecard.md) · [Indexed projections](docs/database-comparison.md#indexed-projection-trial) · [Persisted benchmark](docs/mvp.md) · [Streaming receipts](docs/streaming.md) · [Storage and recovery](docs/storage.md)
+[Benchmark scorecard](docs/scorecard.md) · [Indexed projections](docs/database-comparison.md#indexed-projection-trial) · [Local server](docs/storage.md#pinned-projection-server) · [Persisted benchmark](docs/mvp.md) · [Streaming receipts](docs/streaming.md) · [Storage and recovery](docs/storage.md)
 
 ## One kernel, three native profiles
 
