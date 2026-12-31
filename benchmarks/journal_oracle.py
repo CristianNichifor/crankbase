@@ -15,25 +15,27 @@ STRIDE = 256
 PEERS = 64
 
 
-def pax(samples):
+def pax(samples, *, base=0, generation=1):
     """Return file hashes and the segment word checksum for manifest replay."""
     count = len(samples)
-    if not 0 < count <= 65536:
+    if not 0 < count <= 65536 or base < 0 or base % PEERS or generation < 1:
         raise ValueError("invalid checkpoint size")
     # Arrival slot determines the row. The acknowledgement gives its location
     # in the checkpoint, including versions subsequently overwritten.
     slots = [None] * count
     for slot, sample in enumerate(samples):
         seq = sample["sequence"]
+        if type(seq) is int:
+            seq -= base
         if type(seq) is not int or not 1 <= seq <= count or slots[seq - 1] is not None:
             raise ValueError("invalid checkpoint sequence")
         slots[seq - 1] = slot
 
-    header = (0x31534243, 1, 1, 1, 1, 0, WIDTH, count, 1, count)
+    header = (0x31534243, 1, 1, 1, 1, 0, WIDTH, base + count, generation, count)
     digest = sha256(pack(header))
     state = checksum(header)
     checks = [0] * WIDTH
-    versions = [0] * PEERS
+    versions = [base // PEERS] * PEERS
     pages = (count + STRIDE - 1) // STRIDE
     for offset in range(0, count, STRIDE):
         keys = []
@@ -41,7 +43,7 @@ def pax(samples):
         for slot in slots[offset:offset + STRIDE]:
             key = slot % PEERS
             versions[key] += 1
-            if versions[key] != slot // PEERS + 1:
+            if versions[key] != (base + slot) // PEERS + 1:
                 raise ValueError("invalid checkpoint version order")
             keys.append(key)
             values.append(versions[key])
@@ -57,10 +59,10 @@ def pax(samples):
             state = checksum(words, state)
             checks[column] = crc32(data, checks[column])
 
-    body = pack((0x31584343, 1, WIDTH, count, 1, count, state, pages))
+    body = pack((0x31584343, 1, WIDTH, base + count, generation, count, state, pages))
     body += struct.pack(f"<{WIDTH}I", *checks)
     index = body + struct.pack("<I", crc32(body))
-    return {SEGMENT: digest.hexdigest(), INDEX: sha256(index).hexdigest()}, state
+    return {f"s{generation:016x}": digest.hexdigest(), f"c{generation:016x}": sha256(index).hexdigest()}, state
 
 
 def expected(samples):

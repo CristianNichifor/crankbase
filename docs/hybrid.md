@@ -204,3 +204,60 @@ that order. Check both exit codes for each pipeline. Split exports require
 a published checkpoint and the tail command requires a nonempty successor.
 The commands acquire the exclusive lock separately. Keep the store
 unchanged between them. Overwritten rows are retained in the history.
+
+## Online CBJ2 generations
+
+Use a separate empty `store/` for this experiment. Run each executable
+from its parent directory. The online format has a different recovery
+root from the default bounded writer. There is no migration between them.
+
+| Entry point | Behavior |
+| --- | --- |
+| [online](../engine/hybrid/online.crk) | Serve up to 64 CBU1 peers and switch journals every 65,536 versions. |
+| [export_generation](../engine/hybrid/export_generation.crk) | Publish the oldest sealed generation without a manifest and try to reclaim eligible journals. |
+| [pinned_current](../engine/hybrid/pinned_current.crk) | Hold a sealed snapshot and emit the latest assigned CBU1 record per present key. |
+
+The journal named `j` plus a 16-digit hexadecimal generation number
+becomes immutable at the boundary. The writer syncs the last group,
+creates and syncs an empty successor, syncs its directory entry, then
+replaces and syncs `ACTIVE`. A group crossing the boundary splits into
+two writes. Replies wait for both. The global LSN and latest retry records
+survive the switch. On startup the writer validates all referenced
+generations and syncs the recovered active prefix. A full parent with an
+empty successor can finish an interrupted switch. A successor beside a
+partial parent prevents startup. Missing complete groups at the end of
+the active file remain undetectable without an independent watermark.
+
+The writer performs the switch synchronously. An external supervisor can
+run the exporter on another CPU while the writer continues. The exporter
+prints the generation it published, or zero when caught up. Invoke it
+until it prints zero and again after long readers finish. Its work grows
+with retained history because it checks prior generations. It holds a
+single exporter lock and leaves the active journal alone.
+
+### Publication and reader lifetime
+
+`ACTIVE` stores a version, span, active generation, and 16 slots each for
+sealed journal lengths and digests. The digest covers group headers and
+footers, including the CBJ2 checksums. A generation manifest (`m`) binds
+the corresponding seal to the immutable CBS1 segment (`s`) and indexed
+CCX1 sidecar (`c`). Each name ends in the same generation number. Publishing
+a manifest never rewrites the writer's active pointer.
+
+The reader creates one of 64 exclusive pin files before opening `ACTIVE`.
+It captures the backing file choice for each sealed generation, prints
+the sealed high LSN and waits for one ASCII `R` byte on stdin. The line
+announces the boundary only. Check the exit status before accepting any
+output. Active updates are excluded. The writer also pins during restart.
+
+After durable manifest publication the exporter checks every pin slot.
+Any pin defers all journal reclamation. This conservative process-wide
+protocol can retain more disk space than per-generation counts. A killed
+process may leave a pin or lock behind. Confirm the owner has exited
+before removing the stale marker. Immutable PAX generations stay on disk.
+
+There are 16 journal slots, with at most 15 sealed generations. A full
+sixteenth journal remains active and accepts exact latest retries. New
+versions receive the capacity response. The sealed reader therefore
+cannot see the terminal active span. This bounded experiment does not
+replace the default writer or provide a live view of unsealed updates.

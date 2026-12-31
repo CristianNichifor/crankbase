@@ -27,6 +27,8 @@ import sustained
 import stalls
 import journal_load
 import rotation_load
+import paired_latency
+import generation_load
 from mvp import ROOT, PROFILES, host, revision
 from resident import serve
 from session import verify_store
@@ -39,7 +41,7 @@ from writers import validate_context, row_store, FRAMES
 
 LIMITS = {name: "1MiB" for name in ("rowserver", "rowreader", "session", "rowgate")}
 LIMITS.update({name: "4MiB" for name in ("server", "reader")})
-LIMITS.update({name: "8MiB" for name in ("stall", "journal_server", "rotate", "journal_current", "journal_sealed", "journal_tail", "updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
+LIMITS.update({name: "8MiB" for name in ("stall", "socket_trace", "online", "export_generation", "pinned_current", "journal_server", "rotate", "journal_current", "journal_sealed", "journal_tail", "updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
                                          "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe", "deferred",
                                          "sliced", "blocked", "paced", "nagle", "nodelay",
                                          "digest_trial", "journal_trial", "recover", "policy",
@@ -182,7 +184,7 @@ def render(data, profile):
             and hashes["loader"] != hashes["sliced"], "archive variants reused a binary")
     require(len({hashes[key] for key in ("updates", "nagle", "nodelay")}) == 3,
             "TCP controls reused a binary")
-    require(len({hashes[key] for key in ("updates", "stall", "journal_server")}) == 3,
+    require(len({hashes[key] for key in ("updates", "stall", "journal_server", "socket_trace", "online")}) == 5,
             "writer, stall and journal binaries must differ")
     require(hashes["journal_trial"] != hashes["journal64_trial"] and hashes["recover"] != hashes["recover64"],
             "journal versions reused a binary")
@@ -197,6 +199,8 @@ def render(data, profile):
     return "\n\n".join(["## Service and recovery trials",
         f"{isolation} Shared host scheduling and storage can affect every result. Targets are descriptive. "
         "Nearest-rank p99.9 equals the maximum below 1,000 observations.",
+        paired_latency.render(data["paired_latency"], profile, cpus),
+        generation_load.render(data["generations"], profile, cpus),
         journal_load.render(data["journal_load"], profile, cpus),
         rotation_load.render(data["rotation"], data["journal_load"]["endurance"]),
         "The following sustained baseline, stall trace, timing, batch and cadence experiments use the "
@@ -245,6 +249,8 @@ def measure(compiler, bins, profile):
             result["rotation"] = rotation_load.collect(work, compiler, bins, result["journal_load"]["endurance"])
         for name, fn, args in (
             ("timing", commit_timing.collect, (compiler, bins, profile)),
+            ("paired_latency", paired_latency.collect, (compiler, bins, profile)),
+            ("generations", generation_load.collect, (compiler, bins, profile, plan)),
             ("stall", stalls.collect, (compiler, bins, profile)),
             ("caps", caps.collect, (compiler, bins, profile)),
             ("cadence", cadence.collect, (compiler, bins, profile)),

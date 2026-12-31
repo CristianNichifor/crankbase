@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module pins
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+
+// Each process claims a distinct marker *before* selecting its generation
+// files. A reclaimer checks these names *after* publishing the replacement.
+// Thus an older reader is visible until it finishes, and a reader arriving
+// after the check can only select the replacement. Pins are conservative
+// across all generations. A crash can delay reclamation but never enable it.
+const SLOTS: usize = 64
+pub error PinError { include fs.Error, include path.Error, PinsFull }
+
+fn marker(slot: usize) -> [6]u8 {
+    return [6]u8 { 'P', 'I', 'N', '.', '0' + (slot / 10) as u8, '0' + (slot % 10) as u8 }
+}
+
+pub fn pin_name(name: []u8) -> bool {
+    if name.len != 6 or name[0..4] != "PIN." { return false }
+    if name[4] < '0' or name[4] > '6' or name[5] < '0' or name[5] > '9' { return false }
+    return name[4] < '6' or name[5] < '4'
+}
+
+pub fn acquire_pin(folder: ref host.DirectoryAccess) -> PinError!usize {
+    mut heap = system_allocator()
+    for slot in 0..SLOTS {
+        let name = try path.parse(mut heap, marker(slot))
+        file_lock.acquire(ref folder, ref name) catch |why| {
+            if why == fs.Error.AlreadyExists { continue }
+            fail why
+        }
+        return slot
+    }
+    fail PinError.PinsFull
+}
+
+// Only the process which acquired a slot releases it, exactly once.
+// A stale marker requires confirmation of process death before removal.
+pub fn release_pin(folder: ref host.DirectoryAccess, slot: usize) {
+    if slot >= SLOTS { return }
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, marker(slot)) catch return
+    file_lock.discard(ref folder, ref name)
+}
+
+pub fn pinned(folder: ref host.DirectoryAccess) -> PinError!bool {
+    mut heap = system_allocator()
+    // Probe fixed names instead of relying on a consistent directory
+    // enumeration while other processes acquire and release slots.
+    for slot in 0..SLOTS {
+        let name = try path.parse(mut heap, marker(slot))
+        let file = dir.open_read(ref folder, ref name) catch |why| {
+            if why == fs.Error.NotFound { continue }
+            fail why
+        }
+        fs.discard(move file)
+        return true
+    }
+    return false
+}
+
+test "pin markers have exactly 64 canonical names" {
+    for slot in 0..SLOTS {
+        let bytes = marker(slot)
+        assert(pin_name(bytes))
+        assert_equal((bytes[4] - '0') as usize * 10 + (bytes[5] - '0') as usize, slot)
+    }
+    assert(!pin_name("PIN.64"))
+    assert(!pin_name("PIN.0"))
+    assert(!pin_name("PIN.0:"))
+    assert(!pin_name("PIN./0"))
+    assert(!pin_name("PIN.000"))
+}

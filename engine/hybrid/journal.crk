@@ -24,6 +24,7 @@ pub const FOOTER64: usize = 20
 pub const FRAME: usize = 12020
 pub const GROUP: usize = 64
 pub const LIMIT: usize = 65536
+pub const MAX_GENERATIONS: usize = 16
 const KEYS: usize = 64
 
 pub error JournalError {
@@ -69,7 +70,7 @@ fn bounded(first: u64, rows: u64) -> bool {
 }
 
 fn bounded_after(base: usize, first: u64, rows: u64) -> bool {
-    return base <= LIMIT and first > base as u64 and bounded(first - base as u64, rows)
+    return base <= (MAX_GENERATIONS - 1) * LIMIT and first > base as u64 and bounded(first - base as u64, rows)
 }
 
 // The writer supplies assigned records and owns per-key version ordering.
@@ -212,7 +213,8 @@ test "group spans fit the bounded history without overflowing" {
     assert(!bounded_after(LIMIT, 65536, 1))
     assert(!bounded_after(LIMIT, 131072, 2))
     assert(!bounded_after(LIMIT, 131073, 1))
-    assert(!bounded_after(LIMIT + 1, 65538, 1))
+    assert(bounded_after(15 * LIMIT, 1048576, 1))
+    assert(!bounded_after(16 * LIMIT, 1048577, 1))
     assert(!bounded_after(LIMIT, 0, 1))
     assert(!bounded(int.max_value(u64), 1))
 }

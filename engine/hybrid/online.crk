@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Repeated bounded CBJ2 cutovers. Only the empty successor, its directory
+// entry and ACTIVE publication run synchronously on the foreground thread.
+// The exporter and pinned readers run in separate processes.
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "core:server"
+import generations.{GenError, Head, MAX, SPAN, active, file_name, replay_log, replay_sealed, switch_to}
+import journal.{CBJ2, HEADER, FOOTER64, LIMIT, seal_after}
+import layout.{SEED, hash_from}
+import pins.{PinError, acquire_pin, pin_name, release_pin}
+import transport.{REQUEST, CLIENTS, LONG, Failure, Reply, Writer, run}
+import versions.{KEYS, GROUP, VersionError, Versions, from_generation, journal_high, mark_synced, stage_bounded, valid_update}
+
+error OpenError { include VersionError, include GenError, include PinError, include Failure }
+
+type Online {
+    head: Head
+    state: Versions
+    latest: Buffer(u8)
+    group: Buffer(u8)
+    end: u64
+    ancestry: u64
+    clock: time.Clock
+    durations: [MAX]i64
+}
+
+fn write_group(file: mut host.FileAccess, end: u64, data: []u8) -> OpenError!void {
+    if try fs.size(ref file) != end { fail OpenError.BadHistory }
+    if data.len != 0 { try fs.write(mut file, data) }
+    try fs.sync(mut file)
+}
+
+fn append(folder: ref host.DirectoryAccess, gen: usize, end: u64, data: []u8) -> OpenError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name('j', gen))
+    mut file = try dir.append(ref folder, ref name)
+    let written = write_group(mut file, end, data)
+    let closed = fs.close(move file)
+    try written
+    try closed
+}
+
+fn cutover(writer: mut Online, folder: ref host.DirectoryAccess) -> OpenError!void {
+    if writer.state.rows != writer.head.gen * SPAN or writer.head.gen == MAX { return }
+    let started = time.now(writer.clock)
+    let slot = writer.head.gen - 1
+    writer.head.sizes[slot] = writer.end
+    writer.head.seals[slot] = writer.ancestry
+    writer.head.gen += 1
+    try switch_to(ref folder, ref writer.head)
+    writer.end = 0
+    writer.ancestry = SEED
+    writer.durations[slot] = time.as_nanos(time.now(writer.clock) - started)
+}
+
+fn commit(writer: mut Online, folder: ref host.DirectoryAccess) -> OpenError!void {
+    let high = journal_high(ref writer.state)
+    let count = writer.state.rows - high
+    if count == 0 { return }
+    let size = HEADER + count * REQUEST + FOOTER64
+    let base = (writer.head.gen - 1) * SPAN
+    try seal_after(CBJ2, mut writer.group[0..size], base, (high + 1) as u64, count)
+    try append(ref folder, writer.head.gen, writer.end, writer.group[0..size])
+    writer.end += size as u64
+    writer.ancestry = hash_from(writer.ancestry, writer.group[0..HEADER])
+    writer.ancestry = hash_from(writer.ancestry, writer.group[size - FOOTER64..size])
+    try mark_synced(mut writer.state)
+    try cutover(mut writer, ref folder)
+}
+
+impl Writer for Online {
+    fn reply_size(self: ref Online, request: []u8) -> usize {
+        if valid_update(request) { return LONG }
+        return 0
+    }
+
+    fn submit(self: mut Online, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
+        let sequence = stage_bounded(mut self.state, mut self.latest, mut self.group[HEADER..HEADER + GROUP * REQUEST], request, MAX * SPAN) catch fail Failure.Storage
+        if sequence == (MAX * SPAN + 1) as u64 { return Reply { accepted: true, sequence: 0 } }
+        // Split a readiness turn at a generation boundary. All responses,
+        // including exact retries, remain withheld until the final publish.
+        if self.state.rows == self.head.gen * SPAN {
+            commit(mut self, ref folder) catch fail Failure.Storage
+        }
+        return Reply { accepted: sequence > 0, sequence }
+    }
+
+    fn publish(self: mut Online, folder: ref host.DirectoryAccess) -> Failure!u64 {
+        commit(mut self, ref folder) catch fail Failure.Storage
+        return self.state.rows as u64
+    }
+}
+
+fn reserved(name: []u8) -> bool {
+    if name == "VERSIONS.WRITER" or name == "GENERATION.EXPORT" or pin_name(name) { return true }
+    // A kill during dir.replace_file can leave an unused temporary file.
+    return name.len == 19 and name[0..7] == ".crank-" and name[15..19] == ".tmp"
+}
+
+fn open_head(folder: ref host.DirectoryAccess) -> OpenError!Head {
+    let head = active(ref folder) catch |why| {
+        if why != GenError.NotFound { fail why }
+        let initial = Head { gen: 1, sizes: [MAX]u64 { repeat 0 }, seals: [MAX]u64 { repeat 0 } }
+        try inspect(ref folder, ref initial, true)
+        try switch_to(ref folder, ref initial)
+        return initial
+    }
+    try inspect(ref folder, ref head, false)
+    return head
+}
+
+fn inspect(folder: ref host.DirectoryAccess, head: ref Head, fresh: bool) -> OpenError!void {
+    mut heap = system_allocator()
+    let entries = try dir.entries(ref folder, mut heap)
+    for i in 0..dir.count(entries) {
+        let name = dir.name(entries, i)
+        if dir.kind(entries, i) != dir.Kind.File { fail OpenError.BadGeneration }
+        if reserved(name) or name == "ACTIVE" { continue }
+        mut allowed = false
+        for g in 1..head.gen + 1 {
+            if name == file_name('j', g) { allowed = true }
+            if g < head.gen and (name == file_name('s', g) or name == file_name('c', g) or name == file_name('m', g)) {
+                allowed = true
+            }
+        }
+        if !fresh and head.gen < MAX and name == file_name('j', head.gen + 1) { allowed = true }
+        if !allowed { fail OpenError.BadGeneration }
+    }
+}
+
+fn require_absent(folder: ref host.DirectoryAccess, gen: usize) -> OpenError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name('j', gen))
+    let file = dir.open_read(ref folder, ref name) catch |why| {
+        if why == fs.Error.NotFound { return }
+        fail why
+    }
+    fs.discard(move file)
+    fail OpenError.BadGeneration
+}
+
+fn reopen(folder: ref host.DirectoryAccess, clock: time.Clock) -> OpenError!Online {
+    let slot = try acquire_pin(ref folder)
+    defer release_pin(ref folder, slot)
+    let head = try open_head(ref folder)
+    mut heap = system_allocator()
+    mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
+    mut versions = [KEYS]u64 { repeat 0 }
+    try replay_sealed(ref folder, ref head, head.gen - 1, mut versions, mut latest)
+    let prefix = try replay_log(ref folder, head.gen, mut versions, mut latest)
+    // A cutover can leave an empty successor beside a *full* parent.
+    // Beside a partial parent it would imply a lost active suffix.
+    if head.gen < MAX and prefix.rows < head.gen * SPAN {
+        try require_absent(ref folder, head.gen + 1)
+    }
+    // An unacknowledged but complete last group may have survived a crash.
+    // Re-sync it and the active name before serving any retry.
+    try append(ref folder, head.gen, prefix.valid_bytes, "")
+    try dir.sync(ref folder)
+    let state = try from_generation(prefix.rows, (head.gen - 1) * SPAN, versions)
+    let group = try buffer.fill(mut heap, HEADER + REQUEST * GROUP + FOOTER64, 0 as u8)
+    mut writer = Online { head, state, latest: move latest, group: move group, end: prefix.valid_bytes, ancestry: prefix.ancestry, clock, durations: [MAX]i64 { repeat 0 } }
+    try cutover(mut writer, ref folder)
+    return move writer
+}
+
+fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+    mut heap = system_allocator()
+    let lock = try path.parse(mut heap, "VERSIONS.WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    mut writer = try reopen(ref folder, clock)
+    try run(Online, CLIENTS, mut writer, mut door, clock, ref folder)
+    for i in 0..MAX {
+        if writer.durations[i] > 0 {
+            print((i + 1) * SPAN)
+            print(writer.durations[i])
+        }
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if SPAN == 0 or SPAN > LIMIT or server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
+    serve(mut door, clock, ref folder) catch { return 3 }
+    return 0
+}

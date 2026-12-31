@@ -12,7 +12,7 @@ import "core:host"
 import "core:path"
 import "core:binary"
 import layout.{SEED, hash_from}
-import journal.{Prefix, JournalError, CBJ2, HEADER, FOOTER64, GROUP, FRAME, LIMIT, group_rows, verify}
+import journal.{Prefix, JournalError, CBJ2, HEADER, FOOTER64, GROUP, FRAME, LIMIT, count_after, verify}
 
 pub error PaxError { include JournalError, include encode.EncodeError, include storage.StoreError, BadCheckpoint }
 
@@ -20,32 +20,32 @@ const WIDTH: usize = pax.COLUMNS
 const LANES: usize = pax.PAGE_ROWS
 const KEYS: usize = 64
 
-// A single immutable CBS1 segment represents a bounded history starting
-// at LSN 1. Its batch ID is the final LSN and row order encodes sequence.
+// The segment's batch ID is the final global LSN. Within a generation
+// row order encodes sequence, starting at prior + 1.
 // The first two columns retain key and version, even for overwritten rows.
-fn entry(rows: usize) -> column_layout.Segment {
-    return column_layout.Segment { batch_id: rows as u64, segment_id: 1, rows, checksum: 0 }
+fn entry(id: usize, prior: usize, rows: usize) -> column_layout.Segment {
+    return column_layout.Segment { batch_id: (prior + rows) as u64, segment_id: id as u64, rows, checksum: 0 }
 }
 
-fn convert(source: mut host.FileAccess, dest: mut host.FileAccess, prefix: Prefix, checks: mut []u32) -> PaxError!u64 {
+fn convert(source: mut host.FileAccess, dest: mut host.FileAccess, prefix: Prefix, segment: column_layout.Segment, versions: mut []u64, checks: mut []u32) -> PaxError!u64 {
     mut heap = system_allocator()
-    let rows = prefix.rows
+    let rows = segment.rows
+    let prior = segment.batch_id as usize - rows
     mut groups: usize = 0
     mut ancestry = SEED
     mut frame = try buffer.fill(mut heap, HEADER + GROUP * FRAME + FOOTER64, 0 as u8)
     mut page = try buffer.fill(mut heap, WIDTH * LANES, 0 as u64)
-    mut versions = [KEYS]u64 { repeat 0 }
     mut empty = [1]u8 { 0 }
     mut table = [crc_wide.TABLE_WORDS]u32 { repeat 0 }
     crc_wide.init(mut table)
     mut header = [column_layout.HEADER_BYTES]u8 { repeat 0 }
-    mut hash = try encode.make_header(mut header, WIDTH, entry(rows))
+    mut hash = try encode.make_header(mut header, WIDTH, segment)
     try fs.write(mut dest, header)
     mut done: usize = 0
     while done < rows {
         try fs.read_exact(mut source, mut frame[0..HEADER])
-        let first = done as u64 + 1
-        let count = try group_rows(CBJ2, frame[0..HEADER], first)
+        let first = (prior + done) as u64 + 1
+        let count = try count_after(CBJ2, frame[0..HEADER], prior, first)
         if count > rows - done { fail PaxError.BadCheckpoint }
         let size = HEADER + count * FRAME + FOOTER64
         try fs.read_exact(mut source, mut frame[HEADER..size])
@@ -77,18 +77,27 @@ fn convert(source: mut host.FileAccess, dest: mut host.FileAccess, prefix: Prefi
 // Caller holds VERSIONS.WRITER and publishes ancestry only after success.
 // Any failed file is unpublished and must be handled under the same lock.
 pub fn build(folder: ref host.DirectoryAccess, prefix: Prefix) -> PaxError!u64 {
-    let rows = prefix.rows
-    if rows == 0 or rows > LIMIT or prefix.trailing_bytes != 0 { fail PaxError.BadCheckpoint }
+    mut versions = [KEYS]u64 { repeat 0 }
+    return try build_segment(ref folder, "JOURNAL", 1, 0, prefix, mut versions)
+}
+
+// prefix.rows is the absolute high LSN. The caller supplies the version
+// counters immediately before this segment. On failure discard counters.
+pub fn build_segment(folder: ref host.DirectoryAccess, journal: []u8, id: usize, prior: usize, prefix: Prefix, versions: mut []u64) -> PaxError!u64 {
+    if id == 0 or versions.len != KEYS or prefix.rows <= prior or prefix.rows - prior > LIMIT or prefix.trailing_bytes != 0 {
+        fail PaxError.BadCheckpoint
+    }
     mut heap = system_allocator()
-    let journal_name = try path.parse(mut heap, "JOURNAL")
+    let journal_name = try path.parse(mut heap, journal)
     mut source = try dir.open_read(ref folder, ref journal_name)
     defer fs.discard(move source)
     if try fs.size(ref source) != prefix.valid_bytes { fail PaxError.BadCheckpoint }
-    let name = try path.parse(mut heap, "s0000000000000001")
+    mut label = storage.segment_name(id as u64)
+    let name = try path.parse(mut heap, label)
     mut dest = try dir.create_new(ref folder, ref name)
     mut checks = [WIDTH]u32 { repeat 0 }
-    mut segment = entry(rows)
-    let result = convert(mut source, mut dest, prefix, mut checks)
+    mut segment = entry(id, prior, prefix.rows - prior)
+    let result = convert(mut source, mut dest, prefix, segment, mut versions, mut checks)
     let synced = fs.sync(mut dest)
     let closed = fs.close(move dest)
     segment.checksum = try result
@@ -96,7 +105,8 @@ pub fn build(folder: ref host.DirectoryAccess, prefix: Prefix) -> PaxError!u64 {
     try closed
     mut data = [stripes.MAX_BYTES]u8 { repeat 0 }
     let size = try stripes.encode_checks(segment, WIDTH, checks, mut data)
-    let sidecar = try path.parse(mut heap, "c0000000000000001")
+    label[0] = 'c'
+    let sidecar = try path.parse(mut heap, label)
     mut index = try dir.create_new(ref folder, ref sidecar)
     let written = fs.write(mut index, data[0..size])
     let durable = fs.sync(mut index)
@@ -120,19 +130,26 @@ fn start_record(latest: mut []u8, slot: usize, sequence: usize) -> PaxError!void
 // overwrites earlier ones in every stripe, including the sequence header.
 // Caller discards all output on any failure or ancestry hash mismatch.
 pub fn restore_pax(folder: ref host.DirectoryAccess, rows: usize, versions: mut []u64, latest: mut []u8) -> PaxError!u64 {
-    if rows == 0 or rows > LIMIT or versions.len != KEYS or latest.len != KEYS * FRAME {
+    if versions.len != KEYS { fail PaxError.BadCheckpoint }
+    for i in 0..KEYS { versions[i] = 0 }
+    return try restore_segment(ref folder, 1, 0, rows, mut versions, mut latest)
+}
+
+// Fold the next immutable segment into an existing latest-key snapshot.
+pub fn restore_segment(folder: ref host.DirectoryAccess, id: usize, prior: usize, rows: usize, versions: mut []u64, latest: mut []u8) -> PaxError!u64 {
+    if id == 0 or rows == 0 or rows > LIMIT or prior > int.max_value(usize) - rows or versions.len != KEYS or latest.len != KEYS * FRAME {
         fail PaxError.BadCheckpoint
     }
-    for i in 0..KEYS { versions[i] = 0 }
     mut heap = system_allocator()
-    let name = try path.parse(mut heap, "s0000000000000001")
+    let label = storage.segment_name(id as u64)
+    let name = try path.parse(mut heap, label)
     mut file = try dir.open_read(ref folder, ref name)
     defer fs.discard(move file)
     let pages = (rows + LANES - 1) / LANES
     if try fs.size(ref file) != (column_layout.HEADER_BYTES + pages * WIDTH * LANES * 8) as u64 {
         fail PaxError.BadCheckpoint
     }
-    mut segment = entry(rows)
+    mut segment = entry(id, prior, rows)
     mut header = [column_layout.HEADER_BYTES]u8 { repeat 0 }
     try fs.read_exact(mut file, mut header)
     mut hash = try column_layout.check_header(header, WIDTH, segment)
@@ -156,7 +173,7 @@ pub fn restore_pax(folder: ref host.DirectoryAccess, rows: usize, versions: mut 
                 if col == 0 {
                     if value >= KEYS as u64 { fail PaxError.BadCheckpoint }
                     keys[lane] = value as usize
-                    try start_record(mut latest, keys[lane] * FRAME, base + lane + 1)
+                    try start_record(mut latest, keys[lane] * FRAME, prior + base + lane + 1)
                 }
                 let key = keys[lane]
                 if col == 1 {

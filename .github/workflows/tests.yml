@@ -328,6 +328,12 @@ jobs:
             -Wl,--wrap=write -Wl,--wrap=fsync -Wl,--wrap=renameat -Wl,--wrap=unlinkat -lm -o "$out/rotate/gate"
           python3 benchmarks/test_rotation.py ../crank-lang "$out/journal_server/program" "$out/rotate/program" "$out/rotate/gate" "$out/journal_current/program" | tee "$out/rotation.txt"
           python3 benchmarks/test_journal_archive.py "$out/journal_archive/program" "$out/rotate/program" "$out/journal_sealed/program" "$out/journal_tail/program"
+      - name: Hybrid · verify online journal switches, pinned readers and exporter recovery
+        id: generations
+        run: |
+          out="$RUNNER_TEMP/hybrid"
+          python3 benchmarks/test_generations.py ../crank-lang --build "$out/generations" \
+            --legacy "$out/updates/program" --cbj2 "$out/journal_server/program"
       - name: Hybrid · check tenant routing, snapshots and bounded requests
         id: tenants
         run: |

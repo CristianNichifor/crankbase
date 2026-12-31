@@ -328,3 +328,39 @@ Replay verifies all responses, pinned occupancy and a constant descriptor
 count. Linux status and smaps_rollup use different accounting methods.
 Report the observations directly. Dividing RSS by tenant count cannot
 establish an incremental cost, especially with a preallocated table.
+
+## Paired client and server latency
+
+A single driver schedules waves on 16, 32 and 64 persistent sockets.
+The 10 ms interval is the offered cadence. Each client measurement starts
+at its scheduled arrival, so queueing delays remain visible. Each release
+run has a separate Linux probe on a fresh CBJ2 store. The probe timestamps
+successful socket operations and journal syncs with the monotonic clock.
+Its fixed trace and socket scratch space sit outside the Crank heap.
+Reported CPU masks and sibling sets describe the placement available
+inside the runner. Affinity cannot reserve a CPU from other workloads.
+
+Server time spans the first successful receive return through the last
+successful reply send return. It includes frame assembly and publication.
+Time in a socket before that first read belongs to the send-to-read
+interval. The ACK interval begins at the final send call and overlaps the
+server interval. The receipt counts one sync per durable group and matches
+trace identities to client replies. Compare distributions separately.
+
+## Online rotation trial
+
+The chunk profile uses the [online writer](hybrid.md#online-cbj2-generations)
+in a distinct store. Keep all sockets connected for two independently
+scheduled windows of 65,536 writes. Hold a reader at the first boundary,
+start a separate exporter on the worker CPU and schedule the second
+window. Sample exporter liveness at reply counts. These observations
+cannot establish continuous CPU or I/O activity. The two switch samples
+include creating and syncing the successor and publishing the active
+pointer after the preceding group has synced. They exclude PAX export.
+
+Verify the old and new sealed snapshots, write LSN 131,073, finish export,
+then reopen after journal reclamation and retry all 64 latest versions.
+The verifier reconstructs the indexed segment bytes from the schedule,
+checks group lengths and captured seals against both manifests and the
+active pointer, and checks the remaining journal and retry bytes. Two
+switches on one runner do not establish a tail latency guarantee.

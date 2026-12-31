@@ -246,3 +246,13 @@ default `updates.crk` and `current.crk` builds. The historical `updates`,
 `current` and `archive` receipt keys still identify CVM1 control binaries
 built from the corresponding `cvm1_` sources. Compare only measurements
 with the same workload, storage format and durability rules.
+
+### Online generation checks
+
+The Linux suite builds a temporary eight-row generation fixture with
+the same 1,500-column records. It covers interrupted publication, partial
+output, reclamation and restart. The 11 selected generation faults are
+part of native test methods and counted separately from the 612 cases
+in the fixed trace sweeps. The chunk service receipt uses unmodified
+65,536-row generations. It includes the [socket latency pairs and online
+switch measurements](service.md#paired-client-and-server-latency).
