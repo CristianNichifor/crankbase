@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module rotation
+// First offline CBJ2 rotation. The caller holds VERSIONS.WRITER throughout.
+// The only publication point is the rename of CBJ2.STAGED. Before it,
+// JOURNAL is authoritative. After it, PAX and JOURNAL.NEXT must both verify.
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import journal.{CBJ2, LIMIT, FRAME, GROUP, HEADER, FOOTER64, Prefix, scan, replay_journal, replay_after}
+import journal_pax.{PaxError, build, restore_pax}
+import layout.{SEED, hash_from}
+
+pub error RotationError { include PaxError, BadRotation }
+pub type Recovery { rows: usize, base: usize, end: u64 }
+
+const MAGIC: u64 = 0x31524243
+const KEYS: usize = 64
+type Files {
+    old: bool
+    segment: bool
+    index: bool
+    tail: bool
+    intent: bool
+    staged: bool
+    published: bool
+}
+
+fn inspect(folder: ref host.DirectoryAccess) -> RotationError!Files {
+    mut heap = system_allocator()
+    let entries = try dir.entries(ref folder, mut heap)
+    mut files = Files { old: false, segment: false, index: false, tail: false, intent: false, staged: false, published: false }
+    for i in 0..dir.count(entries) {
+        if dir.kind(entries, i) != dir.Kind.File { fail RotationError.BadRotation }
+        let name = dir.name(entries, i)
+        if name == "VERSIONS.WRITER" { continue }
+        if name == "JOURNAL" { files.old = true }
+        else if name == "s0000000000000001" { files.segment = true }
+        else if name == "c0000000000000001" { files.index = true }
+        else if name == "CBJ2.ROTATING" { files.intent = true }
+        else if name == "CBJ2.STAGED" { files.staged = true }
+        else if name == "CBJ2.MANIFEST" { files.published = true }
+        else if name == "JOURNAL.NEXT" { files.tail = true }
+        else { fail RotationError.BadRotation }
+    }
+    if files.published {
+        if !files.segment or !files.index or !files.tail or files.staged { fail RotationError.BadRotation }
+    } else if files.intent {
+        if !files.old { fail RotationError.BadRotation }
+    } else if files.segment or files.index or files.tail or files.staged {
+        fail RotationError.BadRotation
+    }
+    return files
+}
+
+fn encode(prefix: Prefix, digest: u64, marker: mut []u8) -> RotationError!void {
+    let words = [7]u64 {
+        MAGIC, 1, prefix.rows as u64, digest, prefix.valid_bytes, prefix.ancestry, prefix.groups as u64,
+    }
+    for i in 0..words.len {
+        let written = try binary.write_u64(mut marker, 8 * i, words[i], binary.Endian.Little)
+    }
+    let check = hash_from(SEED, marker[0..56])
+    let written = try binary.write_u64(mut marker, 56, check, binary.Endian.Little)
+}
+
+fn read_head(folder: ref host.DirectoryAccess, marker: mut []u8, old: bool) -> RotationError!usize {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "CBJ2.MANIFEST")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    if try fs.size(ref file) != 64 { fail RotationError.BadRotation }
+    try fs.read_exact(mut file, mut marker)
+    mut words = [8]u64 { repeat 0 }
+    for i in 0..words.len { words[i] = try binary.read_u64(marker, i * 8, binary.Endian.Little) }
+    if words[0] != MAGIC or words[1] != 1 or words[7] != hash_from(SEED, marker[0..56]) { fail RotationError.BadRotation }
+    let sealed = words[2]
+    let groups = words[6]
+    if sealed == 0 or sealed > LIMIT as u64 or groups == 0 or groups > sealed or groups * GROUP as u64 < sealed {
+        fail RotationError.BadRotation
+    }
+    if words[4] != sealed * FRAME as u64 + groups * (HEADER + FOOTER64) as u64 { fail RotationError.BadRotation }
+    // A surviving parent must match every checksummed group before reclamation.
+    if old {
+        let source = try scan(CBJ2, ref folder)
+        mut expected = [64]u8 { repeat 0 }
+        try encode(source, words[3], mut expected)
+        if source.trailing_bytes != 0 or expected[0..64] != marker { fail RotationError.BadRotation }
+    }
+    return sealed as usize
+}
+
+// Read-only. A pending pre-publication rotation must be retried offline.
+pub fn restore(folder: ref host.DirectoryAccess, versions: mut []u64, latest: mut []u8) -> RotationError!Recovery {
+    if versions.len != KEYS or latest.len != KEYS * FRAME { fail RotationError.BadRotation }
+    for i in 0..KEYS { versions[i] = 0 }
+    let files = try inspect(ref folder)
+    if !files.published {
+        if files.intent { fail RotationError.BadRotation }
+        if !files.old { return Recovery { rows: 0, base: 0, end: 0 } }
+        let prefix = try replay_journal(CBJ2, ref folder, mut versions, mut latest)
+        if prefix.trailing_bytes != 0 { fail RotationError.BadRotation }
+        return Recovery { rows: prefix.rows, base: 0, end: prefix.valid_bytes }
+    }
+    mut marker = [64]u8 { repeat 0 }
+    let base = try read_head(ref folder, mut marker, files.old)
+    let digest = try restore_pax(ref folder, base, mut versions, mut latest)
+    if digest != try binary.read_u64(marker, 24, binary.Endian.Little) { fail RotationError.BadRotation }
+    let tail = try replay_after(CBJ2, ref folder, base, marker, mut versions, mut latest)
+    if tail.trailing_bytes != 0 { fail RotationError.BadRotation }
+    return Recovery { rows: tail.rows, base, end: tail.valid_bytes }
+}
+
+fn create(folder: ref host.DirectoryAccess, text: []u8, bytes: []u8) -> RotationError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, text)
+    mut file = try dir.create_new(ref folder, ref name)
+    let result = write_synced(mut file, bytes)
+    let closed = fs.close(move file)
+    try result
+    try closed
+}
+
+fn write_synced(file: mut host.FileAccess, bytes: []u8) -> RotationError!void {
+    if bytes.len > 0 { try fs.write(mut file, bytes) }
+    try fs.sync(mut file)
+}
+
+fn remove(folder: ref host.DirectoryAccess, text: []u8) -> RotationError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, text)
+    try dir.delete_file(ref folder, ref name)
+}
+
+fn prepare(folder: ref host.DirectoryAccess, files: Files) -> RotationError!void {
+    if !files.old { fail RotationError.BadRotation }
+    let source = try scan(CBJ2, ref folder)
+    if source.rows == 0 or source.trailing_bytes != 0 { fail RotationError.BadRotation }
+    mut heap = system_allocator()
+    if files.intent {
+        // Only clear reserved, unpublished outputs after validating the parent.
+        // Never discard a tail that could contain a post-checkpoint update.
+        if files.tail {
+            let tail = try path.parse(mut heap, "JOURNAL.NEXT")
+            let file = try dir.open_read(ref folder, ref tail)
+            defer fs.discard(move file)
+            if try fs.size(ref file) > 64 { fail RotationError.BadRotation }
+        }
+        if files.tail { try remove(ref folder, "JOURNAL.NEXT") }
+        if files.segment { try remove(ref folder, "s0000000000000001") }
+        if files.index { try remove(ref folder, "c0000000000000001") }
+        if files.staged { try remove(ref folder, "CBJ2.STAGED") }
+    } else {
+        try create(ref folder, "CBJ2.ROTATING", "")
+    }
+    try dir.sync(ref folder)
+    let digest = try build(ref folder, source)
+    mut marker = [64]u8 { repeat 0 }
+    try encode(source, digest, mut marker)
+    try create(ref folder, "JOURNAL.NEXT", marker)
+    try create(ref folder, "CBJ2.STAGED", marker)
+    try dir.sync(ref folder)
+    let staged = try path.parse(mut heap, "CBJ2.STAGED")
+    let published = try path.parse(mut heap, "CBJ2.MANIFEST")
+    try dir.rename(ref folder, ref staged, ref published)
+    try dir.sync(ref folder)
+}
+
+pub fn rotate(folder: ref host.DirectoryAccess) -> RotationError!usize {
+    let files = try inspect(ref folder)
+    if !files.published { try prepare(ref folder, files) }
+    // Verify the exact recovery path before deleting the original journal.
+    mut heap = system_allocator()
+    mut versions = [KEYS]u64 { repeat 0 }
+    mut latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    let state = try restore(ref folder, mut versions, mut latest)
+    if state.base == 0 { fail RotationError.BadRotation }
+    // A prior attempt may have returned an error after the rename.
+    try dir.sync(ref folder)
+    if files.old { try remove(ref folder, "JOURNAL") }
+    if files.intent or !files.published { try remove(ref folder, "CBJ2.ROTATING") }
+    try dir.sync(ref folder)
+    return state.base
+}

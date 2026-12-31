@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module journal_pax
+import "col:layout" as column_layout
+import "col:encode"
+import "col:crc_wide"
+import "col:stripes"
+import "col:store" as storage
+import "col:pax"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "core:binary"
+import layout.{SEED, hash_from}
+import journal.{Prefix, JournalError, CBJ2, HEADER, FOOTER64, GROUP, FRAME, LIMIT, group_rows, verify}
+
+pub error PaxError { include JournalError, include encode.EncodeError, include storage.StoreError, BadCheckpoint }
+
+const WIDTH: usize = pax.COLUMNS
+const LANES: usize = pax.PAGE_ROWS
+const KEYS: usize = 64
+
+// A single immutable CBS1 segment represents a bounded history starting
+// at LSN 1. Its batch ID is the final LSN and row order encodes sequence.
+// The first two columns retain key and version, even for overwritten rows.
+fn entry(rows: usize) -> column_layout.Segment {
+    return column_layout.Segment { batch_id: rows as u64, segment_id: 1, rows, checksum: 0 }
+}
+
+fn convert(source: mut host.FileAccess, dest: mut host.FileAccess, prefix: Prefix, checks: mut []u32) -> PaxError!u64 {
+    mut heap = system_allocator()
+    let rows = prefix.rows
+    mut groups: usize = 0
+    mut ancestry = SEED
+    mut frame = try buffer.fill(mut heap, HEADER + GROUP * FRAME + FOOTER64, 0 as u8)
+    mut page = try buffer.fill(mut heap, WIDTH * LANES, 0 as u64)
+    mut versions = [KEYS]u64 { repeat 0 }
+    mut empty = [1]u8 { 0 }
+    mut table = [crc_wide.TABLE_WORDS]u32 { repeat 0 }
+    crc_wide.init(mut table)
+    mut header = [column_layout.HEADER_BYTES]u8 { repeat 0 }
+    mut hash = try encode.make_header(mut header, WIDTH, entry(rows))
+    try fs.write(mut dest, header)
+    mut done: usize = 0
+    while done < rows {
+        try fs.read_exact(mut source, mut frame[0..HEADER])
+        let first = done as u64 + 1
+        let count = try group_rows(CBJ2, frame[0..HEADER], first)
+        if count > rows - done { fail PaxError.BadCheckpoint }
+        let size = HEADER + count * FRAME + FOOTER64
+        try fs.read_exact(mut source, mut frame[HEADER..size])
+        try verify(CBJ2, frame[0..size], first, count, mut versions, mut empty[0..0])
+        ancestry = hash_from(ancestry, frame[0..HEADER])
+        ancestry = hash_from(ancestry, frame[size - FOOTER64..size])
+        groups += 1
+        // A group can cross a page boundary. Only a complete, verified
+        // group may contribute rows to either page.
+        for i in 0..count {
+            let start = HEADER + i * FRAME + 20
+            let lane = done % LANES
+            for col in 0..WIDTH {
+                page[col * LANES + lane] = try binary.read_u64(frame, start + col * 8, binary.Endian.Little)
+            }
+            done += 1
+            if lane + 1 == LANES or done == rows {
+                encode.clear_tail(lane + 1, WIDTH, mut page)
+                hash = try encode.emit_page(mut dest, page, false, hash, table, mut checks)
+            }
+        }
+    }
+    if try fs.read(mut source, mut empty) != 0 or groups != prefix.groups or ancestry != prefix.ancestry {
+        fail PaxError.BadCheckpoint
+    }
+    return hash
+}
+
+// Caller holds VERSIONS.WRITER and publishes ancestry only after success.
+// Any failed file is unpublished and must be handled under the same lock.
+pub fn build(folder: ref host.DirectoryAccess, prefix: Prefix) -> PaxError!u64 {
+    let rows = prefix.rows
+    if rows == 0 or rows > LIMIT or prefix.trailing_bytes != 0 { fail PaxError.BadCheckpoint }
+    mut heap = system_allocator()
+    let journal_name = try path.parse(mut heap, "JOURNAL")
+    mut source = try dir.open_read(ref folder, ref journal_name)
+    defer fs.discard(move source)
+    if try fs.size(ref source) != prefix.valid_bytes { fail PaxError.BadCheckpoint }
+    let name = try path.parse(mut heap, "s0000000000000001")
+    mut dest = try dir.create_new(ref folder, ref name)
+    mut checks = [WIDTH]u32 { repeat 0 }
+    mut segment = entry(rows)
+    let result = convert(mut source, mut dest, prefix, mut checks)
+    let synced = fs.sync(mut dest)
+    let closed = fs.close(move dest)
+    segment.checksum = try result
+    try synced
+    try closed
+    mut data = [stripes.MAX_BYTES]u8 { repeat 0 }
+    let size = try stripes.encode_checks(segment, WIDTH, checks, mut data)
+    let sidecar = try path.parse(mut heap, "c0000000000000001")
+    mut index = try dir.create_new(ref folder, ref sidecar)
+    let written = fs.write(mut index, data[0..size])
+    let durable = fs.sync(mut index)
+    let finished = fs.close(move index)
+    try written
+    try durable
+    try finished
+    try dir.sync(ref folder)
+    return segment.checksum
+}
+
+fn start_record(latest: mut []u8, slot: usize, sequence: usize) -> PaxError!void {
+    let magic = try binary.write_u32(mut latest, slot, 0x31554243, binary.Endian.Little)
+    let width = try binary.write_u16(mut latest, slot + 4, WIDTH as u16, binary.Endian.Little)
+    let flags = try binary.write_u16(mut latest, slot + 6, 0, binary.Endian.Little)
+    let count = try binary.write_u32(mut latest, slot + 8, 1, binary.Endian.Little)
+    let seq = try binary.write_u64(mut latest, slot + 12, sequence as u64, binary.Endian.Little)
+}
+
+// Stream in physical column order. For repeated keys the last live lane
+// overwrites earlier ones in every stripe, including the sequence header.
+// Caller discards all output on any failure or ancestry hash mismatch.
+pub fn restore_pax(folder: ref host.DirectoryAccess, rows: usize, versions: mut []u64, latest: mut []u8) -> PaxError!u64 {
+    if rows == 0 or rows > LIMIT or versions.len != KEYS or latest.len != KEYS * FRAME {
+        fail PaxError.BadCheckpoint
+    }
+    for i in 0..KEYS { versions[i] = 0 }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "s0000000000000001")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    let pages = (rows + LANES - 1) / LANES
+    if try fs.size(ref file) != (column_layout.HEADER_BYTES + pages * WIDTH * LANES * 8) as u64 {
+        fail PaxError.BadCheckpoint
+    }
+    mut segment = entry(rows)
+    mut header = [column_layout.HEADER_BYTES]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut header)
+    mut hash = try column_layout.check_header(header, WIDTH, segment)
+    mut table = [crc_wide.TABLE_WORDS]u32 { repeat 0 }
+    crc_wide.init(mut table)
+    mut checks = [WIDTH]u32 { repeat 0 }
+    mut keys = [LANES]usize { repeat 0 }
+    mut stripe = [LANES * 8]u8 { repeat 0 }
+    for page in 0..pages {
+        let base = page * LANES
+        for col in 0..WIDTH {
+            try fs.read_exact(mut file, mut stripe)
+            checks[col] = crc_wide.update(table, checks[col], stripe)
+            for lane in 0..LANES {
+                let value = try binary.read_u64(stripe, lane * 8, binary.Endian.Little)
+                hash = column_layout.mix(hash, value)
+                if base + lane >= rows {
+                    if value != 0 { fail PaxError.BadCheckpoint }
+                    continue
+                }
+                if col == 0 {
+                    if value >= KEYS as u64 { fail PaxError.BadCheckpoint }
+                    keys[lane] = value as usize
+                    try start_record(mut latest, keys[lane] * FRAME, base + lane + 1)
+                }
+                let key = keys[lane]
+                if col == 1 {
+                    if value != versions[key] + 1 { fail PaxError.BadCheckpoint }
+                    versions[key] = value
+                }
+                let end = try binary.write_u64(mut latest, key * FRAME + 20 + col * 8, value, binary.Endian.Little)
+            }
+        }
+    }
+    segment.checksum = hash
+    mut expected = [WIDTH]u32 { repeat 0 }
+    try stripes.read_checks(ref folder, segment, WIDTH, mut expected)
+    for col in 0..WIDTH {
+        if checks[col] != expected[col] { fail PaxError.BadCheckpoint }
+    }
+    return hash
+}

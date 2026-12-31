@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:path"
+import rotation.{rotate}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 1 }
+    file_lock.acquire(ref folder, ref lock) catch { return 1 }
+    defer file_lock.discard(ref folder, ref lock)
+    let sealed = rotate(ref folder) catch { return 1 }
+    print(sealed)
+    return 0
+}

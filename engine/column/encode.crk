@@ -25,7 +25,7 @@ const BLOCK_BYTES: usize = 2 * STRIPE_BYTES
 
 // Validate the exact bytes with the reader's format checks before using
 // dimensions for allocation or committing any bytes to the new file.
-fn make_header(dest: mut []u8, width: usize, entry: Segment) -> EncodeError!u64 {
+pub fn make_header(dest: mut []u8, width: usize, entry: Segment) -> EncodeError!u64 {
     let words = [10]u64 {
         0x31534243, 1, 1, 1, 1, 0, width as u64,
         entry.batch_id, entry.segment_id, entry.rows as u64,
@@ -51,7 +51,7 @@ fn read_rows(input: ref host.Stream, values: mut []u64) -> EncodeError!void {
     }
 }
 
-fn clear_tail(rows: usize, width: usize, page: mut []u64) {
+pub fn clear_tail(rows: usize, width: usize, page: mut []u64) {
     // Transpose preserves dead lanes, which may contain a previous page.
     if rows < PAGE_ROWS {
         for column in 0..width {
@@ -89,7 +89,7 @@ fn update_stripes(table: []u32, block: []u8, checks: mut []u32) {
     }
 }
 
-fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64, table: []u32, checks: mut []u32) -> EncodeError!u64 {
+pub fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64, table: []u32, checks: mut []u32) -> EncodeError!u64 {
     mut block = [BLOCK_BYTES]u8 { repeat 0 }
     mut hash = seed
     mut offset: usize = 0

@@ -193,7 +193,7 @@ jobs:
         if: env.PROFILE == 'chunk'
         run: |
           for pair in row/server:rowserver row/reader:rowreader hybrid/server:hybridserver hybrid/checkpoint:checkpoint hybrid/restore:restore \
-                      hybrid/journal_server:journal_server hybrid/updates:updates hybrid/current:current hybrid/archive:archive \
+                      hybrid/rotate:rotate hybrid/journal_current:journal_current hybrid/journal_server:journal_server hybrid/updates:updates hybrid/current:current hybrid/archive:archive \
                       hybrid/tenants:tenants hybrid/journal64_trial:journal64_trial hybrid/recover64:recover64 \
                       hybrid/admission:admission hybrid/journal_trial:journal_trial hybrid/digest_trial:digest_trial hybrid/recover:recover \
                       hybrid/blocked:blocked hybrid/paced:paced column/sliced:sliced; do
@@ -218,7 +218,7 @@ jobs:
             clang -std=gnu11 -O1 "$RUNNER_TEMP/${pair%:*}/module.c" benchmarks/crash_gate.c \
               -Wl,--wrap=write -lm -o "$RUNNER_TEMP/${pair#*:}/program"
           done
-      - name: Measure 4,096 sockets, 1,024 tenant reads and matched journal commits
+      - name: Measure 4,096 sockets, 1,024 tenants and 65,536 CBJ2 writes through rotation
         if: env.PROFILE == 'chunk'
         run: |
           python3 benchmarks/service.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \

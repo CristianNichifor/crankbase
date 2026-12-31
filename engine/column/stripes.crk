@@ -10,7 +10,7 @@ import pax.{COLUMNS, PAGE_ROWS}
 import store.{StoreError, segment_name}
 
 const HEADER: usize = 64
-const MAX_BYTES: usize = HEADER + COLUMNS * 4 + 4
+pub const MAX_BYTES: usize = HEADER + COLUMNS * 4 + 4
 
 // Reflected IEEE CRC-32, one nibble at a time. Each table entry starts
 // at its index and takes four reflected steps with polynomial 0xedb88320.
@@ -50,9 +50,11 @@ fn body_size(entry: Segment, width: usize, capacity: usize) -> StoreError!usize 
     return HEADER + width * 4
 }
 
-pub fn write_checks(folder: ref host.DirectoryAccess, entry: Segment, width: usize, checks: []u32) -> StoreError!void {
+// The Column loader atomically replaces a derived index on repair.
+// Offline checkpoints exclusively create it before publishing ancestry.
+pub fn encode_checks(entry: Segment, width: usize, checks: []u32, data: mut []u8) -> StoreError!usize {
     let body = try body_size(entry, width, checks.len)
-    mut data = [MAX_BYTES]u8 { repeat 0 }
+    if data.len < body + 4 { fail StoreError.InvalidLength }
     let header = fields(entry, width)
     for i in 0..header.len {
         let written = try binary.write_u64(mut data, i * 8, header[i], binary.Endian.Little)
@@ -62,10 +64,16 @@ pub fn write_checks(folder: ref host.DirectoryAccess, entry: Segment, width: usi
     }
     let digest = crc(0, data[0..body])
     let written = try binary.write_u32(mut data, body, digest, binary.Endian.Little)
+    return body + 4
+}
+
+pub fn write_checks(folder: ref host.DirectoryAccess, entry: Segment, width: usize, checks: []u32) -> StoreError!void {
+    mut data = [MAX_BYTES]u8 { repeat 0 }
+    let size = try encode_checks(entry, width, checks, mut data)
     mut heap = system_allocator()
     let bytes = check_name(entry)
     let name = try path.parse(mut heap, bytes)
-    try dir.replace_file(ref folder, ref name, data[0..body + 4])
+    try dir.replace_file(ref folder, ref name, data[0..size])
     try dir.sync(ref folder)
 }
 
@@ -99,4 +107,20 @@ test "CRC-32 agrees with the check vector at any split" {
         assert_equal(crc(prefix, text[i..]), 0xcbf43926)
     }
     assert_equal(crc(0, ""), 0)
+}
+
+test "staged index encoding refuses short output before writing" {
+    let entry = Segment { batch_id: 257, segment_id: 1, rows: 257, checksum: 19 }
+    let checks = [2]u32 { 17, 91 }
+    mut data = [76]u8 { repeat 33 }
+    let short = encode_checks(entry, 2, checks, mut data[0..75]) catch |why| {
+        assert(why == StoreError.InvalidLength)
+        for byte in data { assert_equal(byte, 33) }
+        assert_equal(try encode_checks(entry, 2, checks, mut data), 76)
+        assert_equal(try binary.read_u64(data, 56, binary.Endian.Little), 2)
+        assert_equal(try binary.read_u32(data, 68, binary.Endian.Little), 91)
+        assert_equal(try binary.read_u32(data, 72, binary.Endian.Little), crc(0, data[0..72]))
+        return
+    }
+    assert(false)
 }

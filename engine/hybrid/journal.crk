@@ -6,6 +6,7 @@ import "core:dir"
 import "core:fs"
 import "core:host"
 import "core:path"
+import layout.{SEED, hash_from}
 import crc32c.{checksum}
 import xxh64.{digest64}
 
@@ -34,6 +35,7 @@ pub error JournalError {
 }
 
 pub type Prefix {
+    ancestry: u64
     groups: usize
     rows: usize
     valid_bytes: u64
@@ -66,10 +68,18 @@ fn bounded(first: u64, rows: u64) -> bool {
     return first > 0 and rows > 0 and rows <= GROUP as u64 and first <= LIMIT as u64 - rows + 1
 }
 
+fn bounded_after(base: usize, first: u64, rows: u64) -> bool {
+    return base <= LIMIT and first > base as u64 and bounded(first - base as u64, rows)
+}
+
 // The writer supplies assigned records and owns per-key version ordering.
 // Reserve header and footer space in the same buffer as the records.
 pub fn seal(comptime V: usize, frame: mut []u8, first: u64, rows: usize) -> JournalError!void where V >= CBJ1, V <= CBJ2 {
-    if !bounded(first, rows as u64) { fail JournalError.BadGroup }
+    try seal_after(V, mut frame, 0, first, rows)
+}
+
+pub fn seal_after(comptime V: usize, frame: mut []u8, base: usize, first: u64, rows: usize) -> JournalError!void where V >= CBJ1, V <= CBJ2 {
+    if !bounded_after(base, first, rows as u64) { fail JournalError.BadGroup }
     let end = HEADER + rows * FRAME
     if frame.len != end + footer_bytes(V) { fail JournalError.BadGroup }
     for i in 0..rows {
@@ -96,19 +106,23 @@ pub fn seal(comptime V: usize, frame: mut []u8, first: u64, rows: usize) -> Jour
 }
 
 // Validate the length before deciding whether a group extends beyond EOF.
-fn group_rows(comptime V: usize, header: []u8, first: u64) -> JournalError!usize where V >= CBJ1, V <= CBJ2 {
+pub fn group_rows(comptime V: usize, header: []u8, first: u64) -> JournalError!usize where V >= CBJ1, V <= CBJ2 {
+    return try count_after(V, header, 0, first)
+}
+
+fn count_after(comptime V: usize, header: []u8, base: usize, first: u64) -> JournalError!usize where V >= CBJ1, V <= CBJ2 {
     let crc = try binary.read_u32(header, 4, binary.Endian.Little)
     let sequence = try binary.read_u64(header, 8, binary.Endian.Little)
     let rows = try binary.read_u64(header, 16, binary.Endian.Little)
     if V == CBJ1 and header[0..4] != "CBJ1" { fail JournalError.BadGroup }
     if V == CBJ2 and header[0..4] != "CBJ2" { fail JournalError.BadGroup }
-    if sequence != first or !bounded(first, rows) or crc != checksum(header[8..HEADER]) {
+    if sequence != first or !bounded_after(base, first, rows) or crc != checksum(header[8..HEADER]) {
         fail JournalError.BadGroup
     }
     return rows as usize
 }
 
-fn verify(comptime V: usize, frame: []u8, first: u64, rows: usize, versions: mut []u64, latest: mut []u8) -> JournalError!void where V >= CBJ1, V <= CBJ2 {
+pub fn verify(comptime V: usize, frame: []u8, first: u64, rows: usize, versions: mut []u64, latest: mut []u8) -> JournalError!void where V >= CBJ1, V <= CBJ2 {
     let end = HEADER + rows * FRAME
     let high = try binary.read_u64(frame, frame.len - 8, binary.Endian.Little)
     if high != first + rows as u64 - 1 { fail JournalError.BadGroup }
@@ -145,21 +159,38 @@ pub fn scan(comptime V: usize, folder: ref host.DirectoryAccess) -> JournalError
 pub fn replay_journal(comptime V: usize, folder: ref host.DirectoryAccess, versions: mut []u64, latest: mut []u8) -> JournalError!Prefix where V >= CBJ1, V <= CBJ2 {
     if versions.len != KEYS or (latest.len != 0 and latest.len != KEYS * FRAME) { fail JournalError.BadGroup }
     for i in 0..KEYS { versions[i] = 0 }
+    return try replay_after(V, ref folder, 0, "", mut versions, mut latest)
+}
+
+// A rotated file starts with the exact published checkpoint record. All
+// group sequences remain global while the row budget is per journal.
+pub fn replay_after(comptime V: usize, folder: ref host.DirectoryAccess, base: usize, marker: []u8, versions: mut []u64, latest: mut []u8) -> JournalError!Prefix where V >= CBJ1, V <= CBJ2 {
+    if base > LIMIT or versions.len != KEYS or (latest.len != 0 and latest.len != KEYS * FRAME) { fail JournalError.BadGroup }
     mut heap = system_allocator()
-    let name = try path.parse(mut heap, "JOURNAL")
+    mut label: []u8 = "JOURNAL"
+    if base != 0 { label = "JOURNAL.NEXT" }
+    let name = try path.parse(mut heap, label)
     mut file = try dir.open_read(ref folder, ref name)
     defer fs.discard(move file)
     let length = try fs.size(ref file)
     mut frame = try buffer.fill(mut heap, HEADER + GROUP * FRAME + footer_bytes(V), 0 as u8)
-    mut result = Prefix { groups: 0, rows: 0, valid_bytes: 0, trailing_bytes: length }
+    if base != 0 {
+        if marker.len != 64 or length < 64 { fail JournalError.BadGroup }
+        try fs.read_exact(mut file, mut frame[0..64])
+        if frame[0..64] != marker { fail JournalError.BadGroup }
+    } else if marker.len != 0 { fail JournalError.BadGroup }
+    let offset = marker.len as u64
+    mut result = Prefix { ancestry: SEED, groups: 0, rows: base, valid_bytes: offset, trailing_bytes: length - offset }
     while result.trailing_bytes >= HEADER as u64 {
         try fs.read_exact(mut file, mut frame[0..HEADER])
         let first = result.rows as u64 + 1
-        let rows = try group_rows(V, frame[0..HEADER], first)
+        let rows = try count_after(V, frame[0..HEADER], base, first)
         let size = HEADER + rows * FRAME + footer_bytes(V)
         if result.trailing_bytes < size as u64 { break }
         try fs.read_exact(mut file, mut frame[HEADER..size])
         try verify(V, frame[0..size], first, rows, mut versions, mut latest)
+        result.ancestry = hash_from(result.ancestry, frame[0..HEADER])
+        result.ancestry = hash_from(result.ancestry, frame[size - footer_bytes(V)..size])
         result.groups += 1
         result.rows += rows
         result.valid_bytes += size as u64
@@ -176,6 +207,13 @@ test "group spans fit the bounded history without overflowing" {
     assert(!bounded(1, 0))
     assert(!bounded(1, 65))
     assert(!bounded(1, int.max_value(u64)))
+    assert(bounded_after(LIMIT, 65537, 64))
+    assert(bounded_after(LIMIT, 131072, 1))
+    assert(!bounded_after(LIMIT, 65536, 1))
+    assert(!bounded_after(LIMIT, 131072, 2))
+    assert(!bounded_after(LIMIT, 131073, 1))
+    assert(!bounded_after(LIMIT + 1, 65538, 1))
+    assert(!bounded_after(LIMIT, 0, 1))
     assert(!bounded(int.max_value(u64), 1))
 }
 

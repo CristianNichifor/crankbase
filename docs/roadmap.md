@@ -17,9 +17,9 @@ proceed in parallel without delaying this milestone.
 
 [Sustained stall diagnostics](service.md#sustained-write-stalls) and
 [experimental CBJ2 TCP recovery](service.md#persistent-cbj2-writer)
-now support paired trials. Next compare full-duration runs, measure
-Busy retries under sustained pressure and specify durable checkpoint
-ancestry before changing the default writer.
+now include a full 65,536-update schedule, [one offline rotation](hybrid.md#cbj2-checkpoint-and-rotation)
+and a restart after LSN 65,537. Next verify repeated rotations, pinned
+readers across generations and Busy retries under sustained pressure.
 
 ## What runs today
 
