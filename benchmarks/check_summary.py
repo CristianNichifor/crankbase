@@ -17,6 +17,7 @@ CHECKS = {
     "row_tcp": "Row loopback inserts and retries",
     "tcp_faults": "Row and Hybrid TCP recovery after acknowledgement",
     "updates": "Hybrid versioned writes, current values and history export",
+    "paced": "Paced and blocked history export, sliced loads and retries",
     "hybrid_tcp": "Hybrid loopback wide writes and replay",
     "checkpoint": "Hybrid compact checkpoints, restore and interrupted replacement",
     "exports": "Freestanding entry points and object sizes",

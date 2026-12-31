@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import ingest.{load_rows}
+
+fn main(system: host.Host) -> i32 {
+    let generation = load_rows(32, ref system.files, ref system.stdin, ref system.stdout, false) catch { return 1 }
+    print(generation)
+    return 0
+}

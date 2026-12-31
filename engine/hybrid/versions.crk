@@ -2,6 +2,7 @@
 module versions
 import "base:mem"
 import "core:binary"
+import "core:bytes"
 import "core:dir"
 import "core:fs"
 import "core:host"
@@ -124,6 +125,14 @@ fn replay(folder: ref host.DirectoryAccess, head: Commit, latest: mut []u8) -> V
     return try validate(mut file, head, mut latest)
 }
 
+fn checked_key(frame: []u8, sequence: usize, versions: []u64) -> VersionError!usize {
+    if !valid_header(frame, sequence as u64) { fail VersionError.BadHistory }
+    let key = try binary.read_u64(frame, 20, binary.Endian.Little)
+    let version = try binary.read_u64(frame, 28, binary.Endian.Little)
+    if key >= KEYS as u64 or version != versions[key as usize] + 1 { fail VersionError.BadHistory }
+    return key as usize
+}
+
 fn validate(file: mut host.FileAccess, head: Commit, latest: mut []u8) -> VersionError!Versions {
     if latest.len != KEYS * FRAME { fail VersionError.BadBuffer }
     if try fs.size(ref file) < (head.rows * FRAME) as u64 { fail VersionError.BadHistory }
@@ -133,12 +142,9 @@ fn validate(file: mut host.FileAccess, head: Commit, latest: mut []u8) -> Versio
     mut digest = SEED
     for i in 0..head.rows {
         try fs.read_exact(mut file, mut frame)
-        if !valid_header(frame, (i + 1) as u64) { fail VersionError.BadHistory }
-        let key = try binary.read_u64(frame, 20, binary.Endian.Little)
-        let version = try binary.read_u64(frame, 28, binary.Endian.Little)
-        if key >= KEYS as u64 or version != state.versions[key as usize] + 1 { fail VersionError.BadHistory }
+        let key = try checked_key(frame, i + 1, state.versions)
         digest = hash_from(digest, frame)
-        remember(mut state, mut latest, key as usize, frame)
+        remember(mut state, mut latest, key, frame)
     }
     if digest != head.digest { fail VersionError.BadHistory }
     return state
@@ -222,14 +228,76 @@ pub fn emit_archive(folder: ref host.DirectoryAccess, output: ref host.Stream) -
     mut latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
     let state = try validate(mut file, head, mut latest)
 
-    mut header = [20]u8 { repeat 0 }
-    let magic = try binary.write_u32(mut header, 0, 0x31494243, binary.Endian.Little)
-    let width = try binary.write_u16(mut header, 4, WIDTH as u16, binary.Endian.Little)
-    let count = try binary.write_u32(mut header, 8, state.rows as u32, binary.Endian.Little)
-    let batch = try binary.write_u64(mut header, 12, 1, binary.Endian.Little)
-    try io.write_stream(ref output, header)
+    try archive_header(ref output, state.rows)
     for i in 0..state.rows {
         try fs.read_exact_at(mut file, mut latest[0..WIDTH * 8], (i * FRAME + 20) as u64)
         try io.write_stream(ref output, latest[0..WIDTH * 8])
+    }
+}
+
+fn archive_header(output: ref host.Stream, rows: usize) -> VersionError!void {
+    mut header = [20]u8 { repeat 0 }
+    let magic = try binary.write_u32(mut header, 0, 0x31494243, binary.Endian.Little)
+    let width = try binary.write_u16(mut header, 4, WIDTH as u16, binary.Endian.Little)
+    let count = try binary.write_u32(mut header, 8, rows as u32, binary.Endian.Little)
+    let batch = try binary.write_u64(mut header, 12, 1, binary.Endian.Little)
+    try io.write_stream(ref output, header)
+}
+
+// Bound admission to one 32-frame slice per interval. A slow read or
+// blocked pipe cannot bank unused time for a later burst. Charge the WAL
+// bytes in both passes against the same 256 MiB/s logical read budget.
+const SLICE_ROWS: usize = 32
+const RATE: i64 = 268435456
+
+fn admit(clock: time.Clock, due: mut time.Instant, remaining: usize, paced: bool) -> usize {
+    mut rows = remaining
+    if rows > SLICE_ROWS { rows = SLICE_ROWS }
+    let span = ((rows * FRAME) as i64 * 1000000000 + RATE - 1) / RATE
+    let now = time.now(clock)
+    if paced and now < due { time.sleep(clock, due - now) }
+    due = time.now(clock) + time.from_nanos(span)
+    return rows
+}
+
+// Pin the same file for validation and emission. No latest-row cache is
+// necessary here. Reuse the read slab for compacted output in pass two.
+pub fn emit_sliced(folder: ref host.DirectoryAccess, output: ref host.Stream, clock: time.Clock, paced: bool) -> VersionError!void {
+    let head = try read_manifest(ref folder)
+    if head.rows == 0 { fail VersionError.BadHistory }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "VERSIONS.WAL")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    if try fs.size(ref file) < (head.rows * FRAME) as u64 { fail VersionError.BadHistory }
+    mut slab = try buffer.fill(mut heap, SLICE_ROWS * FRAME, 0 as u8)
+    mut versions = [KEYS]u64 { repeat 0 }
+    mut digest = SEED
+    mut base: usize = 0
+    mut due = time.now(clock)
+    while base < head.rows {
+        let count = admit(clock, mut due, head.rows - base, paced)
+        let size = count * FRAME
+        try fs.read_exact(mut file, mut slab[0..size])
+        for i in 0..count {
+            let frame = slab[i * FRAME..(i + 1) * FRAME]
+            let key = try checked_key(frame, base + i + 1, versions)
+            versions[key] += 1
+        }
+        digest = hash_from(digest, slab[0..size])
+        base += count
+    }
+    if digest != head.digest { fail VersionError.BadHistory }
+
+    try archive_header(ref output, head.rows)
+    base = 0
+    while base < head.rows {
+        let count = admit(clock, mut due, head.rows - base, paced)
+        try fs.read_exact_at(mut file, mut slab[0..count * FRAME], (base * FRAME) as u64)
+        for i in 0..count {
+            bytes.copy_within(mut slab, i * FRAME + 20, (i + 1) * FRAME, i * WIDTH * 8)
+        }
+        try io.write_stream(ref output, slab[0..count * WIDTH * 8])
+        base += count
     }
 }

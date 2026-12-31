@@ -50,13 +50,13 @@ def probe(peer, version):
     return reply.hex()
 
 
-def trial(root, compiler, bins, count, rounds):
+def trial(root, compiler, bins, count, rounds, *, stdout=None):
     folder = root / "store"
     folder.mkdir(parents=True)
     children = []
     rows = count * rounds
     points = sample_points(rows)
-    with serve(compiler, bins["updates"], root, places=count, on_start=children.append) as (first, _), ExitStack() as stack:
+    with serve(compiler, bins["updates"], root, places=count, on_start=children.append, stdout=stdout) as (first, _), ExitStack() as stack:
         peers = connections(first, stack, count)
         data = drive(peers, PERIOD, children[0].pid, rows=rows, drain=DRAIN, sample_at=set(points),
                      request=lambda i: packet(i % count, i // count + 1))

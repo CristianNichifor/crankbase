@@ -7,7 +7,8 @@ import subprocess
 from time import perf_counter_ns
 
 from chunk_flush import INDEX, SEGMENT, TIMEOUT_NS, schedule, snapshot, waves
-from latency import worker_command
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from mvp import COLUMNS, FULL
 from read_load import answers, column, evidence, report, trial, warm
 from resident import prepare, serve
@@ -41,20 +42,42 @@ def model(samples):
     return digest.hexdigest(), answer
 
 
-def collect(work, source, compiler, bins, profile):
+# Successive comparisons change a single part of the pipeline.
+MODES = (
+    ("Shared CPU", "archive", "loader"),
+    ("Worker CPU", "archive", "loader"),
+    ("32-row exporter", "blocked", "loader"),
+    ("32-row transpose", "blocked", "sliced"),
+    ("Paced export", "paced", "sliced"),
+)
+
+
+def collect(work, source, compiler, bins, profile, plan):
     # The foreground snapshot is immutable and independent of the history
     # destination. The source is the just-measured 64-peer writer's WAL.
     prepare(work, bins["loader"], profile)
-    target = work / "history"
-    target.mkdir()
+    results = []
+    for label, exporter, loader in MODES:
+        cpu = plan["server"] if label == "Shared CPU" else plan["worker"]
+        with TemporaryDirectory(dir=work) as directory:
+            result = measure(work, source, compiler, bins, profile, directory, cpu, exporter, loader)
+        results.append(dict(result, mode=label, cpu=cpu))
+    return results
+
+
+def measure(work, source, compiler, bins, profile, directory, cpu, exporter, importer):
+    target = Path(directory)
     oracle = answers(profile)
+    def command(name):
+        return ["taskset", "-c", str(cpu), bins[name]]
+
     with serve(compiler, bins["server"], work) as (peer, _):
         warmup = [warm(peer, column(0, 0))]
         require(warmup == [oracle[column(0, 0)]], "incorrect pre-archive query")
         start = perf_counter_ns()
-        with subprocess.Popen(worker_command(bins["archive"]), cwd=source, stdout=subprocess.PIPE) as archive:
+        with subprocess.Popen(command(exporter), cwd=source, stdout=subprocess.PIPE) as archive:
             try:
-                with subprocess.Popen(worker_command(bins["loader"]), cwd=target,
+                with subprocess.Popen(command(importer), cwd=target,
                                       stdin=archive.stdout, stdout=subprocess.PIPE) as loader:
                     archive.stdout.close()
                     try:
@@ -69,46 +92,61 @@ def collect(work, source, compiler, bins, profile):
                 if archive.poll() is None:
                     archive.kill()
         control = trial([peer], waves(elapsed), oracle)
-    result = subprocess.check_output(worker_command(bins["reader"]), cwd=target,
+    result = subprocess.check_output(command("reader"), cwd=target,
                                      input=struct.pack("<H", FULL), timeout=120)
     busy = dict(warmup=warmup, streams=[stream], **evidence(warmup, [stream]))
     return dict(elapsed_ns=elapsed, ack=ack, store=snapshot(target), readback=result.decode(),
                 control=control, busy=busy)
 
 
-def render(data, samples, profile):
+def validate(data, count, profile, digest, answer):
     elapsed = data["elapsed_ns"]
     require(type(elapsed) is int and 0 < elapsed <= TIMEOUT_NS and data["ack"] == "1\n",
             "missing version archive publication")
-    digest, answer = model(samples)
+    if data["mode"] == "Paced export":
+        # Both WAL passes share a deadline. Only the last slab has no successor.
+        rate = 256 * 1024**2
+        span = (32 * (20 + 8 * COLUMNS) * 10**9 + rate - 1) // rate
+        require(elapsed >= (2 * count // 32 - 1) * span, "archive exceeded WAL admission budget")
     store = data["store"]
-    files = {"MANIFEST": 104, SEGMENT: 80 + len(samples) * 8 * COLUMNS, INDEX: 68 + 4 * COLUMNS}
+    files = {"MANIFEST": 104, SEGMENT: 80 + count * 8 * COLUMNS, INDEX: 68 + 4 * COLUMNS}
     check_hashes(store["sha256"], files)
     require(store["files"] == files and store["sha256"][SEGMENT] == digest and data["readback"] == answer,
             "PAX bytes or read-back differ from committed updates")
     raw = bytes.fromhex(store["manifest"])
     require(len(raw) == 104 and sha256(raw).hexdigest() == store["sha256"]["MANIFEST"], "bad archive manifest")
     fields = struct.unpack("<13Q", raw)
-    require(fields[:11] == (0x314D4243, 1, 1, 1, 1, 0, COLUMNS, 1, 1, 1, len(samples))
+    require(fields[:11] == (0x314D4243, 1, 1, 1, 1, 0, COLUMNS, 1, 1, 1, count)
             and checksum(fields[:-1]) == fields[-1], "incorrect archive history")
     oracle = answers(profile)
-    lines = ["### Selective reads during WAL export to PAX", "",
-             "| One client | Replies | Replies/s | p50 ms | p95 ms | p99 ms | Late replies | Max send lag ms |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for key in ("busy", "control"):
-        lines.append(report(data[key], 1, waves(elapsed), oracle, key.title()))
+        report(data[key], 1, waves(elapsed), oracle)
     busy = data["busy"]
     overlap = sum(s["send_ns"] < elapsed for s in busy["streams"][0])
     require(overlap > 0, "no requests submitted during archive")
     base = data["control"]["latency"]["p99_ns"]
     loaded = busy["latency"]["p99_ns"]
-    verdict = "met" if loaded * 100 < base * 115 else "missed"
-    lines += ["", f"After the 64-client run, {len(samples):,} committed versions streamed from one WAL "
-              f"into a {files[SEGMENT]:,}-byte indexed PAX segment in {elapsed/1e6:.2f} ms. "
-              f"{overlap:,} queries were sent before loader exit. Arrival p99 changed by "
-              f"{(loaded/base-1)*100:+.2f}% and {verdict} the below-15% target.",
-              "", "The loader and exporter share a worker CPU. A separate pinned Column snapshot serves "
-              "queries every 5 ms, followed by an equal-length control. The model checks physical segment "
-              "bytes in sequence order and a strict reopen. Historical versions stay in the WAL and archive. "
-              "The archive does not resolve current values or reclaim storage."]
+    verdict = "Met" if loaded * 100 < base * 115 else "Missed"
+    return (f"| {data['mode']} | {data['cpu']} | {elapsed/1e9:.2f} | {overlap:,} | "
+            f"{base/1e6:.3f} | {loaded/1e6:.3f} | {(loaded/base-1)*100:+.1f}% | {verdict} |")
+
+
+def render(results, samples, profile, plan):
+    digest, answer = model(samples)
+    lines = ["### Selective reads during WAL export to PAX", "",
+             "| Change | CPU | Export s | Reads sent during export | Idle p99 ms | Busy p99 ms | Change | <15% |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
+    for entry, (label, _, _) in zip(results, MODES, strict=True):
+        cpu = plan["server"] if label == "Shared CPU" else plan["worker"]
+        require(entry["mode"] == label and type(entry["cpu"]) is int and entry["cpu"] == cpu,
+                "unexpected archive mode or CPU")
+        require(entry["store"] == results[0]["store"], "archive outputs differ")
+        lines.append(validate(entry, len(samples), profile, digest, answer))
+    lines += ["", f"All five pipelines exported the same {len(samples):,} versions, with matching segment, "
+              "index and manifest hashes and strict read-back. The server serves one scheduled query every "
+              "5 ms on a separate pinned snapshot. Each export is followed by an equal-count idle control.",
+              "", "Rows are cumulative changes in fixed order. The first run shares the server CPU. "
+              "The second uses the selected worker CPU. The third batches both WAL passes. The fourth "
+              "transposes the input in 32-row slices. The last also limits WAL input to 256 MiB/s. "
+              "This is a logical input budget. Device writes and scheduler delays vary. The WAL is retained."]
     return "\n".join(lines)
