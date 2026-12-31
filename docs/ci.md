@@ -1,15 +1,20 @@
 # CrankBase CI
 
-[CrankBase CI](../.github/workflows/column.yml) identifies each run by
-PR number and title, integration branch, scheduled compiler check or
-manual benchmark profile. The run name also distinguishes the pinned
-compiler from upstream Crank. The summary records both exact revisions.
+| Workflow | When it runs | What to look for |
+| --- | --- | --- |
+| [Engine tests](../.github/workflows/tests.yml) | PRs targeting dev and pushes to dev | Failed checks appear first. Completed recovery sweeps report fault counts. Download `engine-checks-*` for traces and codec trials. |
+| [Benchmarks](../.github/workflows/column.yml) | Pushes to dev and manual runs | Compare scan rates, RSS, indexed ingestion and write latency. Expand any measurement for scope and controls. Download `crankbase-linux-*` for raw samples. |
+| [Native platforms](../.github/workflows/native.yml) | Called by scheduled compatibility or manual platform runs | Check OS, architecture, column boundaries and storage behavior. |
+
+Both Linux workflows use [the same compiler pin](../tools/crank-revision).
+A failed benchmark is visible separately from the required PR checks.
+The benchmark workflow retains its existing filename for manual dispatch.
 
 ## What each platform checks
 
 | Platform | When | Coverage |
 | --- | --- | --- |
-| Linux x64 | PR, integration, daily and manual | Required PR jobs `check` and `verify`. The chunk run checks four backends, sanitizers, persisted snapshots, WAL recovery, allocation failures and benchmarks. |
+| Linux x64 | PR, integration, daily and manual | Required PR jobs `check` and `verify`. Engine tests check four backends, sanitizers, persisted snapshots, WAL recovery and allocation failures. |
 | macOS | Daily and manual with `platforms` | Native Column scan, Row replay, file-backed append, exact retry and historical reads after reopening. |
 | Windows | Daily and manual with `platforms` | Native Column scan and Row replay. A valid write must fail without an acknowledgement or published files. |
 
@@ -51,9 +56,8 @@ This manual profile still resolves both revisions and checks licenses.
 It skips Linux and Windows, so it cannot produce a benchmark receipt or
 qualify an ARM64 build. The usual daily and PR checks are unchanged.
 
-The daily run resolves both development branches once. A manual run
-uses the pinned compiler unless `upstream=true`. The scheduled trigger
-takes effect when this workflow reaches the default branch.
+The scheduled engine test resolves both development branches once. A manual run
+uses the pinned compiler unless `upstream=true`. GitHub uses the default branch for schedules and the workflow picker. While changes stay on dev, dispatch `column.yml` with `--ref dev` for the split benchmark workflow. The default branch keeps its existing schedule.
 
 Read the run summary for [generated scan throughput](streaming.md),
 peer medians, persisted append costs and [Row latency](row.md#latency-receipt). Keep the raw
@@ -114,11 +118,14 @@ The two successful x86-64 jobs provide no Apple Silicon result.
 ## Indexed snapshot preparation
 
 The Linux chunk job archives [ingest.json](../benchmarks/ingest.py) and
-[widths.json](../benchmarks/widths.py). Two trials per method alternate
-which method runs first. Each starts with an empty store and the same
+[widths.json](../benchmarks/widths.py). The three methods run in forward and reverse order. Each starts with an empty store and the same
 65,536-row batch followed by a one-row append. Plain loads run one
 standalone rebuild after both batches. Indexed loads include CRC work
-and index publication in each acknowledgement. Compare total preparation
+and index publication in each acknowledgement. A temporary reference
+build substitutes the original four-bit CRC in the same loader. The current
+loader processes eight bytes per update using a table initialized once per
+indexed request. Both use the same release flags and 8 MiB heap limit.
+Compare total preparation
 time, the cost of each load and the first selective projection separately.
 The first query has no query warm-up, but writes can warm the OS cache.
 The strict query and SHA-256 file comparisons run afterward.
@@ -128,3 +135,25 @@ The width smoke uses a separate 257-row store for each of 1, 256, 1,024
 and 1,500 columns and checks rejection at 1,501. This is the current
 CrankBase bound. The sweep measures one process per stage and provides
 no evidence of another database's column limit.
+
+### Initial indexed write measurement
+
+[Run 53003977938](https://github.com/CristianNichifor/crankbase/actions/runs/53003977938)
+used an Intel Xeon 6975P-C. Before the slicing-by-eight trial, the
+[ingest receipt](evidence/ingest-f04478a.json) recorded 6,605.778 ms
+median preparation with CRCs during load and 6,941.977 ms with a separate
+rebuild. The first selective projection after indexed load took 8.187 ms
+at the median. Two trials per method establish a baseline. The index
+work still consumed CPU during writes. The [width receipt](evidence/widths-f04478a.json)
+records file sizes and full process memory on the same runner.
+
+[Run 53005361043](https://github.com/CristianNichifor/crankbase/actions/runs/53005361043)
+compared all three methods on one AMD EPYC 9V45 logical CPU.
+The [six observations](evidence/ingest-54e70ef.json) include both batch
+acknowledgements, any rebuild and a separate first projection.
+Median preparation was 5,695.527 ms with slicing by eight, 9,556.127 ms
+with the original CRC during load and 9,101.005 ms with the standalone
+rebuild. All file hashes matched. The first projections after slicing
+by eight took 7.426 and 7.331 ms. Timing varied across this shared runner,
+including a 117.048 ms projection in the original CRC trial. Compare
+methods within a run and keep the raw observations.

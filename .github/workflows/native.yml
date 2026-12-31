@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Native platforms
+on:
+  workflow_call:
+    inputs:
+      engine:
+        type: string
+        required: true
+      compiler:
+        type: string
+        required: true
+      intel:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  native-smoke:
+    name: ${{ matrix.os }} · native checks
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.intel && '["macos-15-intel"]' || '["macos-latest","windows-latest"]') }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Check out the tested engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crankbase
+          ref: ${{ inputs.engine }}
+          persist-credentials: false
+      - name: Check out the matching Crank compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crank-lang
+          ref: ${{ inputs.compiler }}
+          repository: CristianNichifor/crank-lang
+          persist-credentials: false
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.14.0'
+      - name: Select preinstalled Windows LLVM
+        if: runner.os == 'Windows'
+        run: echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+      - name: Check Column scans and Row replay
+        working-directory: crankbase
+        run: |
+          clang --version
+          python benchmarks/platform_smoke.py --compiler ../crank-lang > ../native.json
+          python -m json.tool ../native.json
+          python - <<'PYTHON' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          data = json.load(open("../native.json"))
+          print(f"## {data['host']['system']} · {data['host']['machine']}")
+          print("Column scans passed at 1, 255, 256 and 257 rows. Row history, deletion and corrupt log checks passed.")
+          print(f"\nStorage result — {data['checks']['storage']}.")
+          PYTHON
+      - name: Archive native platform result
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-${{ runner.os }}-${{ runner.arch }}-${{ inputs.engine }}-${{ github.run_attempt }}
+          path: native.json
+          if-no-files-found: error
+          retention-days: 14

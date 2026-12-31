@@ -7,7 +7,7 @@ The small smoke check is suitable for local development.
 python3 benchmarks/column.py --compiler ../crank-column --timed --profile smoke > /tmp/column-smoke.json
 ```
 
-The CrankBase CI workflow runs `chunk` on PRs. Select `full` or `scale-sim`
+Engine tests verify `chunk` on PRs. Benchmarks report timings on dev pushes. Select `full` or `scale-sim`
 through manual dispatch. Each CI profile runs the original scan and a separate instrumented scan. The two large profiles
 skip the persisted snapshot tests. The generated engine reads a short request
 from stdin and prints seven decimal lines. It never writes the table to disk.

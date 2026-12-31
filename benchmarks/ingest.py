@@ -1,19 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Time two ways to prepare the same indexed snapshot on one Linux CPU."""
+"""Compare methods to prepare the same indexed snapshot on one Linux CPU."""
 
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 
+from trials import replace_once
 from mvp import COLUMNS, FULL, PROFILES, ROOT, expected, host, measure, projected, revision
 
-ORDER = ("standalone", "integrated", "integrated", "standalone")
+ORDER = ("standalone", "nibble", "integrated", "integrated", "nibble", "standalone")
+LEGACY_ORDER = ("standalone", "integrated", "integrated", "standalone")
+
+
+def reference_loader(work, compiler):
+    """Build the same loader with the original four-bit CRC hot loop."""
+    src = work / "reference"
+    src.mkdir()
+    for path in (ROOT / "engine/column").glob("*.crk"):
+        shutil.copyfile(path, src / path.name)
+    source = src / "encode.crk"
+    replace_once(source, "import crc_wide.{TABLE_WORDS, init, update}", "import crc_wide.{TABLE_WORDS}\nimport stripes.{crc}")
+    replace_once(source, "update(table, checks[i],", "crc(checks[i],")
+    replace_once(source, "    if checks.len != 0 { init(mut table) }", "")
+    replace_once(source, "    init(mut table)", "")
+    out = work / "nibble"
+    subprocess.run([sys.executable, compiler / "crank", "build", src / "loader.crk",
+                    "--target", "native", "--release", "--memory-limit", "8MiB", "-o", out],
+                   check=True, stdout=sys.stderr, timeout=180)
+    return out / "program"
 
 
 def sha(path):
@@ -24,14 +45,15 @@ def sha(path):
 def trial(mode, work, binaries, prefix, rows):
     samples = []
     rss = work / "rss"
+    loader = binaries["nibble" if mode == "nibble" else "loader"]
     with tempfile.TemporaryDirectory(dir=work) as store:
         folder = Path(store)
         for batch in (1, 2):
             # Reuse the generated files. Only the request magic changes.
             with (work / f"batch-{batch}").open("r+b") as stream:
-                stream.write(b"CBI1" if mode == "integrated" else b"CBL1")
+                stream.write(b"CBI1" if mode != "standalone" else b"CBL1")
                 stream.seek(0)
-                measure(samples, f"load-{batch}", prefix + [binaries["loader"]], folder,
+                measure(samples, f"load-{batch}", prefix + [loader], folder,
                         rss, f"{batch}\n".encode(), stdin=stream)
         if mode == "standalone":
             measure(samples, "index", prefix + [binaries["indexer"]], folder, rss, b"2\n", input=b"")
@@ -48,7 +70,8 @@ def render(data):
     runs = data["runs"]
     rows = PROFILES[data["profile"]] + 1
     names = {"MANIFEST"} | {f"{kind}{n:016x}" for kind in "sc" for n in (1, 2)}
-    if data["columns"] != COLUMNS or tuple(r["mode"] for r in runs) != ORDER or set(runs[0]["sha256"]) != names:
+    order = ORDER if "nibble" in data["binary_sha256"] else LEGACY_ORDER
+    if data["columns"] != COLUMNS or tuple(r["mode"] for r in runs) != order or set(runs[0]["sha256"]) != names:
         raise ValueError("unexpected trial order or file set")
     lines = ["## Column · time to prepare an indexed snapshot", "",
              f"{rows - 1:,} rows then one tail row, {COLUMNS:,} columns. Each trial starts empty. "
@@ -57,6 +80,8 @@ def render(data):
              "| Method | First batch ms | Append ms | Rebuild ms | Prepare ms | Peak RSS KiB | First projection ms |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     answers = [projected(rows, COLUMNS - 1).decode(), expected(rows).decode()]
+    if order == ORDER:
+        lines[2] += " Nibble uses the original four-bit CRC during load. Integrated uses eight bytes per update."
     for run in runs:
         samples = run["samples"]
         rebuild = run["mode"] == "standalone"
@@ -92,6 +117,7 @@ def main():
         work = Path(directory)
         subprocess.run([sys.executable, ROOT / "benchmarks/mvp.py", "--generate",
                         "--profile", args.profile], cwd=work, check=True)
+        binaries["nibble"] = reference_loader(work, args.compiler)
         data = {"engine": revision(ROOT), "compiler": revision(args.compiler), "host": host(work),
                 "cpu": cpu, "profile": args.profile, "columns": COLUMNS,
                 "binary_sha256": {name: sha(path) for name, path in binaries.items()},

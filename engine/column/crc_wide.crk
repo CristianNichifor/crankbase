@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module crc_wide
+import stripes.{crc}
+
+pub const TABLE_WORDS: usize = 8 * 256
+
+// Reflected IEEE CRC-32. Row zero advances one byte. Each subsequent
+// row advances the previous contribution through one more zero byte.
+pub fn init(table: mut []u32) {
+    for byte in 0..256 {
+        mut value = byte as u32
+        for bit in 0..8 {
+            if (value & 1) != 0 {
+                value = (value >> 1) ^ 0xedb88320
+            } else {
+                value >>= 1
+            }
+        }
+        table[byte] = value
+    }
+    for i in 256..TABLE_WORDS {
+        let value = table[i - 256]
+        table[i] = (value >> 8) ^ table[(value & 255) as usize]
+    }
+}
+
+// Initialize TABLE_WORDS once and pass the same table for every stripe.
+// The first byte of a group advances furthest, so it uses the last row.
+// Byte loads keep this independent of host alignment and byte order.
+pub fn update(table: []u32, previous: u32, data: []u8) -> u32 {
+    mut value = previous ^ 0xffffffff
+    let end = data.len - data.len % 8
+    mut i: usize = 0
+    while i < end {
+        let a = (value ^ data[i] as u32) & 255
+        let b = ((value >> 8) ^ data[i + 1] as u32) & 255
+        let c = ((value >> 16) ^ data[i + 2] as u32) & 255
+        let d = (value >> 24) ^ data[i + 3] as u32
+        let low = table[1792 + a as usize] ^ table[1536 + b as usize] ^ table[1280 + c as usize] ^ table[1024 + d as usize]
+        let high = table[768 + data[i + 4] as usize] ^ table[512 + data[i + 5] as usize] ^ table[256 + data[i + 6] as usize] ^ table[data[i + 7] as usize]
+        value = low ^ high
+        i += 8
+    }
+    for byte in data[end..] {
+        let index = (value ^ byte as u32) & 255
+        value = (value >> 8) ^ table[index as usize]
+    }
+    return value ^ 0xffffffff
+}
+
+test "slicing by eight preserves the standard CRC and split updates" {
+    mut table = [TABLE_WORDS]u32 { repeat 1 }
+    init(mut table)
+    assert_equal(update(table, 0, ""), 0)
+    assert_equal(update(table, 0, "123456789"), 0xcbf43926)
+    mut data = [256]u8 { repeat 0 }
+    for i in 0..data.len { data[i] = i as u8 }
+    assert_equal(update(table, 0, data), 0x29058c73)
+    let seed: u32 = 0xa53cd7ef
+    let expected = crc(seed, data)
+    for i in 0..18 {
+        let prefix = update(table, seed, data[0..i])
+        assert_equal(prefix, crc(seed, data[0..i]))
+        assert_equal(update(table, prefix, data[i..]), expected)
+    }
+}
