@@ -16,6 +16,7 @@ CHECKS = {
     "hybrid": "Hybrid wide-row log recovery and replay",
     "row_tcp": "Row loopback inserts and retries",
     "tcp_faults": "Row and Hybrid TCP recovery after acknowledgement",
+    "admission": "Hybrid admission, Busy retries and slot reuse",
     "journal": "Experimental journal recovery, corruption and interruption",
     "updates": "Hybrid versioned writes, current values and history export",
     "paced": "Paced and blocked history export, sliced loads and retries",

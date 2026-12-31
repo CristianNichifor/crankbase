@@ -1,40 +1,41 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 import "core:host"
 import "core:io"
-import crc32c.{checksum}
+import crc32c.{TABLE_WORDS, checksum, checksum_with, init}
 import layout.{SEED, hash_from}
+import xxh64.{digest64}
 
-// Each round reads fresh bytes into the same allocation. Both algorithms
-// use the identical input. Alternate first access and keep I/O outside
-// the clock intervals. Include table generation in every CRC charge.
+// Rotate first access, then repeat in reverse. Each algorithm occupies
+// each position twice. Input, table setup for the reusable variant and
+// reporting stay outside the measured intervals.
 fn main(system: host.Host) -> i32 {
     let clock = time.monotonic(system)
     mut heap = system_allocator()
     mut data = buffer.fill(mut heap, 32 * (20 + 1500 * 8), 0 as u8) catch return 1
+    mut table = [TABLE_WORDS]u32 { repeat 0 }
+    init(mut table)
     for round in 0..8 {
         mut received: usize = 0
         io.read_exact(ref system.stdin, mut data, mut received) catch return 1
-        if round % 2 == 0 {
+        mut values = [4]u64 { repeat 0 }
+        mut elapsed = [4]i64 { repeat 0 }
+        for position in 0..4 {
+            mut index = (round + position) % 4
+            if round >= 4 { index = (round + 3 - position) % 4 }
             let start = time.now(clock)
-            let fnv = hash_from(SEED, data)
-            let mid = time.now(clock)
-            let crc = checksum(data)
-            let end = time.now(clock)
-            print(fnv)
-            print(crc)
-            print(time.as_nanos(mid - start))
-            print(time.as_nanos(end - mid))
-        } else {
-            let start = time.now(clock)
-            let crc = checksum(data)
-            let mid = time.now(clock)
-            let fnv = hash_from(SEED, data)
-            let end = time.now(clock)
-            print(fnv)
-            print(crc)
-            print(time.as_nanos(end - mid))
-            print(time.as_nanos(mid - start))
+            if index == 0 {
+                values[index] = hash_from(SEED, data)
+            } else if index == 1 {
+                values[index] = checksum(data) as u64
+            } else if index == 2 {
+                values[index] = checksum_with(table, data) as u64
+            } else {
+                values[index] = digest64(data)
+            }
+            elapsed[index] = time.as_nanos(time.now(clock) - start)
         }
+        for value in values { print(value) }
+        for duration in elapsed { print(duration) }
     }
     mut extra = [1]u8 { 0 }
     let n = io.read(ref system.stdin, mut extra) catch return 1

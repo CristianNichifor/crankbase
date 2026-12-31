@@ -44,7 +44,7 @@ def build_control(compiler, work):
 
 
 @contextmanager
-def serve(compiler, binary, root, *, on_start=None, places=4, stderr=None, stdout=None):
+def serve(compiler, binary, root, *, on_start=None, places=4, stderr=None, stdout=None, tune_listener=False):
     # Use the pinned compiler's loopback grant helper with the prebuilt
     # release executable. The source launcher uses different compiler flags.
     sys.path.insert(0, str(compiler.resolve()))
@@ -54,6 +54,9 @@ def serve(compiler, binary, root, *, on_start=None, places=4, stderr=None, stdou
         sys.path.pop(0)
     family, address, _ = _listen.local_endpoint("127.0.0.1:0")
     with _listen.bound_listener(family, address, 0, places) as listener:
+        if tune_listener:
+            listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         port = listener.getsockname()[1]
         ranges = _listen.peer_ranges(["127.0.0.0/8"], address)
         grant = _listen.grant_text(listener.fileno(), places, address, port, ranges, places)

@@ -178,3 +178,45 @@ reply. A valid shorter file can also hide a lost tail. Before adoption,
 define retry outcomes, distinguish a torn suffix from loss of acknowledged
 data under the chosen failure model, verify checkpoint ancestry and
 rotation, and inject failures across write, sync, recovery and repair.
+
+## Bounded peer admission
+
+The optional [admission writer](../engine/hybrid/admission.crk) accepts up
+to 256 loopback peers. The standard writers retain their 64-peer limit.
+The larger service multiplexes 64 input slots across peers. Each slot
+holds one 12,020-byte CBU1 frame. A shared discard buffer adds one more
+frame, for 781,300 input bytes total. Per-peer state includes a header
+and a 16-byte outbound reply. The writer also retains its WAL assembly
+and latest-key buffers. The socket count and active request capacity are
+different limits.
+
+When no slot is free at the first fragment, the server validates the
+header and drains one fixed-size frame into discard space. A valid header
+earns the pair (0, 0) for temporary Busy. The request never reaches the
+writer. The same peer can retry the same version with bounded backoff.
+A retry may refer to a previously committed request. A full history has a
+separate reply with zero sequence and a nonzero high watermark. Invalid
+headers close that peer. The transport drops stalled and idle peers after
+30 seconds and never renews a partial input's deadline on each fragment.
+This cannot interrupt a blocking sync or bound a query's execution time.
+A Busy reply can wait for an in-progress publication.
+
+The Linux admission trial configures TCP_NODELAY and SO_KEEPALIVE on
+the granted listener. A test-only accept wrapper checks inheritance on
+every peer. It does not set the options. Other launchers need their own
+verification. The default pinned runtime and ordinary writer trials keep
+their existing settings. Each socket is written separately. The comparison
+records process RSS at 1, 64, 128 and 256 connected peers, then records
+the response to sequential retries while 64 fragmented frames occupy
+the pool. Kernel socket memory is outside process RSS.
+
+## Checksum comparison
+
+The checksum trial uses eight distinct 384,640-byte inputs and rotates
+four implementations through each timing position twice. FNV-1a 64 is
+the current version log digest. Portable slicing-by-eight CRC32C runs
+both with a fresh 8 KiB table and with a borrowed table initialized once
+before timing. Seed-zero XXH64 processes four 64-bit lanes per stripe.
+The reference implementation checks every result. Neither checksum speed
+nor hash width alone establishes the right integrity policy. The journal
+trial still uses CRC32C and retains the original CBJ1 byte layout.

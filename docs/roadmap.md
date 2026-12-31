@@ -11,6 +11,8 @@ proceed in parallel without delaying this milestone.
 
 [Single-shard execution and optional adapters](adapters.md)
 
+[Bounded request admission and socket capacity](service.md#bounded-peer-admission)
+
 ## What runs today
 
 The [Column guide](column.md) explains how to run the generated scan and

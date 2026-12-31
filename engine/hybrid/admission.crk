@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Experimental CBU1 service. Sequence and watermark both zero mean
+// insufficient admission slots. Retry the same version on the same socket.
+import "core:dir"
+import "core:host"
+import "core:path"
+import "core:server"
+import transport.{PEERS}
+import updates.{serve}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > PEERS { return 2 }
+    serve(PEERS, mut door, clock, ref folder) catch { return 3 }
+    return 0
+}

@@ -116,7 +116,7 @@ def instrument(src):
     let state = try reopen(ref folder, mut latest, mut trace)
     let initial = state.rows""")
     replace_once(updates, "Updates { state,", "Updates { trace, samples: move samples, pending: 0, state,")
-    run = "    try run(mut writer, mut door, clock, ref folder)"
+    run = "    try run(Updates, N, mut writer, mut door, clock, ref folder)"
     replace_once(updates, run, run + """
     for i in (initial * 11)..(writer.state.rows * 11) { print(writer.samples[i]) }""")
 

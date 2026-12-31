@@ -59,3 +59,30 @@ of writes from a stale owner. A lease without enforced fencing cannot
 provide that guarantee. Test partitions, stale read paths and failover
 before assigning recovery objectives. Single-process SIGKILL timings
 exclude failure detection, election, transfer and client reconnection.
+
+## Session and tenant limits
+
+The [admission experiment](service.md#bounded-peer-admission) leases
+one frame buffer at a time. A connection carries one ordered stream.
+Future pgwire transaction pooling needs a separate state machine. Pin
+the execution context through transaction end, abort or disconnect.
+Account for prepared statements, portals, session settings, cancellation
+and temporary objects before reusing a context. Limit per-tenant and
+global work separately. Reserve SQLSTATE 53300 for connection exhaustion
+in a future pgwire adapter. The current binary Busy reply has no SQL state.
+
+Test database-per-tenant routing with an authenticated identity bound to
+a server-owned directory capability. Never select a directory from a raw
+client path. Include tenant and generation in cache and retry keys.
+Retain capabilities and pinned files until all requests drain. Scrub
+worker scratch and session state before reassignment. Verify wrong-tenant
+denials, resource quotas, backup consistency and deletion across caches,
+WAL history, checkpoints and remote copies. A shared WAL would also
+require explicit tenant identity, replay and independent retention rules.
+
+The current sizing trial uses separate directories and fresh processes.
+It checks actual retained files and restored row identities. It cannot
+establish the memory cost of idle tenants, isolation inside a shared
+daemon or a safe tenant count. Directory entries and file blocks are
+filesystem-specific. A 16 KiB buffer per 10,000 idle peers alone would
+consume 156.25 MiB, before any worker arenas or kernel socket buffers.
