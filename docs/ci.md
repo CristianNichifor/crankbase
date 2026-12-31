@@ -168,3 +168,27 @@ acknowledged sequences. The Hybrid measurement checks WAL and manifest
 sizes at 1, 17, 255 and 256 committed rows and compares the sealed payload
 with the inputs. Each timed path runs once. File lengths and process reads
 cannot establish physical disk traffic.
+
+## Resident measurements
+
+[resident.py](../benchmarks/resident.py) compares a fresh selective
+process, a pinned loopback server using the same four-bit CRC and a
+pinned server using the eight-byte CRC. The Linux benchmark uses the
+pinned compiler's loopback grant helper to run prebuilt release executables
+with 4 MiB Crank heap limits. The functional test uses the source launcher.
+One CPU runs the client and the servers. The query checks the last column
+against the first, using the same two immutable segments for every path.
+After one warm-up per path, six repetitions of all six orders give
+36 samples per path. Every answer is checked against the row model.
+Launch through the first TCP answer is reported separately. An elapsed
+difference includes startup, metadata access, transport and encoding.
+It cannot isolate the cost of file opening.
+
+The same receipt reports fresh Hybrid single-row appends and warm Row
+pipe acknowledgements. Measure from sending one or four independent
+requests through receiving the last durable reply. Each writer starts
+empty and the first send is excluded from warm percentiles. The two
+Row stores must have identical WAL and manifest digests. A Row frame
+changes one key/value pair. A Hybrid append writes 1,500 values, starts
+a new process and replays its growing tail. Neither measures TCP writes.
+The benchmark reports nearest-rank p50, p95 and p99 with sample counts.

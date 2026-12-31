@@ -425,6 +425,11 @@ def render_directory(directory, ci=False):
                   "with one byte less failed as expected.", "", "### Measurements and validation"])
     for label, content in sections:
         lines.extend(["", "<details>", f"<summary>{label}</summary>", "", content.strip(), "", "</details>"])
+    if (directory / "resident.json").exists():
+        from resident import render as render_resident
+        resident = receipt("resident.json")
+        require(resident["profile"] == profile, "resident and scan profiles differ")
+        lines.extend(["", render_resident(resident)])
     return "\n".join(lines) + "\n"
 
 

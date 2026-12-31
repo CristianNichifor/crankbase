@@ -1,96 +1,10 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 import "core:binary"
 import "core:dir"
-import "core:fs"
 import "core:host"
 import "core:io"
-import "core:path"
-import layout.{HEADER_BYTES, MAX_SEGMENTS, Segment, check_header}
-import pax.{COLUMNS, PAGE_ROWS}
-import query.{Summary, begin, consume_segment}
+import projection.{read_selected}
 import report.{report}
-import store.{StoreError, read_manifest, segment_name}
-import stripes.{crc, read_checks}
-
-const STRIPE_BYTES: usize = PAGE_ROWS * 8
-
-fn decode_stripe(block: []u8, rows: usize, dest: mut []u64) -> StoreError!void {
-    for byte in block[rows * 8..] {
-        if byte != 0 { fail StoreError.NonzeroPadding }
-    }
-    for lane in 0..rows {
-        dest[lane] = try binary.read_u64(block, lane * 8, binary.Endian.Little)
-    }
-}
-
-// Include all padding bytes in the running checksum, even for one live row.
-fn read_stripe(file: mut host.FileAccess, offset: usize, rows: usize, dest: mut []u64, previous: u32) -> StoreError!u32 {
-    mut block = [STRIPE_BYTES]u8 { repeat 0 }
-    try fs.read_exact_at(mut file, mut block, offset as u64)
-    try decode_stripe(block, rows, mut dest)
-    return crc(previous, block)
-}
-
-// This path verifies only the key and requested column. The full reader
-// remains responsible for validating the complete segment checksum.
-fn read_segment(folder: ref host.DirectoryAccess, entry: Segment, width: usize, column: usize, state: mut Summary) -> StoreError!void {
-    mut checks = [COLUMNS]u32 { repeat 0 }
-    try read_checks(ref folder, entry, width, mut checks[0..width])
-    mut heap = system_allocator()
-    let name = try path.parse(mut heap, segment_name(entry.segment_id))
-    mut file = try dir.open_read(ref folder, ref name)
-    defer fs.discard(move file)
-
-    mut header = [HEADER_BYTES]u8 { repeat 0 }
-    try fs.read_exact(mut file, mut header)
-    let _ = try check_header(header, width, entry)
-    let pages = 1 + (entry.rows - 1) / PAGE_ROWS
-    let page_bytes = width * STRIPE_BYTES
-    let expected = HEADER_BYTES + pages * page_bytes
-    if try fs.size(ref file) != expected as u64 { fail StoreError.WrongFileLength }
-
-    mut page = [2 * PAGE_ROWS]u64 { repeat 0 }
-    mut keys: u32 = 0
-    mut values: u32 = 0
-    mut remaining = entry.rows
-    for i in 0..pages {
-        let start = HEADER_BYTES + i * page_bytes
-        mut live = remaining
-        if live > PAGE_ROWS { live = PAGE_ROWS }
-        keys = try read_stripe(mut file, start, live, mut page[0..PAGE_ROWS], keys)
-        if column != 0 {
-            let offset = start + column * STRIPE_BYTES
-            values = try read_stripe(mut file, offset, live, mut page[PAGE_ROWS..], values)
-        }
-        let cells = state.columns * PAGE_ROWS
-        try consume_segment(mut state, page[0..cells], live)
-        remaining -= live
-    }
-    if keys != checks[0] or (column != 0 and values != checks[column]) {
-        fail StoreError.SegmentMismatch
-    }
-}
-
-fn read_selected(folder: ref host.DirectoryAccess, column: usize) -> StoreError!Summary {
-    let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
-    mut entries = [MAX_SEGMENTS]Segment { repeat blank }
-    let manifest = try read_manifest(ref folder, mut entries)
-    if column >= manifest.width { fail StoreError.BadColumn }
-
-    // Pack the requested column immediately after the keys, or borrow the
-    // keys directly for column zero. Only report after every CRC matches.
-    mut projection: usize = 0
-    if column != 0 { projection = 1 }
-    mut state = try begin(projection + 1, projection)
-    for i in 0..manifest.count {
-        try read_segment(ref folder, entries[i], manifest.width, column, mut state)
-    }
-    // The accumulator already charged skipped cells inside the narrow page.
-    // Count each omitted column once per live row in the original schema.
-    state.skipped += (manifest.width - state.columns) as u64 * (state.rows as u64)
-    state.columns = manifest.width
-    return state
-}
 
 fn main(system: host.Host) -> i32 {
     mut request = [2]u8 { repeat 0 }
@@ -105,23 +19,4 @@ fn main(system: host.Host) -> i32 {
     let result = read_selected(ref folder, column as usize) catch { return 1 }
     report(result, column as usize)
     return 0
-}
-
-fn bad_padding(block: []u8, dest: mut []u64) -> bool {
-    decode_stripe(block, 1, mut dest) catch |why| { return why == StoreError.NonzeroPadding }
-    return false
-}
-
-test "short stripes require canonical padding through the last lane" {
-    mut block = [STRIPE_BYTES]u8 { repeat 0 }
-    mut dest = [PAGE_ROWS]u64 { repeat 42 }
-    block[0] = 3
-    block[1] = 1
-    try decode_stripe(block, 1, mut dest)
-    assert_equal(dest[0], 259)
-    assert_equal(dest[PAGE_ROWS - 1], 42)
-    block[STRIPE_BYTES - 1] = 128
-    assert(bad_padding(block, mut dest))
-    try decode_stripe(block, PAGE_ROWS, mut dest)
-    assert_equal(dest[PAGE_ROWS - 1], 0x8000000000000000)
 }

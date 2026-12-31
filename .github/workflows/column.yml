@@ -129,7 +129,7 @@ jobs:
         if: env.PROFILE == 'chunk'
         run: |
           mkdir -p "$RUNNER_TEMP/row-store"
-          for entry in loader reader selective indexer; do
+          for entry in loader reader selective indexer server; do
             limit=4MiB
             if [[ "$entry" == loader ]]; then limit=8MiB; fi
             ../crank-lang/crank build "engine/column/$entry.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/$entry"
@@ -186,6 +186,11 @@ jobs:
         run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
       - name: Validate benchmark receipts and publish the run summary
         run: python3 benchmarks/summary.py --ci "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure warm TCP projections and durable Row replies
+        if: env.PROFILE == 'chunk'
+        run: |
+          python3 benchmarks/resident.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \
+            --receipt "$RUNNER_TEMP/resident.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Check out the isolated SIMD trial compiler
         if: inputs.kernel_trials
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -225,6 +230,7 @@ jobs:
             ${{ runner.temp }}/ingest.json
             ${{ runner.temp }}/widths.json
             ${{ runner.temp }}/writers.json
+            ${{ runner.temp }}/resident.json
             ${{ runner.temp }}/row-store/latency.json
             ${{ runner.temp }}/row-store/session.json
           if-no-files-found: error

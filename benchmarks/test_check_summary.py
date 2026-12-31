@@ -34,11 +34,11 @@ class EngineChecks(unittest.TestCase):
                              env={**os.environ, "STEPS_JSON": json.dumps(steps),
                                   "ENGINE_REV": "a" * 40, "COMPILER_REV": "b" * 40},
                              text=True, capture_output=True, check=True, timeout=30)
-        self.assertIn("1 failed · 1 cancelled · 1 passed · 1 skipped · 16 not run", run.stdout)
+        self.assertIn("1 failed · 1 cancelled · 1 passed · 1 skipped · 17 not run", run.stdout)
         self.assertIn("CrankBase `aaaaaaaaaaaa` · Crank `bbbbbbbbbbbb`", run.stdout)
         self.assertNotIn("secret", run.stdout)
         rows = [line for line in run.stdout.splitlines() if line.startswith("| ")][2:]
-        self.assertEqual(len(rows), 20)
+        self.assertEqual(len(rows), 21)
         self.assertTrue(rows[0].startswith("| Failed | Persisted snapshot"))
         self.assertIn("| Not run | Column formatting", run.stdout)
 
@@ -57,7 +57,7 @@ class EngineChecks(unittest.TestCase):
                    "hybrid second events=DWFWFRDD cases=28\n")
         steps = {key: {"outcome": "success"} for key in check_summary.CHECKS}
         report = check_summary.render(self.root, steps)
-        self.assertIn("20 passed · 435 injected faults verified", report)
+        self.assertIn("21 passed · 435 injected faults verified", report)
         for count in (104, 82, 56, 34, 55, 25, 79):
             self.assertIn(f"| {count} |", report)
         for outcome in ("failure", "cancelled", "skipped"):

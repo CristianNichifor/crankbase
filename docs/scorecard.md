@@ -89,3 +89,13 @@ python3 benchmarks/summary.py --ci docs/evidence/scorecard-ebc1010
 python3 benchmarks/summary.py docs/evidence/scorecard-ebc1010/matrix
 python3 benchmarks/summary.py --ci docs/evidence/scorecard-ebc1010/full
 ```
+
+## Bounded writer baseline
+
+[Run 53008858249](https://github.com/CristianNichifor/crankbase/actions/runs/53008858249)
+on an AMD EPYC 9V74 produced the [writer receipt](evidence/writers-6420e45.json).
+Four fresh Column appends read 30,721,408 regular-file bytes. One exclusive
+session read 3,072,688 bytes and produced identical files. Automatic Row
+grouping committed 128 pipelined requests in nine groups. Group boundaries
+can vary with pipe reads. The first 1,500-column Hybrid row used 12,020
+WAL bytes and a 64-byte manifest. File lengths exclude filesystem overhead.
