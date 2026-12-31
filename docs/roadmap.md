@@ -21,10 +21,11 @@ now include a full 65,536-update schedule, [one offline rotation](hybrid.md#cbj2
 and a restart after LSN 65,537. CBJ2 is the default for new bounded
 versioned stores. CVM1 remains available for existing stores and matched
 controls. A separate [online generation trial](hybrid.md#online-cbj2-generations)
-exercises two journal switches, background export and sealed snapshots
-with process-safe pins. P0 still needs combined active and sealed reads,
-reclamation under sustained reader load, generation recycling and Busy
-retries under sustained pressure.
+exercises two switches, live and sealed snapshots, selective reclamation
+and a paired export pacing trial. Reduced fixtures exercise metadata reuse
+past generation 16. P0 still needs full-size rollover under sustained
+reader and Busy retry pressure, bounded history retention beyond the
+128-generation limit and repeated latency trials before changing defaults.
 
 ## What runs today
 

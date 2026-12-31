@@ -14,6 +14,7 @@ pub const CLIENTS: usize = 64
 pub const PEERS: usize = 4096
 pub const SHORT: usize = 8
 pub const LONG: usize = 16
+pub const LIVE: usize = LONG + CLIENTS * REQUEST
 // The matched benchmark control waits for a writable event on every reply.
 const EAGER: bool = true
 
@@ -26,6 +27,9 @@ pub type Reply { accepted: bool, sequence: u64 }
 // Each entry point selects a concrete writer at compile time. Only the
 // received header reaches reply_size. submit sees a complete request.
 pub trait Writer {
+    // Only the online writer opts in to a shared live view.
+    fn view_capacity() -> usize { return 0 }
+    fn snapshot(self: ref Self, dest: mut []u8) -> Failure!usize { fail Failure.Storage }
     fn reply_size(self: ref Self, request: []u8) -> usize
     fn submit(self: mut Self, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply
     fn publish(self: mut Self, folder: ref host.DirectoryAccess) -> Failure!u64
@@ -91,28 +95,36 @@ fn discard(comptime T: Type, writer: ref T, door: mut server.Server, client: mut
     return client.received == REQUEST
 }
 
-fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.Event, client: mut Client, request: mut []u8, clock: time.Clock, busy: bool) -> server.Error!bool where T: Writer {
+fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.Event, client: mut Client, requests: mut []u8, slot: usize, tail: usize, clock: time.Clock) -> server.Error!bool where T: Writer {
     if event.expired { fail server.Error.Lost }
-    if client.received < REQUEST {
-        if busy { return try discard(ref writer, mut door, mut client, mut request) }
-        let n = try server.read(mut door, event.peer, mut request[client.received..])
-        if n == 0 { fail server.Error.Lost }
-        client.received += n
-        if client.received >= HEADER_BYTES and client.length == 0 {
-            client.length = Writer.reply_size(ref writer, request[0..HEADER_BYTES])
-            if client.length != SHORT and client.length != LONG { fail server.Error.Lost }
-        }
-        return client.received == REQUEST
+    if client.received == REQUEST {
+        try drain(mut door, mut client, clock, false, requests[tail..])
+        return false
     }
-    try drain(mut door, mut client, clock, false)
-    return false
+    let start = slot * REQUEST
+    let end = start + REQUEST
+    if slot == CLIENTS { return try discard(ref writer, mut door, mut client, mut requests[start..end]) }
+    let n = try server.read(mut door, event.peer, mut requests[start + client.received..end])
+    if n == 0 { fail server.Error.Lost }
+    client.received += n
+    if client.received >= HEADER_BYTES and client.length == 0 {
+        client.length = Writer.reply_size(ref writer, requests[start..start + HEADER_BYTES])
+        if client.length != SHORT and client.length != LONG {
+            if client.length != LIVE or Writer.view_capacity(T) != LIVE { fail server.Error.Lost }
+        }
+    }
+    return client.received == REQUEST
 }
 
 // One nonblocking write per peer per turn. The first attempt still has
 // read interest. Only a short write (including zero) needs a watch change.
 // Subsequent attempts keep the original deadline until the reply is sent.
-fn drain(door: mut server.Server, client: mut Client, clock: time.Clock, first: bool) -> server.Error!void {
-    client.sent += try server.write(mut door, client.peer, client.reply[client.sent..client.length])
+fn drain(door: mut server.Server, client: mut Client, clock: time.Clock, first: bool, view: []u8) -> server.Error!void {
+    if client.length > LONG {
+        client.sent += try server.write(mut door, client.peer, view[client.sent..client.length])
+    } else {
+        client.sent += try server.write(mut door, client.peer, client.reply[client.sent..client.length])
+    }
     if client.sent == client.length {
         client.received = 0
         client.sent = 0
@@ -162,7 +174,13 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
     // experiment adds one shared discard buffer for all saturated peers.
     mut count = CLIENTS
     if N > CLIENTS { count += 1 }
-    mut requests = try buffer.fill(mut heap, REQUEST * count, 0 as u8)
+    // Online snapshots use a single tail buffer. Its owner holds it until
+    // the last byte is sent, the peer disconnects or its deadline expires.
+    let extra = Writer.view_capacity(T)
+    if extra != 0 and (N != CLIENTS or extra != LIVE) { fail Failure.Storage }
+    let tail = REQUEST * count
+    mut requests = try buffer.fill(mut heap, tail + extra, 0 as u8)
+    mut owner = PEERS
     let rejected = Reply { accepted: false, sequence: 0 }
     let none = server.nobody()
     let idle = blank(none.peer)
@@ -211,16 +229,18 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
                 slot = clients[id].slot
             }
             let start = slot * REQUEST
-            let ready = step(ref writer, mut door, event, mut clients[id], mut requests[start..start + REQUEST], clock, slot == CLIENTS) catch |why| {
+            let ready = step(ref writer, mut door, event, mut clients[id], mut requests, slot, tail, clock) catch |why| {
                 if why == server.Error.NotReady {
                     if N > CLIENTS and clients[id].received == 0 { release(mut available, mut clients[id]) }
                     continue
                 }
                 if N > CLIENTS { release(mut available, mut clients[id]) }
+                if owner == id { owner = PEERS }
                 server.drop(mut door, event.peer)
                 clients[id] = idle
                 continue
             }
+            if owner == id and clients[id].received == 0 { owner = PEERS }
             if ready {
                 if N > CLIENTS and slot == CLIENTS {
                     busy[at] = true
@@ -255,6 +275,18 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
                 clients[id].reply = [LONG]u8 { repeat 0 }
             } else {
                 if !replies[at].accepted { continue }
+                if clients[id].length == LIVE {
+                    if owner == PEERS {
+                        let size = try Writer.snapshot(ref writer, mut requests[tail..])
+                        if size < LONG or size > LIVE { fail Failure.Storage }
+                        clients[id].length = size
+                        if size > LONG { owner = id }
+                    } else {
+                        // A count beyond the maximum is a retryable Busy.
+                        replies[at].sequence = (CLIENTS + 1) as u64
+                        clients[id].length = LONG
+                    }
+                }
                 let first = try binary.write_u64(mut clients[id].reply, 0, replies[at].sequence, binary.Endian.Little)
                 if clients[id].length == LONG {
                     let end = try binary.write_u64(mut clients[id].reply, first, high, binary.Endian.Little)
@@ -266,10 +298,11 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
                 server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
                 continue
             }
-            drain(mut door, mut clients[id], clock, true) catch {
+            drain(mut door, mut clients[id], clock, true, requests[tail..]) catch {
                 server.drop(mut door, clients[id].peer)
                 clients[id] = idle
             }
+            if owner == id and clients[id].received == 0 { owner = PEERS }
         }
         if turn.incoming and !stopping { try accept_peers(mut door, mut clients, clock) }
     }

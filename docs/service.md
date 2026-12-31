@@ -364,3 +364,21 @@ The verifier reconstructs the indexed segment bytes from the schedule,
 checks group lengths and captured seals against both manifests and the
 active pointer, and checks the remaining journal and retry bytes. Two
 switches on one runner do not establish a tail latency guarantee.
+
+Keep the first journal pinned through the second publication. Verify
+that the second journal disappears and compare the live response at
+131,073 before and after restart, including its 63 unchanged keys.
+
+For the interference diagnostic, reuse the first immutable journal in
+two fresh stores. Warm each writer with the same retry, then schedule
+65,536 new updates while exporting generation one. Run unpaced first
+and paced second. Check identical checkpoint files, reconstruct each
+successor from ACK order and captured seals, and verify its live view
+after restart. The two schedules may yield different commit groups.
+
+The Linux diagnostic binaries wrap successful writes and syncs, storing
+timestamps outside the Crank heap. Their RSS includes touched trace pages.
+The report separates journal, switch and export calls. It bounds overlap
+when short writes share one trace entry. A long gap between replies can
+include client scheduling, blocked storage and other work. One ordered
+pair cannot distinguish those causes or eliminate cache and host effects.

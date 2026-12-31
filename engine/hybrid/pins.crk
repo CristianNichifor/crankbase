@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 module pins
+import "core:binary"
 import "core:dir"
 import "core:file_lock"
 import "core:fs"
 import "core:host"
 import "core:path"
+import layout.{SEED, hash_from}
 
 // Each process claims a distinct marker *before* selecting its generation
 // files. A reclaimer checks these names *after* publishing the replacement.
 // Thus an older reader is visible until it finishes, and a reader arriving
-// after the check can only select the replacement. Pins are conservative
-// across all generations. A crash can delay reclamation but never enable it.
+// after the check can only select the replacement. Empty markers protect
+// every journal until the owner atomically narrows the marker once.
+// Markers never move between slots while selected files are in use.
 const SLOTS: usize = 64
-pub error PinError { include fs.Error, include path.Error, PinsFull }
+const MAGIC: u64 = 0x314e5043
+const WORDS: usize = 2
+const BYTES: usize = 32
+pub error PinError { include fs.Error, include path.Error, include binary.Error, PinsFull, BadPin }
+pub type Pins { bits: [WORDS]u64 }
 
 fn marker(slot: usize) -> [6]u8 {
     return [6]u8 { 'P', 'I', 'N', '.', '0' + (slot / 10) as u8, '0' + (slot % 10) as u8 }
@@ -46,20 +53,109 @@ pub fn release_pin(folder: ref host.DirectoryAccess, slot: usize) {
     file_lock.discard(ref folder, ref name)
 }
 
-pub fn pinned(folder: ref host.DirectoryAccess) -> PinError!bool {
+fn bit(index: usize) -> u64 {
+    return (1 as u64) << ((index % 64) as u64)
+}
+
+fn encode(digests: []u64, data: mut []u8) -> PinError!void {
+    if digests.len > WORDS * 64 or data.len != BYTES { fail PinError.BadPin }
+    mut bits = [WORDS]u64 { repeat 0 }
+    for i in 0..digests.len {
+        // A nonzero digest names an immutable PAX segment. Only the
+        // journals chosen by this reader can delay journal reclamation.
+        if digests[i] == 0 { bits[i / 64] |= bit(i) }
+    }
+    let start = try binary.write_u64(mut data, 0, MAGIC, binary.Endian.Little)
+    for i in 0..WORDS {
+        let written = try binary.write_u64(mut data, start + i * 8, bits[i], binary.Endian.Little)
+    }
+    let hash = hash_from(SEED, data[0..BYTES - 8])
+    let end = try binary.write_u64(mut data, BYTES - 8, hash, binary.Endian.Little)
+}
+
+// The caller must capture all journal choices while holding its original
+// empty marker and keep the narrowed marker through the final access.
+pub fn narrow_pin(folder: ref host.DirectoryAccess, slot: usize, digests: []u64) -> PinError!void {
+    if slot >= SLOTS { fail PinError.BadPin }
+    mut data = [BYTES]u8 { repeat 0 }
+    try encode(digests, mut data)
     mut heap = system_allocator()
-    // Probe fixed names instead of relying on a consistent directory
-    // enumeration while other processes acquire and release slots.
+    let name = try path.parse(mut heap, marker(slot))
+    try dir.replace_file(ref folder, ref name, data)
+}
+
+fn all_pins() -> Pins {
+    return Pins { bits: [WORDS]u64 { repeat int.max_value(u64) } }
+}
+
+fn decode(data: []u8) -> PinError!Pins {
+    if data.len != BYTES { return all_pins() }
+    let magic = try binary.read_u64(data, 0, binary.Endian.Little)
+    let hash = try binary.read_u64(data, BYTES - 8, binary.Endian.Little)
+    if magic != MAGIC or hash != hash_from(SEED, data[0..BYTES - 8]) { return all_pins() }
+    mut result = Pins { bits: [WORDS]u64 { repeat 0 } }
+    for i in 0..WORDS {
+        result.bits[i] = try binary.read_u64(data, 8 + i * 8, binary.Endian.Little)
+    }
+    return result
+}
+
+pub fn held(pins: Pins, gen: usize) -> bool {
+    if gen == 0 or gen > WORDS * 64 { return true }
+    let index = gen - 1
+    return (pins.bits[index / 64] & bit(index)) != 0
+}
+
+pub fn read_pins(folder: ref host.DirectoryAccess) -> PinError!Pins {
+    mut heap = system_allocator()
+    mut result = Pins { bits: [WORDS]u64 { repeat 0 } }
+    // Scan fixed names once after durable publication. A racing replacement
+    // leaves this descriptor attached to either the conservative marker or
+    // its complete, narrowed successor. An unknown marker delays cleanup.
     for slot in 0..SLOTS {
         let name = try path.parse(mut heap, marker(slot))
-        let file = dir.open_read(ref folder, ref name) catch |why| {
+        mut file = dir.open_read(ref folder, ref name) catch |why| {
             if why == fs.Error.NotFound { continue }
             fail why
         }
-        fs.discard(move file)
-        return true
+        defer fs.discard(move file)
+        if try fs.size(ref file) != BYTES as u64 { return all_pins() }
+        mut data = [BYTES]u8 { repeat 0 }
+        try fs.read_exact(mut file, mut data)
+        let selected = try decode(data)
+        for i in 0..WORDS { result.bits[i] |= selected.bits[i] }
     }
-    return false
+    return result
+}
+
+test "only selected journals remain pinned across mask words" {
+    mut digests = [128]u64 { repeat 17 }
+    digests[0] = 0
+    digests[63] = 0
+    digests[64] = 0
+    digests[127] = 0
+    mut data = [BYTES]u8 { repeat 0 }
+    try encode(digests, mut data)
+    let selected = try decode(data)
+    for gen in 1..129 {
+        assert(held(selected, gen) == (gen == 1 or gen == 64 or gen == 65 or gen == 128))
+    }
+    assert(held(selected, 0))
+    assert(held(selected, 129))
+    try encode(digests[0..0], mut data)
+    let empty = try decode(data)
+    assert(!held(empty, 1))
+    assert(!held(empty, 128))
+}
+
+test "empty, truncated or corrupt pin protects all journals" {
+    mut data = [BYTES]u8 { repeat 0 }
+    try encode([2]u64 { 4, 8 }, mut data)
+    assert(held(try decode(data[0..0]), 1))
+    assert(held(try decode(data[0..31]), 64))
+    data[8] ^= 1
+    assert(held(try decode(data), 2))
+    assert(held(try decode(data), 128))
 }
 
 test "pin markers have exactly 64 canonical names" {

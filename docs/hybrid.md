@@ -250,14 +250,39 @@ the sealed high LSN and waits for one ASCII `R` byte on stdin. The line
 announces the boundary only. Check the exit status before accepting any
 output. Active updates are excluded. The writer also pins during restart.
 
-After durable manifest publication the exporter checks every pin slot.
-Any pin defers all journal reclamation. This conservative process-wide
-protocol can retain more disk space than per-generation counts. A killed
-process may leave a pin or lock behind. Confirm the owner has exited
-before removing the stale marker. Immutable PAX generations stay on disk.
+Before reporting its boundary the reader atomically replaces its empty
+pin with a checksummed 128-bit mask of the journals it selected. After
+durable manifest publication the exporter checks all 64 slots. Empty or
+invalid pins protect every journal. Otherwise it can remove published
+journals absent from the union of masks. Run the exporter again after
+readers leave. A killed process may leave a pin or lock behind. Confirm
+the owner has exited before removing the stale marker. Immutable PAX
+generations stay on disk.
 
-There are 16 journal slots, with at most 15 sealed generations. A full
-sixteenth journal remains active and accepts exact latest retries. New
-versions receive the capacity response. The sealed reader therefore
-cannot see the terminal active span. This bounded experiment does not
-replace the default writer or provide a live view of unsealed updates.
+Through generation 16 the original pointer layout is unchanged. From
+generation 17 onward, version 2 of the 296-byte pointer holds the last
+15 seals in a ring. The active slot holds the retired generation count
+and a cumulative checksum of those exact 64-byte manifests. Startup
+rechecks that chain. A full writer waits for publication of the oldest
+required checkpoint by refusing new versions with sequence zero. Exact
+latest retries still work. A later submission can resume the switch.
+Generation 128 is the final active span. This bounds metadata, while
+recovery and export still scale with retained history.
+
+### Live reads and paced export
+
+Only the experimental online writer accepts a 12,020-byte `CBL1` request.
+Use the normal little-endian width of 1,500 and zero all remaining bytes.
+The response starts with two little-endian u64 values, record count and
+published high LSN. Read that many full CBU1 records in ascending key
+order. Count 65 means Busy with no body. Retry on the same connection.
+One shared 769,296-byte output buffer holds a copy of the latest versions
+across sealed and active data after publication. A slow receiver can
+occupy this buffer while writes continue. The separate pinned reader
+still provides a sealed-only view.
+
+Run `paced_generation.crk` in place of `export_generation.crk` to limit
+PAX payload writes to 96 MiB/s. It budgets each slice of at most 128 KiB
+using monotonic elapsed time. Reads, metadata, kernel writeback and sync
+calls remain outside that budget. Both exporters use the same lock,
+validation, publication and cleanup rules.

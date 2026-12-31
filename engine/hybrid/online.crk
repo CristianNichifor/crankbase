@@ -8,11 +8,12 @@ import "core:fs"
 import "core:host"
 import "core:path"
 import "core:server"
-import generations.{GenError, Head, MAX, SPAN, active, file_name, replay_log, replay_sealed, switch_to}
+import generations.{GenError, Head, MAX, SPAN, active, retire, initial_head, file_name, replay_log, replay_sealed, switch_to}
 import journal.{CBJ2, HEADER, FOOTER64, LIMIT, seal_after}
 import layout.{SEED, hash_from}
 import pins.{PinError, acquire_pin, pin_name, release_pin}
-import transport.{REQUEST, CLIENTS, LONG, Failure, Reply, Writer, run}
+import live_current.{valid_live, encode_live}
+import transport.{REQUEST, CLIENTS, LONG, LIVE, Failure, Reply, Writer, run}
 import versions.{KEYS, GROUP, VersionError, Versions, from_generation, journal_high, mark_synced, stage_bounded, valid_update}
 
 error OpenError { include VersionError, include GenError, include PinError, include Failure }
@@ -47,6 +48,7 @@ fn append(folder: ref host.DirectoryAccess, gen: usize, end: u64, data: []u8) ->
 fn cutover(writer: mut Online, folder: ref host.DirectoryAccess) -> OpenError!void {
     if writer.state.rows != writer.head.gen * SPAN or writer.head.gen == MAX { return }
     let started = time.now(writer.clock)
+    if !try retire(ref folder, mut writer.head) { return }
     let slot = writer.head.gen - 1
     writer.head.sizes[slot] = writer.end
     writer.head.seals[slot] = writer.ancestry
@@ -73,14 +75,35 @@ fn commit(writer: mut Online, folder: ref host.DirectoryAccess) -> OpenError!voi
 }
 
 impl Writer for Online {
+    fn view_capacity() -> usize { return LIVE }
+
+    fn snapshot(self: ref Online, dest: mut []u8) -> Failure!usize {
+        let high = journal_high(ref self.state) as u64
+        if high != self.state.rows as u64 { fail Failure.Storage }
+        return try encode_live(self.latest, high, mut dest)
+    }
+
     fn reply_size(self: ref Online, request: []u8) -> usize {
+        if valid_live(request) { return LIVE }
         if valid_update(request) { return LONG }
         return 0
     }
 
     fn submit(self: mut Online, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
-        let sequence = stage_bounded(mut self.state, mut self.latest, mut self.group[HEADER..HEADER + GROUP * REQUEST], request, MAX * SPAN) catch fail Failure.Storage
-        if sequence == (MAX * SPAN + 1) as u64 { return Reply { accepted: true, sequence: 0 } }
+        if kind == LIVE {
+            for byte in request[20..] {
+                if byte != 0 { return Reply { accepted: false, sequence: 0 } }
+            }
+            return Reply { accepted: true, sequence: 0 }
+        }
+        // A full ring can resume when the exporter publishes its oldest
+        // checkpoint. Until then, capacity refusal preserves latest retries.
+        if self.state.rows == self.head.gen * SPAN {
+            cutover(mut self, ref folder) catch fail Failure.Storage
+        }
+        let capacity = self.head.gen * SPAN
+        let sequence = stage_bounded(mut self.state, mut self.latest, mut self.group[HEADER..HEADER + GROUP * REQUEST], request, capacity) catch fail Failure.Storage
+        if sequence == (capacity + 1) as u64 { return Reply { accepted: true, sequence: 0 } }
         // Split a readiness turn at a generation boundary. All responses,
         // including exact retries, remain withheld until the final publish.
         if self.state.rows == self.head.gen * SPAN {
@@ -104,7 +127,7 @@ fn reserved(name: []u8) -> bool {
 fn open_head(folder: ref host.DirectoryAccess) -> OpenError!Head {
     let head = active(ref folder) catch |why| {
         if why != GenError.NotFound { fail why }
-        let initial = Head { gen: 1, sizes: [MAX]u64 { repeat 0 }, seals: [MAX]u64 { repeat 0 } }
+        let initial = initial_head()
         try inspect(ref folder, ref initial, true)
         try switch_to(ref folder, ref initial)
         return initial
@@ -165,6 +188,10 @@ fn reopen(folder: ref host.DirectoryAccess, clock: time.Clock) -> OpenError!Onli
     let group = try buffer.fill(mut heap, HEADER + REQUEST * GROUP + FOOTER64, 0 as u8)
     mut writer = Online { head, state, latest: move latest, group: move group, end: prefix.valid_bytes, ancestry: prefix.ancestry, clock, durations: [MAX]i64 { repeat 0 } }
     try cutover(mut writer, ref folder)
+    // An unpublished checkpoint prevents even creating the successor.
+    if writer.head.gen < MAX and writer.state.rows == writer.head.gen * SPAN {
+        try require_absent(ref folder, writer.head.gen + 1)
+    }
     return move writer
 }
 

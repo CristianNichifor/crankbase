@@ -12,13 +12,14 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic, sleep
+from time import monotonic, monotonic_ns, sleep
 import unittest
 from unittest.mock import patch
 
 
 SPAN = 8
-MAX_GENERATIONS = 16
+SLOTS = 16
+LIVE = struct.pack("<4sHHIQ", b"CBL1", 1500, 0, 0, 0) + bytes(12000)
 
 
 def build(compiler, out):
@@ -32,15 +33,17 @@ def build(compiler, out):
         shutil.copytree(root / "column", src.parent / "column")
         replace_once(src / "generations.crk", "pub const SPAN: usize = 65536",
                      f"pub const SPAN: usize = {SPAN}")
-        for entry in ("online", "export_generation", "pinned_current"):
+        for entry in ("online", "export_generation", "pinned_current", "paced_generation"):
             target = out / entry
             subprocess.run([sys.executable, compiler / "crank", "build", src / f"{entry}.crk",
                             "--target", "native", "--release", "--memory-limit", "8MiB", "-o", target],
                            stdout=sys.stderr, timeout=180, check=True)
-            if entry != "pinned_current":
+            if entry != "paced_generation":
                 subprocess.run(["clang", "-std=gnu11", "-O1", target / "module.c",
                                 Path(__file__).with_name("generation_gate.c"), "-Wl,--wrap=write",
-                                "-Wl,--wrap=renameat", "-Wl,--wrap=unlinkat", "-lm", "-o", target / "gate"],
+                                "-Wl,--wrap=renameat", "-Wl,--wrap=unlinkat", "-Wl,--wrap=fsync",
+                                "-Wl,--wrap=send",
+                                "-lm", "-o", target / "gate"],
                                timeout=120, check=True)
 
 
@@ -93,8 +96,8 @@ class Generations(unittest.TestCase):
             peer.sendall(packet(key, version))
             self.assertEqual(receive(peer), (seq, high))
 
-    def export(self, expected):
-        result = subprocess.run([exporter], cwd=self.root, timeout=30, check=True, capture_output=True)
+    def export(self, expected, program=None):
+        result = subprocess.run([program or exporter], cwd=self.root, timeout=30, check=True, capture_output=True)
         self.assertEqual(result.stdout, f"{expected}\n".encode())
 
     def journal(self, gen):
@@ -129,6 +132,15 @@ class Generations(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
 
+    def pins(self):
+        masks = []
+        for path in self.store.glob("PIN.*"):
+            record = path.read_bytes()
+            magic, low, high, digest = struct.unpack("<4Q", record)
+            self.assertEqual((magic, digest), (0x314E5043, checksum(record[:24])))
+            masks.append(low | (high << 64))
+        return sorted(masks)
+
     def test_suspended_export_preserves_pins_and_foreground_progress(self):
         with self.writer() as (peer, _):
             self.append(peer, 1, SPAN + 1)
@@ -152,11 +164,15 @@ class Generations(unittest.TestCase):
                     self.append(peer, SPAN * 2 + 1, SPAN * 3 + 1)
                     self.export(2)
                     self.export(3)
-                    self.assertTrue(all(self.journal(gen).exists() for gen in (1, 2, 3)))
+                    self.assertTrue(all(self.journal(gen).exists() for gen in (1, 2)))
+                    self.assertFalse(self.journal(3).exists())
+                    self.assertEqual(self.pins(), [1, 2])
                 self.export(0)
                 self.assertTrue(self.journal(1).exists())
+                self.assertFalse(self.journal(2).exists())
+                self.assertEqual(self.pins(), [1])
             self.export(0)
-            sizes, seals = [0] * MAX_GENERATIONS, [0] * MAX_GENERATIONS
+            sizes, seals = [0] * SLOTS, [0] * SLOTS
             for gen in (1, 2, 3):
                 self.assertFalse(self.journal(gen).exists())
                 sizes[gen - 1], seals[gen - 1] = self.validate_checkpoint(gen)
@@ -310,7 +326,7 @@ class Generations(unittest.TestCase):
                 self.assertEqual(receive(peer), (seq, SPAN + 1))
 
     def test_capacity_survives_restart_and_allows_exact_retries(self):
-        high = MAX_GENERATIONS * SPAN
+        high = SLOTS * SPAN
         with self.writer() as (peer, _):
             self.append(peer, 1, high)
             self.append_capacity(peer, high)
@@ -323,6 +339,186 @@ class Generations(unittest.TestCase):
         peer.sendall(packet(*list(rows(high + 1))[-1][:2]))
         self.assertEqual(receive(peer), (0, high))
         self.retry(peer, high)
+
+    def test_interrupted_pin_narrowing_cannot_enable_early_reclamation(self):
+        for fault in ("NB", "NA", "NE"):
+            with self.subTest(fault=fault):
+                for path in self.store.iterdir():
+                    path.unlink()
+                with self.writer() as (peer, _):
+                    self.append(peer, 1, SPAN)
+                result = subprocess.run([reader_gate], cwd=self.root, input=b"R", capture_output=True,
+                                        env=dict(os.environ, CB_GENERATION_FAULT=fault), timeout=10)
+                self.assertEqual((result.stdout, result.stderr), (b"", fault.encode()))
+                self.assertEqual(result.returncode, 3 if fault == "NE" else -signal.SIGKILL)
+                marker = self.store / "PIN.00"
+                if fault == "NE":
+                    self.assertFalse(marker.exists())
+                elif fault == "NB":
+                    self.assertEqual(marker.read_bytes(), b"")
+                else:
+                    self.assertEqual(self.pins(), [1])
+                self.export(1)
+                self.assertEqual(self.journal(1).exists(), fault != "NE")
+                if fault != "NE":
+                    # subprocess.run has reaped the failed reader.
+                    marker.unlink()
+                    self.export(0)
+                self.assertFalse(self.journal(1).exists())
+                with self.held_snapshot(SPAN):
+                    pass
+
+    def test_paced_export_preserves_active_progress_and_snapshot(self):
+        with self.writer() as (peer, _):
+            self.append(peer, 1, SPAN)
+            with self.held_snapshot(SPAN):
+                started = monotonic_ns()
+                self.export(1, paced)
+                elapsed = monotonic_ns() - started
+                # One physical page is charged even for the short fixture.
+                # This lower bound includes startup, so it only detects a
+                # violation. A slow host alone cannot prove effective pacing.
+                self.assertGreaterEqual(elapsed, 256 * WIDTH * 8 * 1_000_000_000 // (96 * 1024**2))
+                self.assertTrue(self.journal(1).is_file())
+                self.append(peer, SPAN + 1, 2 * SPAN)
+                self.export(2, paced)
+                self.assertFalse(self.journal(2).exists())
+                self.retry(peer, 2 * SPAN)
+            self.export(0, paced)
+            self.assertFalse(self.journal(1).exists())
+            self.validate_checkpoint(1)
+            self.validate_checkpoint(2)
+
+    def verify_view(self, peer, high, started=False):
+        if not started:
+            peer.sendall(LIVE)
+            self.assertEqual(receive(peer), (len(latest(high)), high))
+        expected = b"".join(packet(*row) for row in latest(high))
+        output = bytearray()
+        while len(output) < len(expected):
+            part = peer.recv(len(expected) - len(output))
+            self.assertTrue(part, "incomplete live response")
+            output.extend(part)
+        self.assertTrue(output == expected, "live snapshot differs from durable records")
+
+    def test_live_snapshot_includes_unsealed_versions_and_keeps_cold_keys(self):
+        with (patch.dict(os.environ, CB_HOLD_VIEW="1"),
+              self.writer(writer_gate) as (peer, _), connect(peer) as view):
+            self.verify_view(view, 0)
+            self.append(peer, 1, SPAN + 1)
+            view.sendall(LIVE[:15])
+            self.assertFalse(select.select([view], [], [], 0)[0])
+            view.sendall(LIVE[15:])
+            self.assertEqual(receive(view), (4, SPAN + 1))
+            self.append(peer, SPAN + 2, SPAN * 2 + 1)
+            self.export(1)
+            self.export(2)
+            peer.sendall(LIVE)
+            self.assertEqual(receive(peer), (65, SPAN * 2 + 1))
+            self.verify_view(view, SPAN + 1, started=True)
+            self.verify_view(peer, SPAN * 2 + 1)
+            with self.held_snapshot(SPAN * 2):
+                self.retry(peer, SPAN * 2 + 1)
+        with self.writer() as (peer, _):
+            self.verify_view(peer, SPAN * 2 + 1)
+            self.retry(peer, SPAN * 2 + 1)
+            self.append(peer, SPAN * 2 + 2, SPAN * 2 + 2)
+            self.verify_view(peer, SPAN * 2 + 2)
+
+    def test_live_snapshot_waits_for_durable_publication(self):
+        trace = self.root / "trace"
+        children = []
+        with patch.dict(os.environ, CB_GENERATION_FAULT="SP"), trace.open("wb") as sink:
+            with self.writer(writer_gate, on_start=children.append, stderr=sink) as (peer, _), connect(peer) as view:
+                self.verify_view(view, 0)
+                peer.sendall(packet(0, 1))
+                try:
+                    wait_stopped(children[0])
+                    view.sendall(LIVE)
+                    self.assertFalse(select.select([view, peer], [], [], 0)[0])
+                finally:
+                    children[0].send_signal(signal.SIGCONT)
+                self.assertEqual(receive(peer), (1, 1))
+                self.assertEqual(receive(view), (1, 1))
+                self.verify_view(view, 1, started=True)
+        self.assertEqual(trace.read_bytes(), b"SP")
+
+    def check_recycled_active(self, generation):
+        retired = generation - SLOTS
+        sizes, seals = [0] * SLOTS, [0] * SLOTS
+        slot = (generation - 1) % SLOTS
+        sizes[slot] = retired
+        seals[slot] = checksum(b"".join((self.store / f"m{i:016x}").read_bytes()
+                                        for i in range(1, retired + 1)))
+        for gen in range(retired + 1, generation):
+            window = list(rows(gen * SPAN))[-SPAN:]
+            groups = [group(row[2], [packet(*row)]) for row in window]
+            sizes[(gen - 1) % SLOTS] = sum(map(len, groups))
+            seals[(gen - 1) % SLOTS] = checksum(b"".join(item[:24] + item[-20:] for item in groups))
+        body = struct.pack("<36Q", 0x31474243, 2, SPAN, generation, *sizes, *seals)
+        self.assertEqual((self.store / "ACTIVE").read_bytes(), body + word(checksum(body)))
+
+    def test_repeated_recycling_retains_lsn_ancestry_and_cold_key_retries(self):
+        boundary = SLOTS * SPAN
+        with self.writer() as (peer, _):
+            self.append(peer, 1, boundary)
+            self.append_capacity(peer, boundary)
+            with self.held_snapshot(boundary - SPAN):
+                self.export(1)
+                self.assertTrue(self.journal(1).exists())
+                self.append(peer, boundary + 1, boundary + SPAN)
+                self.check_recycled_active(SLOTS + 1)
+                self.append_capacity(peer, boundary + SPAN)
+                self.export(2)
+                self.append(peer, boundary + SPAN + 1, boundary + SPAN + 1)
+                self.check_recycled_active(SLOTS + 2)
+            self.export(3)
+            for gen in range(1, 4):
+                self.assertFalse(self.journal(gen).exists())
+            self.retry(peer, boundary + SPAN + 1)
+        with self.writer() as (peer, _):
+            self.verify_view(peer, boundary + SPAN + 1)
+            self.append(peer, boundary + SPAN + 2, boundary + 2 * SPAN + 1)
+            self.check_recycled_active(SLOTS + 3)
+            self.retry(peer, boundary + 2 * SPAN + 1)
+        # Recomputed record checksums cannot conceal a changed retired seal.
+        manifest = self.store / "m0000000000000001"
+        original = manifest.read_bytes()
+        body = flip(original[:56], 40)
+        manifest.write_bytes(body + word(checksum(body)))
+        self.refuse(online)
+        manifest.write_bytes(original)
+        with self.held_snapshot(boundary + 2 * SPAN):
+            pass
+
+    def test_interrupted_slot_recycle_keeps_first_and_last_generations(self):
+        high = SLOTS * SPAN
+        for fault in ("RB", "RA", "RE"):
+            with self.subTest(fault=fault):
+                for path in self.store.iterdir():
+                    path.unlink()
+                trace = self.root / "trace"
+                children = []
+                status = 3 if fault == "RE" else -signal.SIGKILL
+                response = None
+                with patch.dict(os.environ, CB_GENERATION_FAULT=fault), trace.open("wb") as sink:
+                    with self.assertRaisesRegex(RuntimeError, f"server exited with {status}$"):
+                        with self.writer(writer_gate, on_start=children.append, stderr=sink) as (peer, _):
+                            self.append(peer, 1, high - 1)
+                            self.export(1)
+                            self.assertFalse(self.journal(1).exists())
+                            peer.sendall(packet(*list(rows(high))[-1][:2]))
+                            children[0].wait(timeout=10)
+                            response = drain(peer)
+                self.assertEqual(response, b"")
+                self.assertEqual(trace.read_bytes(), fault.encode())
+                if status < 0:
+                    (self.store / "VERSIONS.WRITER").unlink()
+                with self.writer() as (peer, _):
+                    self.retry(peer, high)
+                    self.append(peer, high + 1, high + 1)
+                    self.check_recycled_active(SLOTS + 1)
+                    self.verify_view(peer, high + 1)
 
     def test_reject_damaged_checkpoint_and_torn_tail(self):
         with self.writer() as (peer, _):
@@ -369,4 +565,6 @@ if __name__ == "__main__":
     exporter = out / "export_generation/program"
     export_gate = out / "export_generation/gate"
     reader = out / "pinned_current/program"
+    reader_gate = out / "pinned_current/gate"
+    paced = out / "paced_generation/program"
     native_main(argv=[__file__])

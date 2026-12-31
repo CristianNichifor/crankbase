@@ -3,7 +3,7 @@ module generation_pax
 import "col:store" as storage
 import "core:host"
 import journal.{Prefix, LIMIT}
-import journal_pax.{PaxError, build_segment, restore_segment}
+import journal_pax.{PaxError, WritePolicy, build_segment, restore_segment}
 
 // Every online generation spans the same number of versions. An arbitrary
 // segment ID or final LSN must never redirect recovery to a different file.
@@ -13,12 +13,12 @@ fn check(gen: usize, base: usize, rows: usize) -> PaxError!void {
     }
 }
 
-pub fn build_generation(folder: ref host.DirectoryAccess, gen: usize, base: usize, rows: usize, prefix: Prefix, versions: mut []u64) -> PaxError!u64 {
+pub fn build_generation(folder: ref host.DirectoryAccess, gen: usize, base: usize, rows: usize, prefix: Prefix, versions: mut []u64, policy: WritePolicy) -> PaxError!u64 {
     try check(gen, base, rows)
     if prefix.rows != base + rows { fail PaxError.BadCheckpoint }
     mut name = storage.segment_name(gen as u64)
     name[0] = 'j'
-    return try build_segment(ref folder, name, gen, base, prefix, mut versions)
+    return try build_segment(ref folder, name, gen, base, prefix, mut versions, policy)
 }
 
 pub fn restore_generation(folder: ref host.DirectoryAccess, gen: usize, base: usize, rows: usize, versions: mut []u64, latest: mut []u8) -> PaxError!u64 {
