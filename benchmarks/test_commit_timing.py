@@ -20,7 +20,7 @@ def probe():
     run["metrics"] = sustained.metrics(run, 2, 2)
     run["trace"] = [
         dict(sequence=i, high=2 if i <= 2 else 4, queue_wait_ns=q, prepare_ns=10, wal_write_ns=20,
-             fsync_ns=30, publish_ns=40, total_ns=q+100)
+             fsync_ns=30, publish_ns=40, total_ns=q+100, stage_ns=5, digest_ns=8, replace_ns=35)
         for i, q in enumerate((50, 20, 40, 10), 1)
     ]
     run["trace_sha256"] = sha256(encoded(run["trace"])).hexdigest()
@@ -50,7 +50,7 @@ class CommitTiming(unittest.TestCase):
         data = probe()
         timing.validate_trace(data)
         for field, value in (("sequence", 2), ("high", 1), ("queue_wait_ns", 1), ("fsync_ns", 0),
-                             ("wal_write_ns", -1), ("prepare_ns", True), ("total_ns", 151)):
+                             ("wal_write_ns", -1), ("prepare_ns", True), ("stage_ns", 51), ("digest_ns", 11), ("replace_ns", 41), ("total_ns", 151)):
             altered = deepcopy(data)
             altered["trace"][0][field] = value
             altered["trace_sha256"] = sha256(encoded(altered["trace"])).hexdigest()
@@ -80,6 +80,8 @@ class CommitTiming(unittest.TestCase):
     def test_replay_counts_shares_and_complementary_orders(self):
         data = receipt()
         result = data["trials"][0]["metrics"]
+        self.assertEqual(result["stages"]["commit_ns"]["p50_ns"], 100)
+        self.assertEqual(result["stages"]["stage_ns"]["p50_ns"], 5)
         self.assertEqual(result["requests"], 8)
         self.assertEqual(result["commits"], 4)
         self.assertEqual(result["shares"]["fsync_ns"], 8 * 30)

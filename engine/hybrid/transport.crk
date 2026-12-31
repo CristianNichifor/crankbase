@@ -11,6 +11,8 @@ pub const REQUEST: usize = HEADER_BYTES + WIDTH * 8
 pub const CLIENTS: usize = 64
 pub const SHORT: usize = 8
 pub const LONG: usize = 16
+// The matched benchmark control waits for a writable event on every reply.
+const EAGER: bool = true
 
 pub error Failure { include server.Error, include binary.Error, Storage }
 
@@ -50,15 +52,24 @@ fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.
         }
         return client.received == REQUEST
     }
-    client.sent += try server.write(mut door, event.peer, client.reply[client.sent..client.length])
+    try drain(mut door, mut client, clock, false)
+    return false
+}
+
+// One nonblocking write per peer per turn. The first attempt still has
+// read interest. Only a short write (including zero) needs a watch change.
+// Subsequent attempts keep the original deadline until the reply is sent.
+fn drain(door: mut server.Server, client: mut Client, clock: time.Clock, first: bool) -> server.Error!void {
+    client.sent += try server.write(mut door, client.peer, client.reply[client.sent..client.length])
     if client.sent == client.length {
         client.received = 0
         client.sent = 0
         client.length = 0
-        server.watch(mut door, event.peer, true, false)
-        server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
-    }
-    return false
+        if !first { server.watch(mut door, client.peer, true, false) }
+    } else if first {
+        server.watch(mut door, client.peer, false, true)
+    } else { return }
+    server.deadline(mut door, client.peer, time.now(clock) + time.from_seconds(30))
 }
 
 fn local(door: ref server.Server, peer: server.Peer) -> bool {
@@ -131,9 +142,16 @@ pub fn run(comptime T: Type, writer: mut T, door: mut server.Server, clock: time
             if clients[at].length == LONG {
                 let end = try binary.write_u64(mut clients[at].reply, first, high, binary.Endian.Little)
             }
-            let peer = clients[at].peer
-            server.watch(mut door, peer, false, true)
-            server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+            if !EAGER {
+                let peer = clients[at].peer
+                server.watch(mut door, peer, false, true)
+                server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+                continue
+            }
+            drain(mut door, mut clients[at], clock, true) catch {
+                server.drop(mut door, clients[at].peer)
+                clients[at] = idle
+            }
         }
         if turn.incoming and !stopping { try accept_peers(mut door, mut clients, clock) }
     }

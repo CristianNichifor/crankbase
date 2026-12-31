@@ -173,7 +173,9 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
    cycle. The [scorecard](ci.md#scorecard-and-regression-baseline)
    compares session acknowledgements with fresh-process writes.
    [Automatic grouping](row.md#automatic-group-commit) coalesces buffered
-   requests on one stream. [Loopback inserts](service.md) coalesce ready peers and verify durable replies through controlled process crashes. [Diagnostic trials](service.md) split queue, WAL write, sync and publication costs and compare group caps. P0 still needs a sustained workload beyond the fixed history limit.
+   requests on one stream. [Loopback inserts](service.md) coalesce ready peers and verify durable replies through controlled process crashes. [Diagnostic trials](service.md) measure staging, digest, WAL write, sync and manifest replacement.
+   Compare immediate and deferred replies at the same cap. Keep the WAL
+   digest and publication ordering intact when evaluating faster paths. P0 still needs a sustained workload beyond the fixed history limit.
    Keep the arena bounded, reject overflow before publication and never
    acknowledge a batch before its sync succeeds. Define checkpoint
    retention and replay after a generation switch.

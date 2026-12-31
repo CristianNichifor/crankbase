@@ -2,10 +2,12 @@
 """Check latency accounting, durable group boundaries and release of CPU masks."""
 
 import os
+import subprocess
 import unittest
 
 import latency
 import service
+import sustained
 
 
 class Service(unittest.TestCase):
@@ -50,7 +52,8 @@ class Service(unittest.TestCase):
         for topology, expected in [
             (["0"], (0, 0, 0)),
             (["0", "1"], (0, 1, 1)),
-            (["0-1", "0-1", "2"], (0, 2, 1)),
+            (["0,2", "unknown", "0,2"], (0, 1, 2)),
+            (["0-1", "0-1", "2"], (2, 0, 1)),
             (["0-1", "0-1", "2-3", "2-3"], (0, 2, 3)),
             (["0-1", "0-1", "2-3", "2-3", "4"], (0, 2, 4)),
         ]:
@@ -62,3 +65,40 @@ class Service(unittest.TestCase):
             latency.describe_placement(plan)
             with self.assertRaises(ValueError):
                 latency.describe_placement(dict(plan, worker=worker + 1))
+
+    def test_sparse_siblings_and_missing_topology(self):
+        cpus = [2, 11, 12, 21]
+        topology = {"2": "2,12", "11": "11,21", "12": "2,12", "21": "11,21"}
+        self.assertEqual(latency.choose(cpus, topology), (2, 11, 21))
+        topology["21"] = "21"
+        self.assertEqual(latency.choose(cpus, topology), (2, 11, 21))
+        plan = dict(available=cpus, siblings={str(cpu): "unknown" for cpu in cpus},
+                    server=2, client=21, worker=11)
+        self.assertIn("unverified", latency.describe_placement(plan))
+
+    def test_inherited_linux_thread_masks(self):
+        plan = latency.placement()
+        with latency.pinned(plan):
+            with latency.launching():
+                child = subprocess.Popen(["sleep", "10"])
+            try:
+                masks = latency.writer_masks(child.pid)
+                self.assertEqual(masks["server"], [[plan["server"]]])
+                self.assertEqual(masks["client"], [[plan["client"]]])
+            finally:
+                child.terminate()
+                child.wait(timeout=5)
+
+    def test_all_write_trials_replay_thread_masks(self):
+        plan = dict(server=2, client=11)
+        runs = [dict(cpu_masks=dict(server=[[2]], client=[[11], [11]])) for _ in range(4)]
+        data = dict(sustained=dict(runs=[runs[0]]), caps=dict(runs=[dict(observation=runs[1])]),
+                    timing=dict(trials=[dict(pairs=[dict(control=runs[2], probe=runs[3])])]))
+        self.assertIn("All 4", sustained.verify_placements(data, plan))
+        for run in runs:
+            for role, masks in (("client", [[11], [2]]), ("server", []), ("server", [[2, 3]])):
+                original = run["cpu_masks"][role]
+                run["cpu_masks"][role] = masks
+                with self.assertRaisesRegex(ValueError, role):
+                    sustained.verify_placements(data, plan)
+                run["cpu_masks"][role] = original

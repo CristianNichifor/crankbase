@@ -108,9 +108,16 @@ pub fn valid_update(request: []u8) -> bool {
     return valid_header(request, 0)
 }
 
-fn remember(state: mut Versions, latest: mut []u8, key: usize, data: []u8) -> void {
+// Check the destination bounds once per frame. The WAL batch and the
+// latest-key cache have independent lifetimes, even within a single turn.
+fn copy_frame(target: mut []u8, data: []u8) -> VersionError!void {
+    if data.len != FRAME or target.len != data.len { fail VersionError.BadBuffer }
+    for i in 0..data.len { target[i] = data[i] }
+}
+
+fn remember(state: mut Versions, latest: mut []u8, key: usize, data: []u8) -> VersionError!void {
     let at = key * FRAME
-    for i in 0..FRAME { latest[at + i] = data[i] }
+    try copy_frame(mut latest[at..at + FRAME], data)
     state.versions[key] += 1
     state.rows += 1
 }
@@ -144,7 +151,7 @@ fn validate(file: mut host.FileAccess, head: Commit, latest: mut []u8) -> Versio
         try fs.read_exact(mut file, mut frame)
         let key = try checked_key(frame, i + 1, state.versions)
         digest = hash_from(digest, frame)
-        remember(mut state, mut latest, key, frame)
+        try remember(mut state, mut latest, key, frame)
     }
     if digest != head.digest { fail VersionError.BadHistory }
     return state
@@ -184,9 +191,9 @@ pub fn stage_update(state: mut Versions, latest: mut []u8, group: mut []u8, requ
     let at = (state.rows - state.committed.rows) * FRAME
     if at == group.len { fail VersionError.BadBuffer }
     let sequence = (state.rows + 1) as u64
-    for i in 0..FRAME { group[at + i] = request[i] }
+    try copy_frame(mut group[at..at + FRAME], request)
     let end = try binary.write_u64(mut group, at + 12, sequence, binary.Endian.Little)
-    remember(mut state, mut latest, key, group[at..at + FRAME])
+    try remember(mut state, mut latest, key, group[at..at + FRAME])
     return sequence
 }
 

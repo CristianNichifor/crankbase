@@ -13,7 +13,8 @@ WAVES = {"chunk": 64, "smoke": 6}
 ORDERS = (("control", "probe"), ("probe", "control"))
 GROUP = ("prepare_ns", "wal_write_ns", "fsync_ns", "publish_ns")
 STAGES = ("queue_wait_ns", *GROUP)
-FIELDS = ("sequence", "high", *STAGES, "total_ns")
+PARTS = {"stage_ns": "queue_wait_ns", "digest_ns": "prepare_ns", "replace_ns": "publish_ns"}
+FIELDS = ("sequence", "high", *STAGES, "total_ns", *PARTS)
 
 
 def parse(raw, count):
@@ -44,13 +45,15 @@ def validate_trace(probe):
             raise ValueError("commit trace differs from TCP acknowledgement")
         if sum(entry[key] for key in STAGES) != entry["total_ns"]:
             raise ValueError("inconsistent commit duration")
+        if any(entry[k] > entry[parent] for k, parent in PARTS.items()):
+            raise ValueError("component exceeds its timing interval")
         # A group's publication finishes once, after each member's send and
         # before any of its replies. Consecutive groups cannot overlap.
         if previous is None or sequence > previous["high"]:
             earliest += entry["total_ns"]
             deadline = sample["end_ns"]
-        elif (entry["queue_wait_ns"] > previous["queue_wait_ns"]
-              or any(entry[k] != previous[k] for k in GROUP)):
+        elif (entry["queue_wait_ns"] + previous["stage_ns"] > previous["queue_wait_ns"]
+              or any(entry[k] != previous[k] for k in (*GROUP, "digest_ns", "replace_ns"))):
             raise ValueError("inconsistent timing within a durable group")
         earliest = max(earliest, sample["send_ns"] + entry["total_ns"])
         deadline = min(deadline, sample["end_ns"])
@@ -119,6 +122,9 @@ def pair_metrics(pairs, clients, waves):
     shares["outside_ns"] = total - lag - sum(row["total_ns"] for row in records)
     stages = {"queue_wait_ns": describe([entry["queue_wait_ns"] for entry in records])}
     stages.update({key: describe([entry[key] for entry in commits]) for key in GROUP})
+    stages["commit_ns"] = describe([sum(entry[k] for k in GROUP) for entry in commits])
+    for key in PARTS:
+        stages[key] = describe([entry[key] for entry in (records if key == "stage_ns" else commits)])
     return dict(elapsed={k: describe(v) for k, v in elapsed.items()}, stages=stages,
                 batch={k: sum(v) / len(v) for k, v in sizes.items()}, commits=len(commits),
                 requests=len(records), shares=shares, total_ns=total)
@@ -134,6 +140,8 @@ def render(data, profile):
              "| ---: | ---: | ---: | ---: | ---: |"]
     table = ["| Peers | Interval | Samples | p50 µs | p95 µs | p99 µs | Share of scheduled latency |",
              "| ---: | --- | ---: | ---: | ---: | ---: | ---: |"]
+    costs = ["| Peers | Stage request µs | Prepare incl. digest µs | Publish incl. replace µs | Commit p50 / p99 ms | Commit p50 <1 ms | Release p50 <1.5 ms |",
+             "| ---: | ---: | ---: | ---: | ---: | --- | --- |"]
     for trial, clients in zip(data["trials"], sustained.CLIENTS, strict=True):
         result = pair_metrics(trial["pairs"], clients, waves)
         if trial["metrics"] != result:
@@ -142,6 +150,15 @@ def render(data, profile):
         times = [f"{latency[v]['p50_ns']/1e6:.3f} / {latency[v]['p99_ns']/1e6:.3f}" for v in ORDERS[0]]
         lines.append(f"| {clients} | {result['requests']:,} | {times[0]} | {times[1]} | "
                      f"{result['batch']['control']:.2f} / {result['batch']['probe']:.2f} |")
+        timings = result["stages"]
+        commit = timings["commit_ns"]
+        def median_us(key):
+            return f"{timings[key]['p50_ns']/1000:.1f}"
+        costs.append(f"| {clients} | {median_us('stage_ns')} | {median_us('prepare_ns')} ({median_us('digest_ns')}) | "
+                     f"{median_us('publish_ns')} ({median_us('replace_ns')}) | "
+                     f"{commit['p50_ns']/1e6:.3f} / {commit['p99_ns']/1e6:.3f} | "
+                     f"{'Met' if commit['p50_ns'] < 1_000_000 else 'Missed'} | "
+                     f"{'Met' if latency['control']['p50_ns'] < 1_500_000 else 'Missed'} |")
         for key in ("driver_ns", *STAGES, "outside_ns"):
             share = result["shares"][key] * 100 / result["total_ns"]
             count = result["commits"] if key in GROUP else result["requests"]
@@ -150,7 +167,10 @@ def render(data, profile):
             table.append(f"| {clients} | `{key}` | {count:,} | {values} | {share:.1f}% |")
     lines.extend(["", f"Two pairs per client count, reversing order. Each build runs {waves} waves per pair "
                   "on a fresh store, one update per peer every 10 ms. Percentiles use scheduled arrivals. "
-                  "Probe instrumentation can change grouping and timing.", "", *table, "",
+                  "Probe instrumentation can change grouping and timing.", "", *costs, "",
+                  "The first three timings are medians. Parentheses show nested intervals. Commit spans "
+                  "preparation through durable publication once per group. It excludes staging and socket replies. "
+                  "Release latency uses scheduled arrival through acknowledgement in the paired control.", "", *table, "",
                   "The probe counts queue wait from receipt of the complete request through staging until "
                   "publication starts. This excludes polling and socket backlog. Prepare includes hashing, WAL open and size checks. "
                   "Fsync covers the WAL sync alone. Publish includes file close, manifest replacement and "

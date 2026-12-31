@@ -135,6 +135,48 @@ class Updates(unittest.TestCase):
             self.assertEqual([receive(peer), receive(peer)], [(257, 257), (258, 258)])
         self.verify(history + [(63, 5)])
 
+    def test_pipelined_retries_across_peers_with_unread_replies(self):
+        # Each peer owns a key. Hold back the first peer's reads until the
+        # others finish. No particular readiness order or batch size is required.
+        history = {}
+        with serve(compiler, updates, self.root) as (first, _), ExitStack() as stack:
+            peers = [first] + [stack.enter_context(connect(first)) for _ in range(3)]
+            versions = range(1, 9)
+            for key, peer in enumerate(peers):
+                peer.sendall(b"".join(packet(key, version) * 2 for version in versions))
+            groups = {}
+            total = len(peers) * len(versions)
+            for key in reversed(range(len(peers))):
+                peer = peers[key]
+                prior = 0
+                for version in versions:
+                    sequence, high = receive(peer)
+                    self.assertLess(prior, sequence)
+                    self.assertLessEqual(sequence, high)
+                    self.assertLessEqual(high, total)
+                    self.assertNotIn(sequence, history)
+                    history[sequence] = (key, version)
+                    groups[sequence] = high
+                    retry, prior = receive(peer)
+                    self.assertEqual(retry, sequence)
+                    self.assertLessEqual(high, prior)
+                    # A returned watermark must already be published. Later
+                    # commits may have replaced the manifest in the meantime.
+                    self.assertLessEqual(prior, struct.unpack("<8Q", self.head.read_bytes())[4])
+            high = 0
+            for sequence in range(1, total + 1):
+                if sequence > high:
+                    high = groups[sequence]
+                self.assertEqual(groups[sequence], high)
+            latest = packet(0, versions[-1])
+            first.sendall(latest + latest[:-1] + bytes([latest[-1] ^ 1]))
+            original = next(i for i, kv in history.items() if kv == (0, versions[-1]))
+            self.assertEqual(receive(first), (original, total))
+            self.assertEqual(drain(first), b"")
+            peers[1].sendall(packet(1, versions[-1] + 1))
+            self.assertEqual(receive(peers[1]), (total + 1, total + 1))
+        self.verify([history[i] for i in range(1, total + 1)] + [(1, versions[-1] + 1)])
+
     def test_simultaneous_identical_requests_and_conflicts(self):
         with serve(compiler, updates, self.root) as (a, _), connect(a) as b:
             for version in (1, 2):
@@ -250,6 +292,30 @@ class Updates(unittest.TestCase):
                     self.head.write_bytes(header)
                 self.read(None)
                 self.expect_refusal()
+
+    def test_manifest_replace_failure_with_pipelined_retry_never_replies(self):
+        # Force failure after WAL sync, before the manifest can be replaced.
+        saved = self.store / "saved"
+        children = []
+        replies = []
+        with self.assertRaisesRegex(RuntimeError, "server exited with 3$"):
+            with serve(compiler, updates, self.root, on_start=children.append) as (peer, _):
+                peer.sendall(packet(0, 1))
+                self.assertEqual(receive(peer), (1, 1))
+                self.head.rename(saved)
+                self.head.mkdir()
+                peer.sendall(packet(0, 2) * 2)
+                replies.append(drain(peer))
+                children[0].wait(timeout=10)
+        self.assertEqual(replies, [b""])
+        self.assertEqual(self.wal.read_bytes(), packet(0, 1, 1) + packet(0, 2, 2))
+        self.head.rmdir()
+        saved.rename(self.head)
+        self.verify_views([(0, 1)])
+        with serve(compiler, updates, self.root) as (peer, _):
+            peer.sendall(packet(1, 1) * 2)
+            self.assertEqual([receive(peer), receive(peer)], [(2, 2), (2, 2)])
+        self.verify([(0, 1), (1, 1)])
 
     def test_failed_publication_never_replies(self):
         saved = self.store / "saved"

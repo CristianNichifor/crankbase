@@ -32,7 +32,7 @@ from writers import validate_context, row_store, FRAMES
 LIMITS = {name: "1MiB" for name in ("rowserver", "rowreader", "session", "rowgate")}
 LIMITS.update({name: "4MiB" for name in ("server", "reader")})
 LIMITS.update({name: "8MiB" for name in ("updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
-                                         "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe",
+                                         "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe", "deferred",
                                          "sliced", "blocked", "paced")})
 PERIOD = 4_000_000
 TAILS = (1, 17, 255, 256)
@@ -164,9 +164,9 @@ def render(data, profile):
     require(profile in PROFILES and data["profile"] == profile and data["heap_limits"] == LIMITS,
             "wrong service profile or limits")
     cpus = data["affinity"]
-    isolation = latency.describe_placement(cpus)
+    isolation = latency.describe_placement(cpus) + " " + sustained.verify_placements(data, cpus)
     hashes = data["binary_sha256"]
-    require(len({hashes[key] for key in ("probe", "cap8", "cap16", "updates")}) == 4,
+    require(len({hashes[key] for key in ("probe", "cap8", "cap16", "updates", "deferred")}) == 5,
             "commit variants must have distinct binaries")
     require(len({hashes[key] for key in ("archive", "blocked", "paced")}) == 3
             and hashes["loader"] != hashes["sliced"], "archive variants reused a binary")
