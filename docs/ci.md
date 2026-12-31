@@ -110,3 +110,21 @@ publication on AMD64. Both ran the boundary scans and in-memory replay.
 The JSON files preserve the fields with consistent indentation and LF
 endings. GitHub canceled the ARM64 Mac jobs before assigning a runner.
 The two successful x86-64 jobs provide no Apple Silicon result.
+
+## Indexed snapshot preparation
+
+The Linux chunk job archives [ingest.json](../benchmarks/ingest.py) and
+[widths.json](../benchmarks/widths.py). Two trials per method alternate
+which method runs first. Each starts with an empty store and the same
+65,536-row batch followed by a one-row append. Plain loads run one
+standalone rebuild after both batches. Indexed loads include CRC work
+and index publication in each acknowledgement. Compare total preparation
+time, the cost of each load and the first selective projection separately.
+The first query has no query warm-up, but writes can warm the OS cache.
+The strict query and SHA-256 file comparisons run afterward.
+Both readers must match the independent model.
+
+The width smoke uses a separate 257-row store for each of 1, 256, 1,024
+and 1,500 columns and checks rejection at 1,501. This is the current
+CrankBase bound. The sweep measures one process per stage and provides
+no evidence of another database's column limit.

@@ -113,6 +113,7 @@ bytes returned to the process. Physical disk traffic remains unknown.
 The two indexes added 12,136 bytes. Preparing them took 4,669.904 ms,
 including a full validation pass. Dividing by the median saving of
 429.174 ms gives an estimated break-even point of 11 queries against
-the same snapshot. The current indexer rebuilds every segment after
-an append. For occasional queries, the strict reader avoids preparation.
+the same snapshot. The standalone indexer rebuilds every segment when invoked.
+[Indexed ingestion](storage.md#index-during-ingestion) moves the CRC work
+for new segments into the load and avoids that separate pass. For occasional queries, the strict reader avoids preparation.
 This estimate assumes the observed cache and timing conditions persist.

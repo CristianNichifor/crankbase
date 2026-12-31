@@ -11,6 +11,7 @@ import layout.{Manifest, Segment, MAX_SEGMENTS}
 import pax.{COLUMNS, CHUNK_ROWS}
 import publication.{PublishError, fresh, publish}
 import store.{StoreError, read_manifest, segment_name, validate_segments}
+import stripes.{read_checks, write_checks}
 
 error LoadError {
     include EncodeError,
@@ -20,10 +21,10 @@ error LoadError {
     StoreFull,
 }
 
-type Request { width: usize, rows: usize, batch_id: u64 }
+type Request { width: usize, rows: usize, batch_id: u64, indexed: bool }
 
 fn parse_request(header: []u8) -> LoadError!Request {
-    if header.len != 20 or header[0] != 'C' or header[1] != 'B' or header[2] != 'L' or header[3] != '1' {
+    if header.len != 20 or header[0] != 'C' or header[1] != 'B' or (header[2] != 'L' and header[2] != 'I') or header[3] != '1' {
         fail LoadError.InvalidRequest
     }
     let width = try binary.read_u16(header, 4, binary.Endian.Little)
@@ -33,7 +34,7 @@ fn parse_request(header: []u8) -> LoadError!Request {
     if flags != 0 or batch == 0 or width == 0 or width as usize > COLUMNS or rows == 0 or rows as usize > CHUNK_ROWS {
         fail LoadError.InvalidRequest
     }
-    return Request { width: width as usize, rows: rows as usize, batch_id: batch }
+    return Request { width: width as usize, rows: rows as usize, batch_id: batch, indexed: header[2] == 'I' }
 }
 
 // Keep the same descriptor list for validation, retry and publication.
@@ -48,9 +49,9 @@ fn current(folder: ref host.DirectoryAccess, entries: mut []Segment, width: usiz
     return manifest
 }
 
-fn write_segment(input: ref host.Stream, file: host.FileAccess, width: usize, entry: Segment) -> LoadError!u64 {
+fn write_segment(input: ref host.Stream, file: host.FileAccess, width: usize, entry: Segment, checks: mut []u32) -> LoadError!u64 {
     mut dest = move file
-    let hash = transfer(ref input, mut dest, width, entry, false) catch |why| {
+    let hash = transfer(ref input, mut dest, width, entry, false, mut checks) catch |why| {
         fs.discard(move dest)
         fail why
     }
@@ -60,6 +61,22 @@ fn write_segment(input: ref host.Stream, file: host.FileAccess, width: usize, en
     }
     try fs.close(move dest)
     return hash
+}
+
+// A retry has already matched every serialized byte of the segment.
+// Repair only missing or damaged derived data. Propagate other I/O errors.
+fn index_matches(folder: ref host.DirectoryAccess, entry: Segment, checks: []u32) -> StoreError!bool {
+    mut actual = [COLUMNS]u32 { repeat 0 }
+    read_checks(ref folder, entry, checks.len, mut actual) catch |why| {
+        if why == StoreError.NotFound or why == StoreError.WrongFileLength or why == StoreError.ChecksumMismatch or why == StoreError.SegmentMismatch {
+            return false
+        }
+        fail why
+    }
+    for i in 0..checks.len {
+        if checks[i] != actual[i] { return false }
+    }
+    return true
 }
 
 fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, request: Request) -> LoadError!usize {
@@ -72,6 +89,9 @@ fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, reques
     let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
     mut entries = [MAX_SEGMENTS]Segment { repeat blank }
     let prior = try current(ref folder, mut entries, request.width)
+    mut checks = [COLUMNS]u32 { repeat 0 }
+    mut count: usize = 0
+    if request.indexed { count = request.width }
     for i in 0..prior.count {
         let old = entries[i]
         if old.batch_id == request.batch_id {
@@ -79,7 +99,11 @@ fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, reques
             let name = try path.parse(mut heap, segment_name(old.segment_id))
             mut existing = try dir.open_read(ref folder, ref name)
             defer fs.discard(move existing)
-            let hash = try transfer(ref input, mut existing, prior.width, old, true)
+            let hash = try transfer(ref input, mut existing, prior.width, old, true, mut checks[0..count])
+            if request.indexed {
+                let matches = try index_matches(ref folder, old, checks[0..count])
+                if !matches { try write_checks(ref folder, old, prior.width, checks[0..count]) }
+            }
             return prior.count
         }
     }
@@ -87,13 +111,18 @@ fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, reques
     mut id: u64 = 0
     let file = try fresh(ref folder, entries[0..prior.count], mut id)
     mut entry = Segment { batch_id: request.batch_id, segment_id: id, rows: request.rows, checksum: 0 }
-    let hash = write_segment(ref input, move file, request.width, entry) catch |why| {
+    let hash = write_segment(ref input, move file, request.width, entry, mut checks[0..count]) catch |why| {
         // Only this pre-publication path knows the new name is unreferenced.
         let name = try path.parse(mut heap, segment_name(id))
         let _ = dir.delete_file(ref folder, ref name)
         fail why
     }
     entry.checksum = hash
+    // Publish the index first so the manifest never exposes a new
+    // indexed segment before its checks are complete and durable.
+    if request.indexed {
+        try write_checks(ref folder, entry, request.width, checks[0..count])
+    }
     entries[prior.count] = entry
     let generation = prior.count + 1
     try publish(ref folder, request.width, entries[0..generation])
