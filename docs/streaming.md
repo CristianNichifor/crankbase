@@ -7,7 +7,7 @@ The small smoke check is suitable for local development.
 python3 benchmarks/column.py --compiler ../crank-column --profile smoke > /tmp/column-smoke.json
 ```
 
-The Column workflow runs `chunk` on PRs. Select `full` or `scale-sim`
+The CrankBase CI workflow runs `chunk` on PRs. Select `full` or `scale-sim`
 through manual dispatch for a single hosted scale run. The two large profiles
 skip the persisted snapshot tests. The generated engine reads a short request
 from stdin and prints seven decimal lines. It never writes the table to disk.
@@ -59,12 +59,30 @@ For smoke or chunk, pass `--peers PATH` pointing to a Crank checkout
 containing the [C and Rust sources](https://github.com/CristianNichifor/crank-lang/tree/4c2ab07d8df92d5a29aba873db8167ba6960bb0c/benchmarks/crankdb).
 CI checks those sources out separately from the pinned compiler. The
 three executables receive the same decimal request. The driver checks
-stdout against the independent row model before recording three rounds,
-rotating who goes first. Peer compiler versions, flags, source digests,
+stdout against the independent row model before recording six rounds,
+using every possible order once. Peer compiler versions, flags, source digests,
 binary hashes and raw process observations are in `peers`.
 
 Use those rounds for like-for-like workload observations. Only the engine
 uses Crank heap accounting. The programs have different safety checks.
-Three rounds on a shared host do not establish a repeatable advantage.
+Six rounds on a shared host do not establish a repeatable advantage.
 The scale profiles run the engine alone. The extra whole-chunk preset is
 outside the C and Rust reference input range.
+
+## First hosted scale observations
+
+The two manual runs used the same 28,856-byte native executable built
+from `2be70c0` with Crank `6057e13`. Both runs reported AMD EPYC 9V74
+processors. Each verified all seven output fields and rejected the
+one-byte-under heap control. The saved JSON includes the binary hashes,
+build flags, verification cases and unrounded measurements.
+
+| Profile and receipt | Hosted run | Rows | Logical bytes | Elapsed (s) | Effective GB/s | Peak RSS (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [full](evidence/full-2be70c0.json) | [52858576440](https://github.com/CristianNichifor/crankbase/actions/runs/52858576440) | 100,000,000 | 1,200,000,000,000 | 225.182 | 5.329 | 4,524 |
+| [scale-sim](evidence/scale-sim-2be70c0.json) | [52858580093](https://github.com/CristianNichifor/crankbase/actions/runs/52858580093) | 100,007,936 | 1,200,095,232,000 | 175.660 | 6.832 | 4,588 |
+
+These are single observations from separate jobs. The measurements do
+not establish a performance advantage from filling the last chunk.
+They cover generated data and checked aggregation in memory. A persisted
+scan needs its own physical byte counts, cache conditions and I/O timing.

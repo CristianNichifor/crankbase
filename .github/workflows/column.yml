@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Column
+name: CrankBase CI
+run-name: >-
+  ${{ format('{0} · {1}{2}{3}',
+      github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.event.pull_request.title)
+      || github.event_name == 'schedule' && 'Daily compatibility · dev'
+      || github.event_name == 'push' && format('Integration · {0}', github.ref_name)
+      || format('Benchmark · {0} · {1}', inputs.profile, github.ref_name),
+      (github.event_name == 'schedule' || inputs.upstream) && 'Crank dev' || 'pinned Crank',
+      inputs.append_matrix && ' · append matrix' || '',
+      inputs.platforms && ' · native platforms' || '') }}
 on:
   pull_request:
   schedule:
@@ -17,6 +26,10 @@ on:
         description: Run three rounds of persisted append measurements on the chunk profile
         type: boolean
         default: false
+      platforms:
+        description: Include native macOS and Windows smoke tests
+        type: boolean
+        default: false
       upstream:
         description: Qualify the current crank-lang dev revision without changing the pin
         type: boolean
@@ -31,17 +44,27 @@ permissions:
   contents: read
 
 jobs:
+  # Preserve protected PR contexts. Other events get descriptive job names
+  # so a manual benchmark cannot substitute for Linux PR verification.
   check:
+    name: ${{ github.event_name == 'pull_request' && 'check' || 'Licenses and revisions' }}
     outputs:
       engine: ${{ steps.resolve.outputs.engine }}
       compiler: ${{ steps.resolve.outputs.compiler }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out CrankBase for license checks
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.event_name == 'schedule' && 'refs/heads/dev' || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - run: python3 tools/check_licenses.py
+      - name: Check license boundaries
+        run: python3 tools/check_licenses.py
+      - name: Validate benchmark options
+        if: inputs.append_matrix && inputs.profile != 'chunk'
+        run: |
+          echo "::error::Select chunk for the persisted append matrix."
+          exit 1
       - name: Resolve immutable revisions
         id: resolve
         env:
@@ -59,6 +82,7 @@ jobs:
           echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
           echo "CrankBase $engine · compiler $compiler · default pin $PIN" >> "$GITHUB_STEP_SUMMARY"
   verify:
+    name: ${{ github.event_name == 'pull_request' && 'verify' || format('Linux · engine tests and {0} benchmarks', inputs.profile || 'chunk') }}
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -72,12 +96,14 @@ jobs:
       COMPILER_REV: ${{ needs.check.outputs.compiler }}
       PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chunk' }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out the tested engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           path: crankbase
           ref: ${{ env.ENGINE_REV }}
           persist-credentials: false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out the matching Crank compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: CristianNichifor/crank-lang
           path: crank-lang
@@ -89,10 +115,12 @@ jobs:
           git -C ../crank-lang log -1 --format=%H
           test "$(git rev-parse HEAD)" = "$ENGINE_REV"
           test "$(git -C ../crank-lang rev-parse HEAD)" = "$COMPILER_REV"
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.14.0'
-      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+      - name: Select Node.js for Wasm tests
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
         with:
           node-version: '24.11.1'
           package-manager-cache: false
@@ -148,7 +176,7 @@ jobs:
           python3 benchmarks/test_row_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
           python3 benchmarks/test_row_schedule.py "$out/faults" "$reader" > "$out/schedule.json"
           python3 -m json.tool "$out/schedule.json" > /dev/null
-      - name: Record fresh-process Row latency
+      - name: Row · measure fresh-process write, read and retry latency
         if: env.PROFILE == 'chunk'
         run: |
           python3 benchmarks/row.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile sample > "$RUNNER_TEMP/row-store/latency.json"
@@ -245,7 +273,7 @@ jobs:
           path: peers
           sparse-checkout: benchmarks/crankdb
           persist-credentials: false
-      - name: Verify release executable against the row model
+      - name: Column · verify generated scan and record throughput
         run: |
           peers=()
           if [[ "$PROFILE" == chunk ]]; then peers=(--peers "$GITHUB_WORKSPACE/peers"); fi
@@ -261,9 +289,12 @@ jobs:
         env:
           APPENDS: ${{ github.event_name == 'workflow_dispatch' && inputs.append_matrix && 'matrix' || 'smoke' }}
         run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - name: Validate benchmark receipts and publish the run summary
+        run: python3 benchmarks/summary.py "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive Linux measurements and recovery traces
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: column-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
+          name: crankbase-linux-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
             ${{ runner.temp }}/mvp.json
@@ -283,5 +314,57 @@ jobs:
             ${{ runner.temp }}/codecs.csv
             ${{ runner.temp }}/tail/lengths.json
             ${{ runner.temp }}/tail/conversions.csv
+          if-no-files-found: error
+          retention-days: 14
+
+  native-smoke:
+    needs: check
+    if: github.event_name == 'schedule' || inputs.platforms
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Check out the tested engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crankbase
+          ref: ${{ needs.check.outputs.engine }}
+          persist-credentials: false
+      - name: Check out the matching Crank compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crank-lang
+          ref: ${{ needs.check.outputs.compiler }}
+          repository: CristianNichifor/crank-lang
+          persist-credentials: false
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.14.0'
+      - name: Select preinstalled Windows LLVM
+        if: runner.os == 'Windows'
+        run: echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+      - name: Check Column scans and Row replay
+        working-directory: crankbase
+        run: |
+          clang --version
+          python benchmarks/platform_smoke.py --compiler ../crank-lang > ../native.json
+          python -m json.tool ../native.json
+      - name: Archive native platform result
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-${{ runner.os }}-${{ runner.arch }}-${{ needs.check.outputs.engine }}-${{ github.run_attempt }}
+          path: native.json
           if-no-files-found: error
           retention-days: 14
