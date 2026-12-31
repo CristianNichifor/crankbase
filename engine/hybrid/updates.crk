@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:path"
+import "core:server"
+import transport.{REQUEST, CLIENTS, LONG, Failure, Reply, Writer, run}
+import versions.{KEYS, LIMIT, GROUP, VersionError, Versions, publish_updates, reopen, stage_update, valid_update}
+
+error OpenError { include VersionError, include Failure }
+
+type Updates {
+    state: Versions
+    latest: Buffer(u8)
+    group: Buffer(u8)
+}
+
+impl Writer for Updates {
+    fn reply_size(self: ref Updates, request: []u8) -> usize {
+        if valid_update(request) { return LONG }
+        return 0
+    }
+
+    fn submit(self: mut Updates, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
+        let sequence = stage_update(mut self.state, mut self.latest, mut self.group, request) catch fail Failure.Storage
+        if sequence == (LIMIT + 1) as u64 { return Reply { accepted: true, sequence: 0 } }
+        return Reply { accepted: sequence > 0, sequence }
+    }
+
+    fn publish(self: mut Updates, folder: ref host.DirectoryAccess) -> Failure!u64 {
+        publish_updates(ref folder, mut self.state, self.group) catch fail Failure.Storage
+        return self.state.rows as u64
+    }
+}
+
+fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+    mut heap = system_allocator()
+    mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
+    let group = try buffer.fill(mut heap, REQUEST * GROUP, 0 as u8)
+    let lock = try path.parse(mut heap, "VERSIONS.WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    try dir.sync(ref folder)
+    let state = try reopen(ref folder, mut latest)
+    mut writer = Updates { state, latest: move latest, group: move group }
+    try run(mut writer, mut door, clock, ref folder)
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
+    serve(mut door, clock, ref folder) catch { return 3 }
+    return 0
+}

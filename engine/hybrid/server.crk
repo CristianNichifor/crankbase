@@ -3,32 +3,15 @@ import "core:binary"
 import "core:dir"
 import "core:file_lock"
 import "core:host"
-import "core:net_address"
 import "core:path"
 import "core:server"
 import layout.{HEADER_BYTES, PAGE_ROWS, Head, header}
 import publication.{WriteError, append, open_head}
 import store.{recover}
 
-const WIDTH: usize = 1500
-const REQUEST: usize = HEADER_BYTES + WIDTH * 8
-const CLIENTS: usize = 64
-const EXPLICIT: usize = 8
-const AUTO: usize = 16
+import transport.{WIDTH, REQUEST, CLIENTS, SHORT, LONG, Failure, Reply, Writer, run}
 
-error Failure { include server.Error, include WriteError }
-
-type Client {
-    peer: server.Peer
-    received: usize
-    reply: [AUTO]u8
-    sent: usize
-    length: usize
-}
-
-fn blank(peer: server.Peer) -> Client {
-    return Client { peer, received: 0, reply: [AUTO]u8 { repeat 0 }, sent: 0, length: 0 }
-}
+error OpenError { include WriteError, include Failure }
 
 // Recovery verified every frame boundary. Only compare a retry with a
 // complete batch, including when a CLI write placed several rows in it.
@@ -103,143 +86,63 @@ fn stage(index: mut Index, log: mut []u8, request: []u8) -> WriteError!u64 {
     return sequence
 }
 
-// Each request has a fixed length. Check the prefix as soon as it arrives.
-fn reply_size(request: []u8) -> usize {
-    if request[0..4] == "CBA1" {
-        let width = binary.read_u16(request, 4, binary.Endian.Little) catch return 0
-        let flags = binary.read_u16(request, 6, binary.Endian.Little) catch return 0
-        let rows = binary.read_u32(request, 8, binary.Endian.Little) catch return 0
-        let id = binary.read_u64(request, 12, binary.Endian.Little) catch return 0
-        if width as usize == WIDTH and flags == 0 and rows == 1 and id == 0 { return AUTO }
-        return 0
-    }
-    let batch = header(request) catch return 0
-    if batch.width != WIDTH or batch.rows != 1 { return 0 }
-    return EXPLICIT
+type Tail {
+    log: Buffer(u8)
+    head: Head
+    index: Index
+    eligible: bool
+    mode: usize
 }
 
-fn step(door: mut server.Server, event: server.Event, client: mut Client, request: mut []u8, clock: time.Clock) -> server.Error!bool {
-    if event.expired { fail server.Error.Lost }
-    if client.received < REQUEST {
-        let n = try server.read(mut door, event.peer, mut request[client.received..])
-        if n == 0 { fail server.Error.Lost }
-        client.received += n
-        if client.received >= HEADER_BYTES and client.length == 0 {
-            client.length = reply_size(request)
-            if client.length == 0 { fail server.Error.Lost }
+impl Writer for Tail {
+    fn reply_size(self: ref Tail, request: []u8) -> usize {
+        if request[0..4] == "CBA1" {
+            let width = binary.read_u16(request, 4, binary.Endian.Little) catch return 0
+            let flags = binary.read_u16(request, 6, binary.Endian.Little) catch return 0
+            let rows = binary.read_u32(request, 8, binary.Endian.Little) catch return 0
+            let id = binary.read_u64(request, 12, binary.Endian.Little) catch return 0
+            if width as usize == WIDTH and flags == 0 and rows == 1 and id == 0 { return LONG }
+            return 0
         }
-        return client.received == REQUEST
+        let batch = header(request) catch return 0
+        if batch.width != WIDTH or batch.rows != 1 { return 0 }
+        return SHORT
     }
-    client.sent += try server.write(mut door, event.peer, client.reply[client.sent..client.length])
-    if client.sent == client.length {
-        client.received = 0
-        client.sent = 0
-        client.length = 0
-        server.watch(mut door, event.peer, true, false)
-        server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
-    }
-    return false
-}
 
-fn local(door: ref server.Server, peer: server.Peer) -> bool {
-    let address = server.address(ref door, peer) catch return false
-    match address {
-        net_address.Address.IPv4(ip) { return ip.octets[0] == 127 }
-        net_address.Address.IPv6(ip) { return false }
-    }
-}
-
-fn accept_peers(door: mut server.Server, clients: mut []Client, clock: time.Clock) -> server.Error!void {
-    for i in 0..CLIENTS {
-        let peer = server.accept(mut door) catch |why| {
-            if why == server.Error.NotReady or why == server.Error.Full or why == server.Error.Stopping { break }
-            fail why
+    fn submit(self: mut Tail, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
+        mut sequence: u64 = 0
+        if self.mode == 0 or self.mode == kind {
+            if kind == SHORT {
+                sequence = explicit(ref folder, mut self.head, mut self.log, request) catch fail Failure.Storage
+            } else if self.eligible {
+                sequence = stage(mut self.index, mut self.log, request) catch fail Failure.Storage
+            }
+            if sequence > 0 { self.mode = kind }
         }
-        if !local(ref door, peer) {
-            server.drop(mut door, peer)
-            continue
+        return Reply { accepted: sequence > 0, sequence }
+    }
+
+    fn publish(self: mut Tail, folder: ref host.DirectoryAccess) -> Failure!u64 {
+        if self.mode == LONG and self.index.rows > self.head.rows {
+            self.head = append(ref folder, self.head, self.log[self.head.end..self.index.rows * REQUEST]) catch fail Failure.Storage
         }
-        clients[server.place(peer)] = blank(peer)
-        server.watch(mut door, peer, true, false)
-        server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+        return self.head.rows as u64
     }
 }
 
-fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void {
+fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
     mut heap = system_allocator()
-    mut requests = try buffer.fill(mut heap, REQUEST * CLIENTS, 0 as u8)
     mut log = try buffer.fill(mut heap, PAGE_ROWS * REQUEST, 0 as u8)
     let lock = try path.parse(mut heap, "HYBRID.WRITER")
     try file_lock.acquire(ref folder, ref lock)
     defer file_lock.discard(ref folder, ref lock)
     try dir.sync(ref folder)
-    mut head = try open_head(ref folder, WIDTH)
+    let head = try open_head(ref folder, WIDTH)
     let matched = try recover(ref folder, head, mut log[0..head.end], "")
     mut index = Index { tokens: [PAGE_ROWS]u64 { repeat 0 }, rows: 0 }
     let eligible = try rebuild(mut index, head, log[0..head.end])
-    mut mode: usize = 0
-
-    let none = server.nobody()
-    let idle = blank(none.peer)
-    mut clients = [CLIENTS]Client { repeat idle }
-    mut events = [CLIENTS]server.Event { repeat none }
-    mut stopping = false
-    while !stopping or server.count(door) > 0 {
-        let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
-        if turn.stopping and !stopping {
-            stopping = true
-            server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
-            for client in clients {
-                if client.received < REQUEST { server.drop(mut door, client.peer) }
-            }
-        }
-        mut replies = [CLIENTS]u64 { repeat 0 }
-        for event in events[0..turn.count] {
-            let at = server.place(event.peer)
-            if stopping and clients[at].received < REQUEST { continue }
-            let start = at * REQUEST
-            let ready = step(mut door, event, mut clients[at], mut requests[start..start + REQUEST], clock) catch |why| {
-                if why == server.Error.NotReady { continue }
-                server.drop(mut door, event.peer)
-                clients[at] = idle
-                continue
-            }
-            if ready {
-                let kind = clients[at].length
-                if mode == 0 or mode == kind {
-                    let request = requests[start..start + REQUEST]
-                    if kind == EXPLICIT {
-                        replies[at] = try explicit(ref folder, mut head, mut log, request)
-                    } else if eligible {
-                        replies[at] = try stage(mut index, mut log, request)
-                    }
-                    if replies[at] != 0 {
-                        mode = kind
-                        continue
-                    }
-                }
-            } else if !stopping or clients[at].received == REQUEST { continue }
-            server.drop(mut door, event.peer)
-            clients[at] = idle
-        }
-
-        // All new automatic rows in the readiness set share one publication.
-        // On uncertainty the entire session exits before enabling any reply.
-        if mode == AUTO and index.rows > head.rows {
-            head = try append(ref folder, head, log[head.end..index.rows * REQUEST])
-        }
-        for at in 0..CLIENTS {
-            if replies[at] == 0 { continue }
-            let first = try binary.write_u64(mut clients[at].reply, 0, replies[at], binary.Endian.Little)
-            if mode == AUTO {
-                let end = try binary.write_u64(mut clients[at].reply, first, head.rows as u64, binary.Endian.Little)
-            }
-            let peer = clients[at].peer
-            server.watch(mut door, peer, false, true)
-            server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
-        }
-        if turn.incoming and !stopping { try accept_peers(mut door, mut clients, clock) }
-    }
+    mut writer = Tail { log: move log, head, index, eligible, mode: 0 }
+    try run(mut writer, mut door, clock, ref folder)
 }
 
 fn main(system: host.Host) -> i32 {

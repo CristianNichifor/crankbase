@@ -16,6 +16,7 @@ CHECKS = {
     "hybrid": "Hybrid wide-row log recovery and replay",
     "row_tcp": "Row loopback inserts and retries",
     "tcp_faults": "Row and Hybrid TCP recovery after acknowledgement",
+    "updates": "Hybrid versioned writes, current values and history export",
     "hybrid_tcp": "Hybrid loopback wide writes and replay",
     "checkpoint": "Hybrid compact checkpoints, restore and interrupted replacement",
     "exports": "Freestanding entry points and object sizes",
@@ -48,7 +49,8 @@ TRACES = {
     "automatic": {"row-store/automatic.txt": (r"automatic events=(DWFWFRDD) cases=",)},
     "tcp_faults": {"row-store/tcp.txt": (
         r"tcp first_events=DFDWFRDDWFWFRDD second_events=(WFWFRDD) cases=",
-        r"hybrid-tcp first_events=DFDWFRDDWFWFRDD second_events=(WFWFRDD) cases=",)},
+        r"hybrid-tcp first_events=DFDWFRDDWFWFRDD second_events=(WFWFRDD) cases=",
+        r"updates-tcp first_events=DFDWFRDDWFWFRDD second_events=(WFWFRDD) cases=",)},
     "checkpoint": {"hybrid/checkpoint-recovery.txt": (r"checkpoint prior=1 next=17 events=(DWFRDD) cases=",)},
     "hybrid": {"hybrid/recovery.txt": (r"hybrid first events=(DFDWFRDDWFWFRDD) cases=",
                                        r"hybrid second events=(DWFWFRDD) cases=")},

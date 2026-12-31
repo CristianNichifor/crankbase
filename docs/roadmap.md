@@ -181,7 +181,7 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
    Preserve every acknowledged batch within the documented history model.
 3. **Hybrid.** The [bounded tail](hybrid.md) stores up to 256 wide rows,
    replays a pinned committed prefix and exports a full indexed batch.
-   Next, pin a Column snapshot and merge
+   The [versioned writer](hybrid.md#bounded-versioned-updates) replays up to 65,536 updates and exports historical rows to Column. Next, pin a Column snapshot and merge
    row versions and tombstones before filtering. Bound compaction and verify
    concurrent queries against their original snapshot while measuring scan
    throughput, commit latency and compaction backlog together.

@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 from time import perf_counter_ns, sleep
 
 import latency
+import history
+import sustained
 from mvp import ROOT, PROFILES, host, revision
 from resident import serve
 from session import verify_store
@@ -25,7 +27,7 @@ from writers import validate_context, row_store, FRAMES
 
 LIMITS = {name: "1MiB" for name in ("rowserver", "rowreader", "session", "rowgate")}
 LIMITS.update({name: "4MiB" for name in ("server", "reader")})
-LIMITS.update({name: "8MiB" for name in ("loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
+LIMITS.update({name: "8MiB" for name in ("updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
                                          "restore", "checkgate", "hybridgate")})
 PERIOD = 4_000_000
 TAILS = (1, 17, 255, 256)
@@ -174,6 +176,8 @@ def render(data, profile):
         f"{isolation}. Linux CPUs {client} for the driver, {server} for TCP servers and {worker} for background "
         "workers. Shared host scheduling and storage can affect every result. Targets are descriptive. "
         "Nearest-rank p99.9 equals the maximum below 1,000 observations.",
+        sustained.render(data["sustained"], profile),
+        history.render(data["archive"], data["sustained"]["runs"][-1]["samples"], profile),
         stress.render(data["stress"], profile), render_row(data["row"]),
         read_load.render(data["reads"], profile), hybrid_load.render(data["hybrid"]),
         chunk_flush.render(data["flush"], profile), "\n".join(sizes),
@@ -202,6 +206,10 @@ def collect(compiler, directory, profile):
         ):
             with TemporaryDirectory() as tmp:
                 result[name] = fn(Path(tmp), *args)
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            result["sustained"] = sustained.collect(work, compiler, bins, profile)
+            result["archive"] = history.collect(work, work / "64/store", compiler, bins, profile)
     # This separate pipe test uses ordinary host scheduling.
     with TemporaryDirectory() as tmp:
         result["overlap"] = row_overlap.collect(Path(tmp), bins)

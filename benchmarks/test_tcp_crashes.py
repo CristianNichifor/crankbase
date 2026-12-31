@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fault the second Row and Hybrid TCP insert after the first durable reply."""
+"""Fault a second TCP insert or update after the first durable reply."""
 
 import argparse
 import os
@@ -14,9 +14,9 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from .test_row import expected_output, frame
+    from .test_row import checksum, expected_output, frame
 else:
-    from test_row import expected_output, frame
+    from test_row import checksum, expected_output, frame
 
 FIRST = b"DFDWFRDDWFWFRDD"
 SECOND = b"WFWFRDD"
@@ -37,6 +37,24 @@ def wide_payload(key, value):
     return struct.pack("<QQ", key, value) * 750
 
 
+def update(version, sequence=0):
+    # Both versions target key 1. The server assigns the sequence on commit.
+    return struct.pack("<4sHHIQ", b"CBU1", 1500, 0, 1, sequence) + wide_payload(1, version)
+
+
+def requests(profile, prior):
+    for sequence, (key, value, _) in enumerate(ROWS, 1):
+        if profile == "VERSIONS":
+            # Only the current version is eligible for an exact retry.
+            if sequence >= prior:
+                yield sequence, update(sequence)
+        elif profile == "HYBRID":
+            header = struct.pack("<4sHHIQ", b"CBA1", 1500, 0, 1, 0)
+            yield sequence, header + wide_payload(key, value)
+        else:
+            yield sequence, struct.pack("<QQQ", 0x31524243, key, value)
+
+
 @unittest.skipUnless(__name__ == "__main__", "needs wrapped Row and Hybrid servers and native readers")
 class TCPRecovery(unittest.TestCase):
     def exchange(self, root, fault="", prior=0):
@@ -54,12 +72,8 @@ class TCPRecovery(unittest.TestCase):
                     try:
                         # Wait for the first reply before sending the second request.
                         # This forces distinct publication groups even on a busy runner.
-                        for sequence, (key, value, _) in enumerate(ROWS, 1):
-                            if self.profile == "HYBRID":
-                                header = struct.pack("<4sHHIQ", b"CBA1", 1500, 0, 1, 0)
-                                peer.sendall(header + wide_payload(key, value))
-                            else:
-                                peer.sendall(struct.pack("<QQQ", 0x31524243, key, value))
+                        for sequence, request in requests(self.profile, prior):
+                            peer.sendall(request)
                             if sequence == 2 and fault and not fault.startswith("S"):
                                 self.assertEqual(receive(peer), b"", "acknowledged an uncertain write")
                             else:
@@ -82,6 +96,16 @@ class TCPRecovery(unittest.TestCase):
                 return child.returncode, events
 
     def replay(self, folder, count):
+        if self.profile == "VERSIONS":
+            # An interrupted append may leave an uncommitted suffix.
+            prefix = b"".join(update(i, i) for i in range(1, count + 1))
+            self.assertEqual((folder / "VERSIONS.WAL").read_bytes()[:len(prefix)], prefix)
+            head = struct.pack("<7Q", 0x314D5643, 1, len(prefix), 1500, count, 64, checksum(prefix))
+            self.assertEqual((folder / "VERSIONS.MANIFEST").read_bytes(),
+                             head + struct.pack("<Q", checksum(head)))
+            result = subprocess.run([self.reader], cwd=folder, capture_output=True, timeout=10, check=True)
+            self.assertEqual(result.stdout, update(count, count))
+            return
         if self.profile == "HYBRID":
             payload = b"".join(wide_payload(k, v) for k, v, _ in ROWS[:count])
             result = subprocess.run([self.reader], cwd=folder, capture_output=True, timeout=10, check=True)
@@ -113,10 +137,12 @@ class TCPRecovery(unittest.TestCase):
         published = mode == "S" or index > rename or (index == rename and mode == "A")
         visible = 2 if published else 1
         self.replay(folder, visible)
-        # Reopen, retry both keys and require only a missing insert to publish.
+        # Reopen and require only a missing write to publish on retry.
         self.assertEqual(self.exchange(root, prior=visible), (0, b"D" if published else b"D" + SECOND))
         self.replay(folder, 2)
-        if self.profile == "HYBRID":
+        if self.profile == "VERSIONS":
+            expected = update(1, 1) + update(2, 2)
+        elif self.profile == "HYBRID":
             expected = b"".join(struct.pack("<4sHHIQ", b"CBH1", 1500, 0, 1, i) + wide_payload(k, v)
                                 for i, (k, v, _) in enumerate(ROWS, 1))
         else:
@@ -143,6 +169,7 @@ class TCPRecovery(unittest.TestCase):
         for profile, label, server, reader in (
             ("ROW", "tcp", args.wrapped_server, args.rowreader),
             ("HYBRID", "hybrid-tcp", args.wrapped_hybridserver, args.hotreader),
+            ("VERSIONS", "updates-tcp", args.wrapped_updates, args.current),
         ):
             with self.subTest(profile=profile):
                 self.profile = profile
@@ -160,6 +187,8 @@ if __name__ == "__main__":
     parser.add_argument("rowreader", type=Path)
     parser.add_argument("wrapped_hybridserver", type=Path)
     parser.add_argument("hotreader", type=Path)
+    parser.add_argument("wrapped_updates", type=Path)
+    parser.add_argument("current", type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.compiler.resolve()))
     from tools.connected_stream import _listen

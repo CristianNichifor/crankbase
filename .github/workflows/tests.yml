@@ -284,6 +284,14 @@ jobs:
           out="$RUNNER_TEMP/hybrid"
           ../crank-lang/crank build engine/hybrid/server.crk --target native --release --memory-limit 8MiB -o "$out/server"
           python3 benchmarks/test_hybrid_server.py ../crank-lang "$out/server/program" "$out/reader/program"
+      - name: Hybrid · verify version order, latest reads and history export
+        id: updates
+        run: |
+          out="$RUNNER_TEMP/hybrid"
+          for entry in updates current archive; do
+            ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
+          done
+          python3 benchmarks/test_updates.py ../crank-lang "$out/updates/program" "$out/current/program" "$out/archive/program"
       - name: Row and Hybrid · interrupt durable TCP writes after a confirmed insert
         id: tcp_faults
         run: |
@@ -291,8 +299,10 @@ jobs:
           row="$RUNNER_TEMP/row-store"
           clang -std=gnu11 -O1 "$out/server/module.c" benchmarks/faults.c \
             -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/tcp-faults"
+          clang -std=gnu11 -O1 "$out/updates/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/update-faults"
           python3 benchmarks/test_tcp_crashes.py ../crank-lang "$row/tcp-faults" "$row/reader-1MiB/program" \
-            "$out/tcp-faults" "$out/reader/program" | tee "$row/tcp.txt"
+            "$out/tcp-faults" "$out/reader/program" "$out/update-faults" "$out/current/program" | tee "$row/tcp.txt"
       - name: Hybrid · verify compact checkpoints, restore and interrupted replacement
         id: checkpoint
         run: |

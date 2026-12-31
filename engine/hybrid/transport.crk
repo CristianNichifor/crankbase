@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module transport
+import "core:binary"
+import "core:host"
+import "core:net_address"
+import "core:server"
+import layout.{HEADER_BYTES}
+
+pub const WIDTH: usize = 1500
+pub const REQUEST: usize = HEADER_BYTES + WIDTH * 8
+pub const CLIENTS: usize = 64
+pub const SHORT: usize = 8
+pub const LONG: usize = 16
+
+pub error Failure { include server.Error, include binary.Error, Storage }
+
+// A rejection closes just that peer. Sequence zero is a valid reply to
+// signal a full update log. A storage error always ends the entire service.
+pub type Reply { accepted: bool, sequence: u64 }
+
+// Each entry point selects a concrete writer at compile time. Only the
+// received header reaches reply_size. submit sees a complete request.
+pub trait Writer {
+    fn reply_size(self: ref Self, request: []u8) -> usize
+    fn submit(self: mut Self, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply
+    fn publish(self: mut Self, folder: ref host.DirectoryAccess) -> Failure!u64
+}
+
+type Client {
+    peer: server.Peer
+    received: usize
+    reply: [LONG]u8
+    sent: usize
+    length: usize
+}
+
+fn blank(peer: server.Peer) -> Client {
+    return Client { peer, received: 0, reply: [LONG]u8 { repeat 0 }, sent: 0, length: 0 }
+}
+
+fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.Event, client: mut Client, request: mut []u8, clock: time.Clock) -> server.Error!bool where T: Writer {
+    if event.expired { fail server.Error.Lost }
+    if client.received < REQUEST {
+        let n = try server.read(mut door, event.peer, mut request[client.received..])
+        if n == 0 { fail server.Error.Lost }
+        client.received += n
+        if client.received >= HEADER_BYTES and client.length == 0 {
+            client.length = Writer.reply_size(ref writer, request[0..HEADER_BYTES])
+            if client.length != SHORT and client.length != LONG { fail server.Error.Lost }
+        }
+        return client.received == REQUEST
+    }
+    client.sent += try server.write(mut door, event.peer, client.reply[client.sent..client.length])
+    if client.sent == client.length {
+        client.received = 0
+        client.sent = 0
+        client.length = 0
+        server.watch(mut door, event.peer, true, false)
+        server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
+    }
+    return false
+}
+
+fn local(door: ref server.Server, peer: server.Peer) -> bool {
+    let address = server.address(ref door, peer) catch return false
+    match address {
+        net_address.Address.IPv4(ip) { return ip.octets[0] == 127 }
+        net_address.Address.IPv6(ip) { return false }
+    }
+}
+
+fn accept_peers(door: mut server.Server, clients: mut []Client, clock: time.Clock) -> server.Error!void {
+    for i in 0..CLIENTS {
+        let peer = server.accept(mut door) catch |why| {
+            if why == server.Error.NotReady or why == server.Error.Full or why == server.Error.Stopping { break }
+            fail why
+        }
+        if !local(ref door, peer) {
+            server.drop(mut door, peer)
+            continue
+        }
+        clients[server.place(peer)] = blank(peer)
+        server.watch(mut door, peer, true, false)
+        server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+    }
+}
+
+pub fn run(comptime T: Type, writer: mut T, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void where T: Writer {
+    mut heap = system_allocator()
+    mut requests = try buffer.fill(mut heap, REQUEST * CLIENTS, 0 as u8)
+    let rejected = Reply { accepted: false, sequence: 0 }
+    let none = server.nobody()
+    let idle = blank(none.peer)
+    mut clients = [CLIENTS]Client { repeat idle }
+    mut events = [CLIENTS]server.Event { repeat none }
+    mut stopping = false
+    while !stopping or server.count(door) > 0 {
+        let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
+        if turn.stopping and !stopping {
+            stopping = true
+            server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
+            for client in clients {
+                if client.received < REQUEST { server.drop(mut door, client.peer) }
+            }
+        }
+        mut replies = [CLIENTS]Reply { repeat rejected }
+        for event in events[0..turn.count] {
+            let at = server.place(event.peer)
+            if stopping and clients[at].received < REQUEST { continue }
+            let start = at * REQUEST
+            let ready = step(ref writer, mut door, event, mut clients[at], mut requests[start..start + REQUEST], clock) catch |why| {
+                if why == server.Error.NotReady { continue }
+                server.drop(mut door, event.peer)
+                clients[at] = idle
+                continue
+            }
+            if ready {
+                replies[at] = try Writer.submit(mut writer, ref folder, requests[start..start + REQUEST], clients[at].length)
+                if replies[at].accepted { continue }
+            } else if !stopping or clients[at].received == REQUEST { continue }
+            server.drop(mut door, event.peer)
+            clients[at] = idle
+        }
+
+        // All new automatic rows in the readiness set share one publication.
+        // On uncertainty the entire session exits before enabling any reply.
+        let high = try Writer.publish(mut writer, ref folder)
+        for at in 0..CLIENTS {
+            if !replies[at].accepted { continue }
+            let first = try binary.write_u64(mut clients[at].reply, 0, replies[at].sequence, binary.Endian.Little)
+            if clients[at].length == LONG {
+                let end = try binary.write_u64(mut clients[at].reply, first, high, binary.Endian.Little)
+            }
+            let peer = clients[at].peer
+            server.watch(mut door, peer, false, true)
+            server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+        }
+        if turn.incoming and !stopping { try accept_peers(mut door, mut clients, clock) }
+    }
+}

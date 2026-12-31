@@ -85,3 +85,54 @@ The WAL and manifest remain authoritative and count toward total storage.
 Repeated full-prefix checkpointing rewrites prior values. The existing
 full-page seal and Column segment formats remain unchanged.
 See [loopback writes and interference tests](service.md).
+
+## Bounded versioned updates
+
+The [update server](../engine/hybrid/updates.crk) is an experimental
+alternative to the single-page tail for measuring a longer write stream.
+It shares the loopback transport and uses a separate directory and format.
+Use an existing empty `store` directory in the working directory. Grant
+IPv4 loopback access only. The server is unauthenticated.
+
+One request contains 12,020 bytes. The header has magic `CBU1`, width
+1,500 (u16), zero flags (u16), row count 1 (u32), and sequence 0 (u64).
+The payload contains 1,500 little-endian u64 words. The first is a key
+from 0 to 63. The second is the key's version, starting at one and
+advancing by one per change. A write replaces the entire value for that
+key. There are no deletes.
+
+The two-u64 response contains the assigned global sequence and the
+highest committed sequence after this group. A client can retry the
+latest version byte-for-byte, including after reconnect. A stale version,
+gap or content conflict closes that connection. Clients must coordinate
+updates to a shared key. An older version cannot establish retry identity
+after a subsequent update. At 65,536 committed records a valid new update
+gets sequence zero and the committed high watermark. This capacity refusal
+leaves the connection available for a retry of the latest version.
+
+The writer holds `VERSIONS.WRITER` and stages at most one update per
+ready connection in a group of up to 64. `VERSIONS.WAL` contains the exact
+requests with global sequences assigned in commit order. The 64-byte
+`VERSIONS.MANIFEST` stores eight little-endian u64 words containing
+magic 0x314d5643, format 1, committed bytes, width, record count, key
+capacity, FNV-1a of the committed prefix and FNV-1a of the first 56 bytes.
+Publication syncs the WAL before manifest replacement and directory sync.
+The writer replays the prefix on restart and truncates any unpublished
+suffix on its next append. Use the same stale-marker precautions as for
+the single-page writer.
+
+Two read-only programs run in the directory containing the WAL.
+
+- [Current](../engine/hybrid/current.crk) validates all committed frames,
+  retaining the latest frame per key. It emits complete frames for
+  present keys in increasing key order.
+- [Archive](../engine/hybrid/archive.crk) validates a nonempty prefix and
+  streams all its payloads in sequence order on a second pass over that
+  same open file. Pipe it to the indexed Column loader in a dedicated
+  destination as batch 1. Check both exit codes. A full history has
+  65,536 records and 786,432,000 live payload bytes. Overwritten versions
+  count as historical rows in this export. The archive is a physical copy
+  of history and must never be added to the current view.
+
+The WAL remains authoritative. No automatic generation switch, history
+reclamation or transactional updates across multiple keys are available.
