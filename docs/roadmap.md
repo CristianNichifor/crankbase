@@ -156,9 +156,12 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
 2. **Row.** [Bounded WAL replay](row.md) now supports atomic batches,
    historical point reads and exact retries. Test the acknowledgement
    boundary with seeded schedules, torn writes, OOM and failed syncs.
-   P0 measures a long-lived single writer against the fresh-process
-   [scorecard](ci.md#scorecard-and-regression-baseline). Record queue,
-   sync and acknowledgement latency for single requests and group commit.
+   The [persistent writer](row.md#persistent-single-writer-sessions)
+   replays once and publishes up to 16 caller-grouped frames per sync
+   cycle. The [scorecard](ci.md#scorecard-and-regression-baseline)
+   compares session acknowledgements with fresh-process writes.
+   P0 still needs separate queue and sync timings, automatic batching
+   and a sustained workload beyond the fixed history limit.
    Keep the arena bounded, reject overflow before publication and never
    acknowledge a batch before its sync succeeds. Define checkpoint
    retention and replay after a generation switch.

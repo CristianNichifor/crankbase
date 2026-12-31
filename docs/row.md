@@ -151,3 +151,69 @@ A write includes process startup, replay of prior history, syncs and exit.
 The first write includes initialization. A fresh reader rebuilds the index
 after each write. An exact retry follows that read with a warm filesystem
 cache. Keep these observations separate from in-process index latency.
+
+## Persistent single-writer sessions
+
+[session.crk](../engine/row/session.crk) accepts a stream of caller-grouped
+commits. A single client owns stdin and stdout. It chooses the group
+boundary before sending a request. There is no network listener, timer
+or queue that combines independent clients.
+
+Each request starts with a little-endian u64 payload length in bytes
+(80 through 7,040), followed by one through sixteen complete frames
+in the existing format. Send the next request after reading the reply.
+A successful group returns one little-endian u64 giving the highest
+committed sequence. The writer flushes this reply while stdin is open.
+EOF between requests exits successfully. A partial length or payload,
+invalid group, conflicting retry or I/O error terminates the process
+with status 1. Treat any missing or incomplete reply as uncertain.
+Resolve the writer marker as described above before restarting.
+
+The first complete request acquires the exclusive writer marker. The
+session syncs the directory and recovers the published WAL prefix once.
+It keeps the 20,480-byte log cache, the existing fixed index and a
+7,040-byte request buffer for the session. The version and key limits
+still apply. Long-lived sessions have no automatic checkpoint or eviction.
+
+A group has two possible meanings.
+
+- **New frames** must start at the next sequence. All sequences must be
+  contiguous and batch IDs strictly increasing. The session validates
+  every change in private state before touching the log. It appends and
+  syncs the entire group, replaces the manifest once, then syncs the
+  directory before replying. The published sequence advances by the
+  number of frames. Historical reads can still address individual
+  frame sequences after publication.
+- **Retries** must match a contiguous range of whole committed frames
+  byte for byte. They return the current high sequence without publishing.
+  A group mixing old and new frames is rejected. Group boundaries are
+  absent from the log, so a client can also retry one committed frame.
+
+An error discards all private state by terminating the session. The
+single-frame writer and the session use [the same publication path](../engine/row/publication.crk).
+Both extend the checksum of a verified prefix. No disk format change
+is required. Readers still reopen and validate each pinned snapshot.
+
+### Checks and measurements
+
+```sh
+python3 benchmarks/session.py --compiler ../crank-column --profile smoke
+```
+
+The hosted sample reuses the 128 single-key frames from the fresh-process
+benchmark in separate sessions with 1, 4 and 16 frames per group. It
+compares final WAL and manifest hashes across all writers. Each request
+gets one exact retry, followed at session end by 22 independent reader
+checks. The first acknowledgement includes startup and initialization.
+The remaining 127, 31 and 7 new acknowledgements respectively provide
+the warm samples. Rates divide frames by cumulative new-request time.
+They exclude retries, idle time and any time spent assembling a group.
+A group p95 based on seven observations is the maximum. These samples
+do not establish sustained throughput or queueing latency.
+
+The [session fault sweep](../benchmarks/test_session_crashes.py)
+interrupts the second group after the first reply. Equal frame lengths
+put a torn WAL write exactly at a frame boundary. Only the prior or
+complete next group may be visible on restart. A fresh retry must leave
+one copy of each frame. The sweep simulates system call failures and
+process termination. Storage-device power loss remains untested.
