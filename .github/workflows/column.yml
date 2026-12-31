@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 name: CrankBase CI
 run-name: >-
-  ${{ github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.event.pull_request.title)
+  ${{ format('{0} · {1}{2}{3}',
+      github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.event.pull_request.title)
       || github.event_name == 'schedule' && 'Daily compatibility · dev'
       || github.event_name == 'push' && format('Integration · {0}', github.ref_name)
-      || format('Benchmark · {0} · {1}', inputs.profile, github.ref_name) }}
-  · ${{ (github.event_name == 'schedule' || inputs.upstream) && 'Crank dev' || 'pinned Crank' }}
-  ${{ inputs.append_matrix && '· append matrix' || '' }}
-  ${{ inputs.platforms && '· native platforms' || '' }}
+      || format('Benchmark · {0} · {1}', inputs.profile, github.ref_name),
+      (github.event_name == 'schedule' || inputs.upstream) && 'Crank dev' || 'pinned Crank',
+      inputs.append_matrix && ' · append matrix' || '',
+      inputs.platforms && ' · native platforms' || '') }}
 on:
   pull_request:
   schedule:
@@ -52,7 +53,8 @@ jobs:
       compiler: ${{ steps.resolve.outputs.compiler }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out CrankBase for license checks
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.event_name == 'schedule' && 'refs/heads/dev' || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -94,12 +96,14 @@ jobs:
       COMPILER_REV: ${{ needs.check.outputs.compiler }}
       PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chunk' }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out the tested engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           path: crankbase
           ref: ${{ env.ENGINE_REV }}
           persist-credentials: false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Check out the matching Crank compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: CristianNichifor/crank-lang
           path: crank-lang
@@ -111,10 +115,12 @@ jobs:
           git -C ../crank-lang log -1 --format=%H
           test "$(git rev-parse HEAD)" = "$ENGINE_REV"
           test "$(git -C ../crank-lang rev-parse HEAD)" = "$COMPILER_REV"
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.14.0'
-      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+      - name: Select Node.js for Wasm tests
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
         with:
           node-version: '24.11.1'
           package-manager-cache: false
@@ -311,8 +317,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  portability:
-    name: Native smoke · ${{ matrix.os }}
+  native-smoke:
     needs: check
     if: github.event_name == 'schedule' || inputs.platforms
     runs-on: ${{ matrix.os }}
@@ -344,7 +349,8 @@ jobs:
           ref: ${{ needs.check.outputs.compiler }}
           repository: CristianNichifor/crank-lang
           persist-credentials: false
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.14.0'
       - name: Select preinstalled Windows LLVM
