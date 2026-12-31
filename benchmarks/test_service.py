@@ -45,3 +45,20 @@ class Service(unittest.TestCase):
         for name, value in (("sequence", 1), ("high", 3), ("end_ns", 90), ("due_ns", 50), ("send_ns", 301)):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 service.row_metrics([samples[0], {**samples[1], name: value}, *samples[2:]], 4)
+
+    def test_worker_placement_and_replay(self):
+        for topology, expected in [
+            (["0"], (0, 0, 0)),
+            (["0", "1"], (0, 1, 1)),
+            (["0-1", "0-1", "2"], (0, 2, 1)),
+            (["0-1", "0-1", "2-3", "2-3"], (0, 2, 3)),
+            (["0-1", "0-1", "2-3", "2-3", "4"], (0, 2, 4)),
+        ]:
+            cpus = list(range(len(topology)))
+            siblings = dict(zip(map(str, cpus), topology))
+            self.assertEqual(latency.choose(cpus, siblings), expected)
+            server, client, worker = expected
+            plan = dict(server=server, client=client, worker=worker, available=cpus, siblings=siblings)
+            latency.describe_placement(plan)
+            with self.assertRaises(ValueError):
+                latency.describe_placement(dict(plan, worker=worker + 1))

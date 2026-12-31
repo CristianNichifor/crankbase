@@ -63,7 +63,10 @@ their original slots. Raw timestamps support replay of nearest-rank
 percentiles and noncumulative histogram buckets, whose numeric keys are
 inclusive upper bounds in nanoseconds. The last bucket is overflow.
 The driver and TCP server use separate Linux CPUs where available.
-Background workers share the server CPU when a third core is unavailable.
+The driver prefers three distinct reported cores. With two physical
+cores it prefers a sibling of the driver for background processes.
+The receipt records available CPUs, sibling sets and the actual plan.
+When cores are shared, contention can delay scheduled sends.
 The separate historical Row pipe trial uses ordinary host scheduling.
 No shared-host result establishes a production latency guarantee.
 
@@ -82,3 +85,35 @@ A complete rotation test needs immutable page retirement, retained retry
 identities, recovery during a generation switch and a common visibility
 rule for hot and cold rows. The benchmark keeps the WAL intact and reports
 each bounded epoch separately in the raw receipt.
+
+## Commit costs and background work
+
+The versioned writer drains ready requests and publishes at the end of
+the readiness turn. It has no linger timer. Separate builds limit each
+group to 8 or 16 requests and compare against the regular 64-request cap.
+A full subgroup publishes immediately. Replies can still wait for the
+rest of that turn. Smaller groups can increase sync work per request.
+
+The timing probe records complete request receipt through staging as
+`queue_wait_ns`, then reports preparation, WAL writes, WAL sync and
+publication separately. Publication includes manifest replacement and
+directory sync. Socket backlog and reply delivery are outside the probe.
+Compare the instrumented build with its paired release control before
+interpreting the split. Percentiles use requests for queueing and commits
+for shared work. Shares weight shared work by group size.
+
+The history trial repeats the same prefix five times in fresh destinations.
+First both pipeline processes share the TCP server CPU. Then they move
+to the worker CPU. The next two runs introduce 32-row WAL reads and
+32-row transposition in turn. The final run uses the paced exporter.
+All five stores must match byte for byte. The order is fixed, so cache
+and host conditions can differ between trials.
+
+The experimental pipeline uses separate OS processes with a bounded pipe.
+At 1,500 columns the sliced loader stages 384,000 input bytes and retains
+one 3,072,000-byte output page. Both passes of the paced exporter charge
+a common 256 MiB/s logical WAL budget with no catch-up bursts. This limits
+input admission. It does not cap physical writes or schedule individual
+device operations. The separate checkpoint comparison spaces launches by
+at least 40 ms and reports missed slots, overlap and completed work.
+Neither experiment retires live versions or switches foreground snapshots.

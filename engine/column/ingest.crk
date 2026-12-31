@@ -9,7 +9,7 @@ import "core:io"
 import "core:path"
 import encode.{EncodeError, transfer}
 import layout.{Manifest, Segment, MAX_SEGMENTS}
-import pax.{COLUMNS, CHUNK_ROWS}
+import pax.{COLUMNS, CHUNK_ROWS, PAGE_ROWS}
 import publication.{PublishError, fresh, publish}
 import store.{StoreError, read_manifest, segment_name, validate_segments}
 import stripes.{read_checks, write_checks}
@@ -51,9 +51,9 @@ fn current(folder: ref host.DirectoryAccess, entries: mut []Segment, width: usiz
     return manifest
 }
 
-fn write_segment(input: ref host.Stream, file: host.FileAccess, width: usize, entry: Segment, checks: mut []u32, session: bool) -> LoadError!u64 {
+fn write_segment(comptime N: usize, input: ref host.Stream, file: host.FileAccess, width: usize, entry: Segment, checks: mut []u32, session: bool) -> LoadError!u64 where N >= 1, N <= PAGE_ROWS {
     mut dest = move file
-    let hash = transfer(ref input, mut dest, width, entry, false, mut checks, session) catch |why| {
+    let hash = transfer(N, ref input, mut dest, width, entry, false, mut checks, session) catch |why| {
         fs.discard(move dest)
         fail why
     }
@@ -81,7 +81,7 @@ fn index_matches(folder: ref host.DirectoryAccess, entry: Segment, checks: []u32
     return true
 }
 
-fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, request: Request, prior: Manifest, entries: mut []Segment, session: bool) -> LoadError!usize {
+fn append_batch(comptime N: usize, folder: ref host.DirectoryAccess, input: ref host.Stream, request: Request, prior: Manifest, entries: mut []Segment, session: bool) -> LoadError!usize where N >= 1, N <= PAGE_ROWS {
     mut heap = system_allocator()
     mut checks = [COLUMNS]u32 { repeat 0 }
     mut count: usize = 0
@@ -93,7 +93,7 @@ fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, reques
             let name = try path.parse(mut heap, segment_name(old.segment_id))
             mut existing = try dir.open_read(ref folder, ref name)
             defer fs.discard(move existing)
-            let hash = try transfer(ref input, mut existing, prior.width, old, true, mut checks[0..count], session)
+            let hash = try transfer(N, ref input, mut existing, prior.width, old, true, mut checks[0..count], session)
             if request.indexed {
                 let matches = try index_matches(ref folder, old, checks[0..count])
                 if !matches { try write_checks(ref folder, old, prior.width, checks[0..count]) }
@@ -105,7 +105,7 @@ fn append_batch(folder: ref host.DirectoryAccess, input: ref host.Stream, reques
     mut id: u64 = 0
     let file = try fresh(ref folder, entries[0..prior.count], mut id)
     mut entry = Segment { batch_id: request.batch_id, segment_id: id, rows: request.rows, checksum: 0 }
-    let hash = write_segment(ref input, move file, request.width, entry, mut checks[0..count], session) catch |why| {
+    let hash = write_segment(N, ref input, move file, request.width, entry, mut checks[0..count], session) catch |why| {
         // Only this pre-publication path knows the new name is unreferenced.
         let name = try path.parse(mut heap, segment_name(id))
         let _ = dir.delete_file(ref folder, ref name)
@@ -157,6 +157,10 @@ fn read_header(input: ref host.Stream, header: mut []u8) -> LoadError!bool {
 }
 
 pub fn load(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream, session: bool) -> LoadError!usize {
+    return try load_rows(PAGE_ROWS, ref folder, ref input, ref output, session)
+}
+
+pub fn load_rows(comptime N: usize, folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream, session: bool) -> LoadError!usize where N >= 1, N <= PAGE_ROWS {
     mut header = [20]u8 { repeat 0 }
     let ready = try read_header(ref input, mut header)
     if !ready {
@@ -175,7 +179,7 @@ pub fn load(folder: ref host.DirectoryAccess, input: ref host.Stream, output: re
     mut prior = try current(ref folder, mut entries, request.width)
     mut reply = [8]u8 { repeat 0 }
     while true {
-        let generation = try append_batch(ref folder, ref input, request, prior, mut entries, session)
+        let generation = try append_batch(N, ref folder, ref input, request, prior, mut entries, session)
         if !session { return generation }
         prior.count = generation
         let end = try binary.write_u64(mut reply, 0, generation as u64, binary.Endian.Little)

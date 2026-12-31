@@ -44,7 +44,7 @@ def build_control(compiler, work):
 
 
 @contextmanager
-def serve(compiler, binary, root, *, on_start=None, places=4, stderr=None):
+def serve(compiler, binary, root, *, on_start=None, places=4, stderr=None, stdout=None):
     # Use the pinned compiler's loopback grant helper with the prebuilt
     # release executable. The source launcher uses different compiler flags.
     sys.path.insert(0, str(compiler.resolve()))
@@ -60,7 +60,7 @@ def serve(compiler, binary, root, *, on_start=None, places=4, stderr=None):
         start = perf_counter_ns()
         from latency import launching
         with launching():
-            child = _listen.start(binary, [], root, listener, grant, _listen.SERVER_VARIABLE, stderr=stderr)
+            child = _listen.start(binary, [], root, listener, grant, _listen.SERVER_VARIABLE, stderr=stderr, stdout=stdout)
         listener.close()
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=15) as peer:

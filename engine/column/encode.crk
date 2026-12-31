@@ -8,7 +8,7 @@ import "core:io"
 import layout.{HEADER_BYTES, LayoutError, Segment, check_header, mix}
 import pax.{PAGE_ROWS, ScanError}
 import crc_wide.{TABLE_WORDS, init, update}
-import transpose.{transpose}
+import transpose.{transpose_at}
 
 pub error EncodeError {
     include mem.Error,
@@ -51,8 +51,7 @@ fn read_rows(input: ref host.Stream, values: mut []u64) -> EncodeError!void {
     }
 }
 
-fn prepare(values: []u64, rows: usize, width: usize, page: mut []u64) -> EncodeError!void {
-    try transpose(values, rows, width, mut page)
+fn clear_tail(rows: usize, width: usize, page: mut []u64) {
     // Transpose preserves dead lanes, which may contain a previous page.
     if rows < PAGE_ROWS {
         for column in 0..width {
@@ -111,12 +110,12 @@ fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64, tab
 // The caller starts at file offset zero. Fresh writes target an unpublished
 // file. Retries require only read access and compare every serialized byte.
 // Pass one zero-initialized CRC per column, or an empty slice to skip indexing.
-pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize, entry: Segment, retry: bool, checks: mut []u32, session: bool) -> EncodeError!u64 {
+pub fn transfer(comptime N: usize, input: ref host.Stream, file: mut host.FileAccess, width: usize, entry: Segment, retry: bool, checks: mut []u32, session: bool) -> EncodeError!u64 where N >= 1, N <= PAGE_ROWS {
     if checks.len != 0 and checks.len != width { fail EncodeError.InvalidLength }
     mut header = [HEADER_BYTES]u8 { repeat 0 }
     mut hash = try make_header(mut header, width, entry)
     mut heap = system_allocator()
-    mut values = try buffer.fill(mut heap, width * PAGE_ROWS, 0 as u64)
+    mut values = try buffer.fill(mut heap, width * N, 0 as u64)
     mut page = try buffer.fill(mut heap, width * PAGE_ROWS, 0 as u64)
     try emit(mut file, header, retry)
     mut table = [TABLE_WORDS]u32 { repeat 0 }
@@ -125,9 +124,18 @@ pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize,
     while remaining > 0 {
         mut rows = remaining
         if rows > PAGE_ROWS { rows = PAGE_ROWS }
-        let cells = rows * width
-        try read_rows(ref input, mut values[0..cells])
-        try prepare(values[0..cells], rows, width, mut page)
+        // The regular loader stages a whole page. A paced pipe can instead
+        // supply one slice at a time without retaining a full input page.
+        mut first: usize = 0
+        while first < rows {
+            mut count = rows - first
+            if count > N { count = N }
+            let cells = count * width
+            try read_rows(ref input, mut values[0..cells])
+            try transpose_at(values[0..cells], first, count, width, mut page)
+            first += count
+        }
+        clear_tail(rows, width, mut page)
         hash = try emit_page(mut file, page, retry, hash, table, mut checks)
         remaining -= rows
     }
@@ -153,7 +161,8 @@ test "header matches the reader checksum and little endian magic" {
 test "reused page clears every dead lane after transposition" {
     let values = [4]u64 { 7, 42, 8, int.max_value(u64) }
     mut page = [512]u64 { repeat 987 }
-    try prepare(values, 2, 2, mut page)
+    try transpose_at(values, 0, 2, 2, mut page)
+    clear_tail(2, 2, mut page)
     assert_equal(page[0], 7)
     assert_equal(page[1], 8)
     assert_equal(page[256], 42)
@@ -190,4 +199,18 @@ test "independent column CRCs continue across a single-stripe block" {
     update_stripes(table, block[0..STRIPE_BYTES], mut checks[0..1])
     assert_equal(checks[0], 0x9dc4a93d)
     assert_equal(checks[1], 0x1fe6dbb2)
+}
+
+test "a sliced short page preserves the first 32 rows and clears stale tail lanes" {
+    mut first = [64]u64 { repeat 0 }
+    for i in 0..first.len { first[i] = i as u64 }
+    let final = [2]u64 { 64, 65 }
+    mut page = [512]u64 { repeat 99 }
+    try transpose_at(first, 0, 32, 2, mut page)
+    try transpose_at(final, 32, 1, 2, mut page)
+    clear_tail(33, 2, mut page)
+    for col in 0..2 {
+        for row in 0..33 { assert_equal(page[col * PAGE_ROWS + row], (row * 2 + col) as u64) }
+        for row in 33..PAGE_ROWS { assert_equal(page[col * PAGE_ROWS + row], 0) }
+    }
 }

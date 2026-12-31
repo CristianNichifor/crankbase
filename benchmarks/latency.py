@@ -29,13 +29,49 @@ def core(cpu):
     return path.read_text().strip() if path.exists() else str(cpu)
 
 
+def choose(available, topology):
+    # Prefer three physical cores. With two, keep the worker off the
+    # foreground server core and use a spare driver sibling if possible.
+    server = available[0]
+    client = next((v for v in available if topology[str(v)] != topology[str(server)]), available[-1])
+    other = [v for v in available if v not in (client, server)]
+    for excluded in ((server, client), (server,), ()):
+        used = {topology[str(v)] for v in excluded}
+        for v in other:
+            if topology[str(v)] not in used:
+                return server, client, v
+    return server, client, client
+
+
 def placement():
     available = sorted(os.sched_getaffinity(0))
-    server = available[0]
-    client = next((cpu for cpu in available if core(cpu) != core(server)), available[-1])
-    worker = next((cpu for cpu in available if core(cpu) not in (core(client), core(server))), server)
-    return dict(client=client, server=server, worker=worker, available=available,
-                siblings={str(cpu): core(cpu) for cpu in {client, server, worker}})
+    siblings = {str(cpu): core(cpu) for cpu in available}
+    server, client, worker = choose(available, siblings)
+    return dict(client=client, server=server, worker=worker, available=available, siblings=siblings)
+
+
+def describe_placement(plan):
+    available = plan["available"]
+    topology = plan["siblings"]
+    if (not available or any(type(cpu) is not int or cpu < 0 for cpu in available)
+            or sorted(set(available)) != available or set(topology) != set(map(str, available))
+            or any(not isinstance(value, str) or not value for value in topology.values())):
+        raise ValueError("invalid CPU topology")
+    server, client, worker = choose(available, topology)
+    if any(type(plan[k]) is not int or plan[k] != cpu for k, cpu in
+           (("server", server), ("client", client), ("worker", worker))):
+        raise ValueError("unexpected worker placement")
+    core_ids = [topology[str(v)] for v in (server, client, worker)]
+    if len(set(core_ids)) == 3:
+        detail = "Three distinct reported cores."
+    elif core_ids[0] == core_ids[2] and core_ids[0] != core_ids[1]:
+        detail = "The worker shares the server's reported core."
+    elif core_ids[0] == core_ids[1]:
+        detail = "The driver and server share a reported core. CPU isolation is unavailable."
+    else:
+        detail = "The worker shares the driver's reported core. Scheduled latency includes driver delay."
+    return (f"Linux CPU {server} serves TCP, {client} drives requests and {worker} runs background work "
+            f"unless marked shared with the server. {detail}")
 
 
 # Threads inherit the driver's affinity. New server processes inherit their own

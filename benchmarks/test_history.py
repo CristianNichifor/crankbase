@@ -32,3 +32,10 @@ class History(unittest.TestCase):
             history.model([dict(sequence=i+1) for i in range(255)])
         with self.assertRaises(ValueError):
             history.model([dict(sequence=1)] * 256)
+
+    def test_archive_rejects_bad_placement_and_impossible_admission(self):
+        slots = [dict(sequence=i + 1) for i in range(256)]
+        with self.assertRaisesRegex(ValueError, "mode or CPU"):
+            history.render([dict(mode="Shared CPU", cpu=2)], slots, "chunk", dict(server=0, worker=2))
+        with self.assertRaisesRegex(ValueError, "admission budget"):
+            history.validate(dict(elapsed_ns=1, ack="1\n", mode="Paced export"), 256, "chunk", "", "")

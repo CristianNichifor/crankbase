@@ -13,6 +13,10 @@ from tempfile import TemporaryDirectory
 from time import perf_counter_ns, sleep
 
 import latency
+import caps
+import commit_probe
+import commit_timing
+import checkpoint_budget
 import history
 import sustained
 from mvp import ROOT, PROFILES, host, revision
@@ -28,7 +32,8 @@ from writers import validate_context, row_store, FRAMES
 LIMITS = {name: "1MiB" for name in ("rowserver", "rowreader", "session", "rowgate")}
 LIMITS.update({name: "4MiB" for name in ("server", "reader")})
 LIMITS.update({name: "8MiB" for name in ("updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
-                                         "restore", "checkgate", "hybridgate")})
+                                         "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe",
+                                         "sliced", "blocked", "paced")})
 PERIOD = 4_000_000
 TAILS = (1, 17, 255, 256)
 
@@ -159,11 +164,12 @@ def render(data, profile):
     require(profile in PROFILES and data["profile"] == profile and data["heap_limits"] == LIMITS,
             "wrong service profile or limits")
     cpus = data["affinity"]
-    server, client, worker = (cpus[k] for k in ("server", "client", "worker"))
-    require(all(type(v) is int and v >= 0 and v in cpus["available"] for v in (server, client, worker))
-            and (len(cpus["available"]) == 1 or server != client), "bad service placement")
-    isolation = ("Shared core" if cpus["siblings"][str(client)] == cpus["siblings"][str(server)]
-                 else "Separate client and server cores")
+    isolation = latency.describe_placement(cpus)
+    hashes = data["binary_sha256"]
+    require(len({hashes[key] for key in ("probe", "cap8", "cap16", "updates")}) == 4,
+            "commit variants must have distinct binaries")
+    require(len({hashes[key] for key in ("archive", "blocked", "paced")}) == 3
+            and hashes["loader"] != hashes["sliced"], "archive variants reused a binary")
     require(data["sizes"] == checkpoint_sizes(), "compact checkpoint sizes or hashes differ")
     sizes = ["### Compact checkpoint files", "", "| Rows | Live bytes | Checkpoint bytes | Retained WAL bytes |",
              "| ---: | ---: | ---: | ---: |"]
@@ -173,11 +179,12 @@ def render(data, profile):
     sizes += ["", "One full-width fixed segment occupies 3,072,080 bytes. The compact snapshot uses "
               "88 bytes of metadata. The authoritative WAL and its 64-byte manifest remain on disk."]
     return "\n\n".join(["## Service and recovery trials",
-        f"{isolation}. Linux CPUs {client} for the driver, {server} for TCP servers and {worker} for background "
-        "workers. Shared host scheduling and storage can affect every result. Targets are descriptive. "
+        f"{isolation} Shared host scheduling and storage can affect every result. Targets are descriptive. "
         "Nearest-rank p99.9 equals the maximum below 1,000 observations.",
         sustained.render(data["sustained"], profile),
-        history.render(data["archive"], data["sustained"]["runs"][-1]["samples"], profile),
+        commit_timing.render(data["timing"], profile), caps.render(data["caps"], profile),
+        history.render(data["archive"], data["sustained"]["runs"][-1]["samples"], profile, cpus),
+        checkpoint_budget.render(data["checkpoint_budget"], profile),
         stress.render(data["stress"], profile), render_row(data["row"]),
         read_load.render(data["reads"], profile), hybrid_load.render(data["hybrid"]),
         chunk_flush.render(data["flush"], profile), "\n".join(sizes),
@@ -185,13 +192,23 @@ def render(data, profile):
 
 
 def collect(compiler, directory, profile):
+    # Build diagnostic variants in disposable directories so release sources,
+    # binaries and the original sustained trial remain independent controls.
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        bins = {name: directory / name / "program" for name in LIMITS}
+        bins["probe"] = commit_probe.build(compiler, work)
+        bins.update(caps.build(compiler, work))
+        return measure(compiler, bins, profile)
+
+
+def measure(compiler, bins, profile):
     import chunk_flush
     import crash_load
     import hybrid_load
     import read_load
     import row_overlap
     import stress
-    bins = {name: directory / name / "program" for name in LIMITS}
     plan = latency.placement()
     with TemporaryDirectory() as temp:
         result = dict(engine=revision(ROOT), compiler=revision(compiler), host=host(Path(temp)), profile=profile,
@@ -199,6 +216,9 @@ def collect(compiler, directory, profile):
                       binary_sha256={k: sha256(v.read_bytes()).hexdigest() for k, v in bins.items()})
     with latency.pinned(plan):
         for name, fn, args in (
+            ("timing", commit_timing.collect, (compiler, bins, profile)),
+            ("caps", caps.collect, (compiler, bins, profile)),
+            ("checkpoint_budget", checkpoint_budget.collect, (compiler, bins, profile)),
             ("row", lambda work: [row_trial(work, compiler, bins["rowserver"], n) for n in (1, 4)], ()),
             ("sizes", checkpoint_sizes, (bins,)), ("reads", read_load.collect, (compiler, bins, profile)),
             ("hybrid", hybrid_load.collect, (compiler, bins)), ("flush", chunk_flush.collect, (compiler, bins, profile)),
@@ -209,7 +229,7 @@ def collect(compiler, directory, profile):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             result["sustained"] = sustained.collect(work, compiler, bins, profile)
-            result["archive"] = history.collect(work, work / "64/store", compiler, bins, profile)
+            result["archive"] = history.collect(work, work / "64/store", compiler, bins, profile, plan)
     # This separate pipe test uses ordinary host scheduling.
     with TemporaryDirectory() as tmp:
         result["overlap"] = row_overlap.collect(Path(tmp), bins)

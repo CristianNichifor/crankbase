@@ -15,7 +15,12 @@ fn tile_end(start: usize, limit: usize) -> usize {
 // input. The output retains its full column stride even on a short page.
 pub fn transpose(input: []u64, rows: usize, columns: usize, page: mut []u64) -> ScanError!void {
     if rows == 0 and columns == 0 and input.len == 0 and page.len == 0 { return }
-    if rows == 0 or rows > PAGE_ROWS or columns == 0 or columns > COLUMNS {
+    try transpose_at(input, 0, rows, columns, mut page)
+}
+
+// Fill only the requested lanes. Earlier slices and unused lanes survive.
+pub fn transpose_at(input: []u64, first: usize, rows: usize, columns: usize, page: mut []u64) -> ScanError!void {
+    if first >= PAGE_ROWS or rows == 0 or rows > PAGE_ROWS - first or columns == 0 or columns > COLUMNS {
         fail ScanError.BadPage
     }
     if input.len != rows * columns or page.len != PAGE_ROWS * columns {
@@ -31,7 +36,7 @@ pub fn transpose(input: []u64, rows: usize, columns: usize, page: mut []u64) -> 
             for row in top..bottom {
                 let base = row * columns
                 for col in left..right {
-                    page[col * PAGE_ROWS + row] = input[base + col]
+                    page[col * PAGE_ROWS + first + row] = input[base + col]
                 }
             }
             left = right
@@ -92,4 +97,19 @@ test "an exact tile boundary includes the last row of a full page" {
     mut page = [PAGE_ROWS]u64 { repeat 1 }
     try transpose(source, PAGE_ROWS, 1, mut page)
     for i in 0..source.len { assert_equal(page[i], source[i]) }
+}
+
+test "slices respect page bounds before touching a single lane" {
+    let source = [2]u64 { 4, 5 }
+    mut page = [PAGE_ROWS]u64 { repeat 77 }
+    for first in [3]usize { PAGE_ROWS - 1, PAGE_ROWS, int.max_value(usize) } {
+        mut rejected_slice = false
+        transpose_at(source, first, 2, 1, mut page) catch |why| { rejected_slice = why == ScanError.BadPage }
+        assert(rejected_slice)
+    }
+    for cell in page { assert_equal(cell, 77) }
+    try transpose_at(source, PAGE_ROWS - 2, 2, 1, mut page)
+    assert_equal(page[PAGE_ROWS - 3], 77)
+    assert_equal(page[PAGE_ROWS - 2], 4)
+    assert_equal(page[PAGE_ROWS - 1], 5)
 }
