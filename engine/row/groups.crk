@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module groups
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:io"
+import "core:path"
+import frame.{decode, encode, hash_bytes}
+import index.{Change, State, apply, empty}
+import manifest.{Head}
+import publication.{WriteError, append_group, initialize}
+import store.{LOG_BYTES, StoreError, read_head, recover}
+
+const MAX_FRAMES: usize = 16
+const FRAME_BYTES: usize = 440
+const GROUP_BYTES: usize = MAX_FRAMES * FRAME_BYTES
+const WIRE_BYTES: usize = GROUP_BYTES + MAX_FRAMES * 8
+
+fn payload_size(wire: []u8, at: usize, automatic: bool) -> WriteError!usize {
+    let size = try binary.read_u64(wire, at, binary.Endian.Little)
+    if size < 80 or size > GROUP_BYTES as u64 or (automatic and size > FRAME_BYTES as u64) {
+        fail WriteError.BadGroup
+    }
+    return size as usize
+}
+
+// A short prefix or payload can straddle reads. Block only while the
+// first packet is incomplete. Explicit sessions read one packet exactly.
+fn receive(input: ref host.Stream, wire: mut []u8, pending: usize, automatic: bool) -> WriteError!usize {
+    mut used = pending
+    while true {
+        mut needed: usize = 8
+        if used >= 8 {
+            needed += try payload_size(wire, 0, automatic)
+            if used >= needed { return used }
+        }
+        if automatic { needed = wire.len }
+        let count = try io.read(ref input, mut wire[used..needed])
+        if count == 0 {
+            if used == 0 { return 0 }
+            fail WriteError.Truncated
+        }
+        used += count
+    }
+}
+
+type Group { consumed: usize, bytes: usize, replies: usize }
+
+// Strip the packet lengths before staging. The first packet is complete.
+// A retry, including a duplicate of a pending sequence, starts its own
+// group. Partial packets remain in the buffer until the next receive.
+fn collect(wire: []u8, data: mut []u8, previous: u64, automatic: bool) -> WriteError!Group {
+    mut at: usize = 0
+    mut used: usize = 0
+    mut count: usize = 0
+    while count < MAX_FRAMES and wire.len - at >= 8 {
+        let start = at + 8
+        let end = start + try payload_size(wire, at, automatic)
+        if end > wire.len { break }
+        let payload = wire[start..end]
+        if automatic and try frame_end(payload, 0) != payload.len { fail WriteError.BadGroup }
+        let first = try binary.read_u64(payload, 32, binary.Endian.Little)
+        if count > 0 and first <= previous + count as u64 { break }
+        for i in 0..payload.len { data[used + i] = payload[i] }
+        used += payload.len
+        count += 1
+        at = end
+        if !automatic or first <= previous { break }
+    }
+    if count == 0 { fail WriteError.Truncated }
+    return Group { consumed: at, bytes: used, replies: count }
+}
+
+fn frame_end(data: []u8, at: usize) -> WriteError!usize {
+    if at > data.len or data.len - at < 80 { fail WriteError.BadGroup }
+    let length = try binary.read_u64(data, at + 16, binary.Endian.Little)
+    if length < 80 or length > FRAME_BYTES as u64 or length > (data.len - at) as u64 {
+        fail WriteError.BadGroup
+    }
+    return at + length as usize
+}
+
+// The cached prefix has already passed recovery or publication. Compare
+// complete frames starting at the requested sequence, never a byte substring.
+fn check_retry(log: []u8, data: []u8, first: u64) -> WriteError!void {
+    if first == 0 { fail WriteError.BatchConflict }
+    mut start: usize = 0
+    for sequence in 1..first { start = try frame_end(log, start) }
+    if data.len > log.len - start { fail WriteError.BatchConflict }
+    let end = start + data.len
+    if log[start..end] != data { fail WriteError.BatchConflict }
+    mut at = start
+    mut frames: usize = 0
+    while at < end {
+        if frames == MAX_FRAMES { fail WriteError.BadGroup }
+        at = try frame_end(log, at)
+        frames += 1
+    }
+    if at != end { fail WriteError.Truncated }
+}
+
+// The index is private to this writer. Any error terminates the session
+// and discards it. No WAL bytes are appended until the whole group passes.
+fn stage(state: mut State, data: []u8, previous: u64) -> WriteError!u64 {
+    let blank = Change { key: 0, value: 0, deleted: false }
+    mut changes = [16]Change { repeat blank }
+    mut last = previous
+    mut at: usize = 0
+    mut frames: usize = 0
+    while at < data.len {
+        if frames == MAX_FRAMES { fail WriteError.BadGroup }
+        let end = try frame_end(data, at)
+        let header = try decode(data[at..end], mut changes)
+        if header.sequence != state.sequence + 1 or header.batch_id <= last {
+            fail WriteError.BatchConflict
+        }
+        try apply(mut state, changes[0..header.count])
+        last = header.batch_id
+        at = end
+        frames += 1
+    }
+    return last
+}
+
+fn open_head(folder: ref host.DirectoryAccess, missing: mut bool) -> WriteError!Head {
+    let head = read_head(ref folder) catch |why| {
+        if why != StoreError.NotFound { fail why }
+        missing = true
+        return Head { end: 0, sequence: 0, log_hash: hash_bytes("") }
+    }
+    return head
+}
+
+pub fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream, automatic: bool) -> WriteError!void {
+    mut wire = [WIRE_BYTES]u8 { repeat 0 }
+    mut ready = try receive(ref input, mut wire, 0, automatic)
+    if ready == 0 { return }
+    mut request = [GROUP_BYTES]u8 { repeat 0 }
+
+    mut heap = system_allocator()
+    let lock = try path.parse(mut heap, "ROW.WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    try dir.sync(ref folder)
+
+    mut log = try buffer.fill(mut heap, LOG_BYTES, 0 as u8)
+    mut state = empty()
+    mut missing = false
+    mut head = try open_head(ref folder, mut missing)
+    mut last: u64 = 0
+    if !missing {
+        let prior = try recover(ref folder, head, mut log, mut state, "")
+        last = prior.last
+    }
+
+    mut reply = [8]u8 { repeat 0 }
+    while ready > 0 {
+        let group = try collect(wire[0..ready], mut request, head.sequence, automatic)
+        let size = group.bytes
+        let data = request[0..size]
+        let first = try binary.read_u64(data, 32, binary.Endian.Little)
+        if first <= head.sequence {
+            try check_retry(log[0..head.end], data, first)
+        } else {
+            if size > log.len - head.end { fail WriteError.BadCommittedRange }
+            last = try stage(mut state, data, last)
+            if missing {
+                head = try initialize(ref folder)
+                missing = false
+            }
+            let next = try append_group(ref folder, head, data, state.sequence)
+            for i in 0..size { log[head.end + i] = data[i] }
+            head = next
+        }
+        let end = try binary.write_u64(mut reply, 0, head.sequence, binary.Endian.Little)
+        for i in 0..group.replies { try io.write_stream(ref output, reply) }
+        let pending = ready - group.consumed
+        for i in 0..pending { wire[i] = wire[group.consumed + i] }
+        ready = try receive(ref input, mut wire, pending, automatic)
+    }
+}
+
+fn retry_error(log: []u8, data: []u8, first: u64, expected: WriteError) -> bool {
+    check_retry(log, data, first) catch |why| { return why == expected }
+    return false
+}
+
+test "a retry must match a whole contiguous run of committed frames" {
+    let changes = [2]Change {
+        Change { key: 12, value: 13, deleted: false },
+        Change { key: 14, value: 0, deleted: true },
+    }
+    mut data = [184]u8 { repeat 0 }
+    let first = try encode(3, 1, changes[0..1], mut data)
+    let second = try encode(9, 2, changes, mut data[first..])
+    assert_equal(first + second, data.len)
+    mut state = empty()
+    assert_equal(try stage(mut state, data, 0), 9)
+    assert_equal(state.sequence, 2)
+    assert_equal(state.used, 3)
+    try check_retry(data, data, 1)
+    try check_retry(data, data[first..], 2)
+    assert(retry_error(data, data[0..183], 1, WriteError.Truncated))
+    assert(retry_error(data[0..first], data, 1, WriteError.BatchConflict))
+    assert(retry_error(data, data[first..], 1, WriteError.BatchConflict))
+}
+
+test "sixteen frames fit but a seventeenth is not a group" {
+    let change = [1]Change { Change { key: 4, value: 7, deleted: false } }
+    mut data = [1360]u8 { repeat 0 }
+    mut at: usize = 0
+    for i in 1..18 {
+        let n = try encode(i as u64, i as u64, change, mut data[at..])
+        at += n
+    }
+    try check_retry(data, data[0..1280], 1)
+    assert(retry_error(data, data, 1, WriteError.BadGroup))
+}
+
+fn packet(sequence: u64, dest: mut []u8) -> WriteError!void {
+    let changes = [1]Change { Change { key: sequence, value: 7, deleted: false } }
+    let bytes = try encode(sequence, sequence, changes, mut dest[8..])
+    let end = try binary.write_u64(mut dest, 0, bytes as u64, binary.Endian.Little)
+}
+
+test "automatic batches preserve partial packets and split at a pending retry" {
+    mut wire = [352]u8 { repeat 0 }
+    try packet(1, mut wire[0..88])
+    try packet(2, mut wire[88..176])
+    try packet(2, mut wire[176..264])
+    try packet(3, mut wire[264..])
+    mut data = [GROUP_BYTES]u8 { repeat 0 }
+    for end in 88..176 {
+        let first = try collect(wire[0..end], mut data, 0, true)
+        assert_equal(first.consumed, 88)
+        assert_equal(first.replies, 1)
+    }
+    let batch = try collect(wire, mut data, 0, true)
+    assert_equal(batch.replies, 2)
+    assert_equal(batch.consumed, 176)
+    assert_equal(batch.bytes, 160)
+    assert(data[0..80] == wire[8..88])
+    assert(data[80..160] == wire[96..176])
+    let retry = try collect(wire[batch.consumed..], mut data, 2, true)
+    assert_equal(retry.replies, 1)
+    assert_equal(retry.consumed, 88)
+    assert(data[0..80] == wire[184..264])
+}
+
+test "automatic cap leaves the seventeenth envelope ready for its own commit" {
+    mut wire = [1496]u8 { repeat 0 }
+    for i in 0..17 { try packet((i + 1) as u64, mut wire[88 * i..88 * (i + 1)]) }
+    mut data = [GROUP_BYTES]u8 { repeat 0 }
+    let batch = try collect(wire, mut data, 0, true)
+    assert_equal(batch.replies, MAX_FRAMES)
+    assert_equal(batch.bytes, 1280)
+    let next = try collect(wire[batch.consumed..], mut data, 16, true)
+    assert_equal(next.replies, 1)
+    assert_equal(next.bytes, 80)
+    assert(data[0..80] == wire[1416..])
+}

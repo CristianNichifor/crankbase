@@ -44,7 +44,34 @@ def width_fixture(scan):
             "cases": cases, "rows": widths.ROWS, "refused_width": widths.REFUSED}
 
 
+def writer_fixture(scan):
+    def row(size):
+        return {"elapsed_ns": 10, "sha256": {"ROW.WAL": "a" * 64, "ROW.MANIFEST": "b" * 64},
+                "sequences": [((i // size) + 1) * size for i in range(128)]}
+
+    return {"engine": scan["builds"]["engine"], "compiler": scan["compiler"],
+            "column": {"column": {"file_bytes_read": 3072688, "elapsed_ns": 100},
+                       "loader": {"file_bytes_read": 30721408, "elapsed_ns": 200}},
+            "row": {"session": row(1), "automatic": row(16)},
+            "hybrid": [{"rows": n, "wal_bytes": n * 12000 + i * 20,
+                        "manifest_bytes": 64, "elapsed_ns": 1}
+                       for i, n in enumerate((1, 17, 255, 256), 1)]}
+
+
 class OverviewTests(unittest.TestCase):
+    def test_bounded_writer_validation(self):
+        import writers
+        data = writer_fixture(summary.load_json(SCORECARD / "evidence.json"))
+        for target, key, invalid in ((data["row"]["automatic"]["sequences"], 0, 17),
+                                     (data["column"]["column"], "file_bytes_read", 0),
+                                     (data["hybrid"][2], "wal_bytes", 100),
+                                     (data["row"]["session"], "elapsed_ns", 0)):
+            previous = target[key]
+            target[key] = invalid
+            with self.assertRaises(ValueError):
+                writers.render(data)
+            target[key] = previous
+
     def test_scale_only_run(self):
         report = summary.render_directory(SCORECARD / "full", ci=True)
         overview, details = report.split("<details>", 1)
@@ -75,7 +102,8 @@ class OverviewTests(unittest.TestCase):
                 data["engine"]["commit"] = scan["builds"]["engine"]["commit"]
                 data["compiler"]["commit"] = scan["compiler"]["commit"]
                 (root / "row-store" / name).write_text(json.dumps(data))
-            for name, fixture in (("ingest.json", ingest_fixture), ("widths.json", width_fixture)):
+            for name, fixture in (("ingest.json", ingest_fixture), ("widths.json", width_fixture),
+                                  ("writers.json", writer_fixture)):
                 with self.assertRaisesRegex(ValueError, f"missing {name}"):
                     summary.render_directory(root, ci=True)
                 (root / name).write_text(json.dumps(fixture(scan)))
@@ -85,6 +113,9 @@ class OverviewTests(unittest.TestCase):
             self.assertIn("| Index during load | 20.000 ms", overview)
             self.assertIn("| First indexed projection | 10.000 ms", overview)
             self.assertIn("| Index after load | 30.000 ms", overview)
+            self.assertIn("| Automatic Row commits | 8 |", overview)
+            self.assertIn("| Hybrid single row | 12,020 B |", overview)
+            self.assertIn("| Column session reads | 3,072,688 B |", overview)
             self.assertIn("| Warm Row write | 0.326 ms", overview)
             self.assertIn("Indexed ingest by column count", details)
             self.assertIn("All five file hashes match", details)

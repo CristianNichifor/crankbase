@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module store
+import "base:mem"
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import layout.{HEAD_BYTES, HEADER_BYTES, PAGE_ROWS, Head, LayoutError, decode, header, verify}
+
+pub error StoreError {
+    include LayoutError,
+    include mem.Error,
+    include fs.Error,
+    include path.Error,
+    include io.ExactReadError,
+    NotFull,
+}
+
+pub fn read_head(folder: ref host.DirectoryAccess) -> StoreError!Head {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "HYBRID.MANIFEST")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    mut bytes = [HEAD_BYTES]u8 { repeat 0 }
+    if try fs.size(ref file) != HEAD_BYTES as u64 { fail StoreError.BadHead }
+    try fs.read_exact(mut file, mut bytes)
+    return try decode(bytes)
+}
+
+// The opened manifest pins an immutable WAL prefix. A concurrent writer
+// may truncate an uncommitted suffix but never the referenced bytes.
+pub fn recover(folder: ref host.DirectoryAccess, head: Head, log: mut []u8, request: []u8) -> StoreError!bool {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "HYBRID.WAL")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    if log.len != head.end or try fs.size(ref file) < head.end as u64 { fail StoreError.BadLog }
+    if head.end != 0 { try fs.read_exact(mut file, mut log) }
+    return try verify(head, log, request)
+}
+
+// Validate the complete prefix before writing any output. A full tail
+// can be submitted directly to the indexed Column loader as one batch.
+pub fn emit(folder: ref host.DirectoryAccess, output: ref host.Stream, seal: bool) -> StoreError!void {
+    let head = try read_head(ref folder)
+    if seal and head.rows != PAGE_ROWS { fail StoreError.NotFull }
+    mut heap = system_allocator()
+    mut log = try buffer.fill(mut heap, head.end, 0 as u8)
+    let matched = try recover(ref folder, head, mut log, "")
+    if seal {
+        mut data = [HEADER_BYTES]u8 { repeat 0 }
+        let magic = try binary.write_u32(mut data, 0, 0x31494243, binary.Endian.Little)
+        let width = try binary.write_u16(mut data, 4, head.width as u16, binary.Endian.Little)
+        let rows = try binary.write_u32(mut data, 8, head.rows as u32, binary.Endian.Little)
+        let batch = try binary.write_u64(mut data, 12, head.last, binary.Endian.Little)
+        try io.write_stream(ref output, data)
+    }
+    mut at: usize = 0
+    while at < head.end {
+        let batch = try header(log[at..])
+        try io.write_stream(ref output, log[at + HEADER_BYTES..at + batch.bytes])
+        at += batch.bytes
+    }
+}

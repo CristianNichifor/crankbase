@@ -236,3 +236,26 @@ identical bytes. Each row below covers 128 frames in one process.
 The [fault log](evidence/row-b64397b/session-recovery.txt) records
 25 interruptions of the second group. These key/value frames exercise
 the bounded writer. A 1,500-column tail needs a separate representation.
+
+## Automatic group commit
+
+[automatic.crk](../engine/row/automatic.crk) accepts one frame per request.
+Send its byte length as a little-endian u64 followed by the complete 80–440
+byte frame. A single stream may pipeline requests. Each gets one u64 reply
+in order containing the highest durable sequence in its group. For example,
+three fresh requests committed together at sequences 4, 5 and 6 each return
+6. An exact retry returns the current durable sequence.
+
+The writer reads up to 7,168 bytes at a time. Once the first request is
+complete it collects up to 16 complete fresh requests already buffered,
+with at most 7,040 payload bytes. A retry or partial next packet ends the
+group. A lone complete request can commit immediately. Read boundaries
+affect group sizes, so callers must not depend on a specific grouping.
+Use the explicit session when several frames must form one atomic request.
+
+The [shared writer](../engine/row/groups.crk) stages the whole group,
+syncs the WAL and publishes the manifest before replying. Invalid input
+can reject a pending group and ends the session. If a reply is lost,
+retry unacknowledged frames in order with the same bytes. This mode has
+one input stream, no collection timer and no cross-connection scheduler.
+The existing fixed limits on keys, versions and WAL length still apply.

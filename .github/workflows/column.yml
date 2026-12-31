@@ -134,6 +134,15 @@ jobs:
             if [[ "$entry" == loader ]]; then limit=8MiB; fi
             ../crank-lang/crank build "engine/column/$entry.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/$entry"
           done
+      - name: Compare repeated validation, pipelined commits and wide tail sizes
+        if: env.PROFILE == 'chunk'
+        run: |
+          for pair in column/session:column row/session:session row/automatic:automatic hybrid/main:hybrid hybrid/reader:hotreader hybrid/seal:seal; do
+            limit=8MiB
+            if [[ "$pair" == row/* ]]; then limit=1MiB; fi
+            ../crank-lang/crank build "engine/${pair%:*}.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/${pair#*:}"
+          done
+          python3 benchmarks/writers.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --receipt "$RUNNER_TEMP/writers.json"
       - name: Row · measure fresh-process write, read and retry latency
         if: env.PROFILE == 'chunk'
         run: |
@@ -215,6 +224,7 @@ jobs:
             ${{ runner.temp }}/appends.json
             ${{ runner.temp }}/ingest.json
             ${{ runner.temp }}/widths.json
+            ${{ runner.temp }}/writers.json
             ${{ runner.temp }}/row-store/latency.json
             ${{ runner.temp }}/row-store/session.json
           if-no-files-found: error
