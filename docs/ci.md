@@ -15,9 +15,10 @@ compiler from upstream Crank. The summary records both exact revisions.
 
 PRs share one concurrency group. Only the PR jobs use the protected
 check names. Pushes and manual runs have descriptive job names so
-their results cannot satisfy a PR check by accident. The two additional
-platforms run serially to limit contention for hosted runners. A platform
-failure fails its run. Neither platform is a required PR check.
+their results cannot satisfy a PR check by accident. macOS and Windows queue
+independently so a runner delay on one platform leaves the other free
+to finish. A platform failure fails its run. Neither platform is a
+required PR check.
 
 The [native smoke](../benchmarks/platform_smoke.py) builds with the same
 engine and compiler revisions as Linux. It sends raw bytes through pipes,
@@ -48,7 +49,7 @@ uses the pinned compiler unless `upstream=true`. The scheduled trigger
 takes effect when this workflow reaches the default branch.
 
 Read the run summary for [generated scan throughput](streaming.md),
-peer medians and [Row latency](row.md#latency-receipt). Keep the raw
+peer medians, persisted append costs and [Row latency](row.md#latency-receipt). Keep the raw
 Linux artifact for reproduction. Compare repeated observations on
 matched machines, compiler revisions and data. A change in the timing
 on a shared runner alone does not fail CI. The RSS threshold is reported
