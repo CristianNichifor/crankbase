@@ -7,7 +7,7 @@ of a wide table matter.
 **Status** · Experimental Column MVP on Linux. Load a batch, reopen a
 snapshot and verify its projected sums. The file format is experimental.
 
-[Run the benchmark](docs/mvp.md) · [Storage and recovery](docs/storage.md)
+[Persisted benchmark](docs/mvp.md) · [Streaming receipts](docs/streaming.md) · [Storage and recovery](docs/storage.md)
 
 ## One kernel, three native profiles
 
@@ -21,7 +21,7 @@ The profiles share schema, predicate and aggregate logic. Separate entry points
 keep storage choices outside the scan loop. Each profile must demonstrate its
 cost in generated code and measurements.
 
-[Column MVP roadmap and exit tests](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
+[Architecture](docs/architecture.md) · [Roadmap and exit tests](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
 
 ## Licensing
 

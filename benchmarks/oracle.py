@@ -6,11 +6,13 @@ from functools import lru_cache
 VALID_ROWS = (1, 255, 256, 257, 65_537)
 INVALID_INPUTS = (
     b"", b"0\n", b"01\n", b"100000001\n", b"18446744073709551616\n",
+    b"scale-sim", b"scale-sim\nx", b"100007936\n",
     b"1", b"2\n3\n", b"+1\n", b"-1\n", b" 1\n", b"1\r\n", b"1\x00\n",
 )
 
 COLUMNS = 1_500
 PERIOD = 1_024
+SCALE_ROWS = 1_526 * 65_536
 
 
 @lru_cache(maxsize=PERIOD)
@@ -25,8 +27,8 @@ def _row(index: int) -> tuple[int, int, int]:
 
 def expected(rows: int) -> bytes:
     """Return exact hosted stdout. Empty scans are a kernel-only case."""
-    if type(rows) is not int or not 1 <= rows <= 100_000_000:
-        raise ValueError("expected an integer row count in [1, 100000000]")
+    if type(rows) is not int or not (1 <= rows <= 100_000_000 or rows == SCALE_ROWS):
+        raise ValueError("expected a supported positive integer row count")
 
     # Adding 1024 to the row index leaves every cell unchanged. Reduce
     # each distinct row once, even for the manual scale trial.

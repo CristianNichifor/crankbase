@@ -2,7 +2,7 @@
 import "base:mem"
 import "core:host"
 import "core:io"
-import pax.{COLUMNS, PAGE_ROWS, PAGE_CELLS, ScanError}
+import pax.{CHUNK_ROWS, COLUMNS, PAGE_ROWS, PAGE_CELLS, ScanError}
 import query.{ALL_COLUMNS, begin, consume}
 
 error RunError {
@@ -13,6 +13,8 @@ error RunError {
 }
 
 fn parse_rows(data: []u8) -> RunError!usize {
+    // A named preset keeps the reference decimal range unchanged.
+    if data == "scale-sim\n" { return 1526 * CHUNK_ROWS }
     if data.len < 2 or data.len > 10 { fail RunError.InvalidCount }
     if data[0] == '0' or data[data.len - 1] != '\n' { fail RunError.InvalidCount }
     mut rows: usize = 0
@@ -73,4 +75,10 @@ fn run(system: host.Host) -> RunError!void {
 test "canonical count endpoints" {
     assert_equal(try parse_rows("1\n"), 1)
     assert_equal(try parse_rows("100000000\n"), 100000000)
+}
+
+test "scale preset fills each logical chunk" {
+    let count = try parse_rows("scale-sim\n")
+    assert_equal(count, 100007936)
+    assert_equal(count % CHUNK_ROWS, 0)
 }
