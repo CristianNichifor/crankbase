@@ -142,7 +142,7 @@ fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryA
     mut index = Index { tokens: [PAGE_ROWS]u64 { repeat 0 }, rows: 0 }
     let eligible = try rebuild(mut index, head, log[0..head.end])
     mut writer = Tail { log: move log, head, index, eligible, mode: 0 }
-    try run(mut writer, mut door, clock, ref folder)
+    try run(Tail, CLIENTS, mut writer, mut door, clock, ref folder)
 }
 
 fn main(system: host.Host) -> i32 {

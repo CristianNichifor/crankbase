@@ -11,6 +11,7 @@ from latency import describe, worker_command
 from summary import require
 from test_journal import crc32c, group, reply
 from test_row import checksum
+from word_oracle import xxh64
 from test_updates import packet
 
 
@@ -49,7 +50,7 @@ def timings(raw):
 
 def render(data):
     lines = data["digests"].splitlines()
-    require(len(lines) == 32 and all(token.isascii() and token.isdecimal() for token in lines),
+    require(len(lines) == 64 and all(token.isascii() and token.isdecimal() for token in lines),
             "invalid checksum trace")
     values = list(map(int, lines))
     digest = sha256()
@@ -59,8 +60,14 @@ def render(data):
         digest.update(frame)
         if i < 8:
             payload = b"".join(rows)
-            require(values[i*4:i*4+2] == [checksum(payload), crc32c(payload)], "checksum disagrees with oracle")
-    fnv, crc = (describe(values[n::4])["p50_ns"] for n in (2, 3))
+            crc = crc32c(payload)
+            require(values[i*8:i*8+4] == [checksum(payload), crc, crc, xxh64(payload)],
+                    "checksum disagrees with oracle")
+    costs = []
+    for n, label in enumerate(("FNV-1a 64", "CRC32C with table setup", "CRC32C reused table", "XXH64 seed 0"), 4):
+        times = describe(values[n::8])
+        median = times["p50_ns"]
+        costs.append(f"| {label} | {median/1000:.1f} | {times['max_ns']/1000:.1f} | {len(payload)/median:.2f} |")
     table = []
     for index, (mode, run) in enumerate(zip(ORDER, data["runs"], strict=True), 1):
         expected = {"JOURNAL": digest.hexdigest()}
@@ -75,9 +82,10 @@ def render(data):
         table.append(f"| {index} | {label} | {medians[0]/1000:.1f} | {medians[1]/1000:.1f} | "
                      f"{total['p50_ns']/1e6:.3f} | {total['max_ns']/1e6:.3f} |")
     return "\n".join(["### Experimental WAL barriers and checksums", "",
-        f"Eight alternating pairs on 384,640 bytes each. Median FNV-1a 64 took {fnv/1000:.1f} µs "
-        f"and software CRC32C took {crc/1000:.1f} µs including table generation. "
-        "Both matched independent implementations. The checksums have different error detection properties.", "",
+        "| Checksum | p50 µs | Max µs | Median GB/s |", "| --- | ---: | ---: | ---: |", *costs, "",
+        "Eight rotated orders on 384,640 bytes per round. Each method uses the same input in a round. "
+        "All four matched independent implementations. CRC32C uses an 8 KiB table. "
+        "The checksums have different error detection properties.", "",
         "| Run | Protocol | Seal p50 µs | Write + sync p50 µs | Total p50 ms | Max ms |",
         "| ---: | --- | ---: | ---: | ---: | ---: |", *table, "",
         "Each fresh file recovered 16 groups of 32 preassigned versions. All four journals matched the "

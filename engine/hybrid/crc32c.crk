@@ -3,7 +3,7 @@ module crc32c
 
 // Reflected Castagnoli polynomial. This differs from the IEEE polynomial
 // used by the Column index. Each row skips one additional zero byte.
-const WORDS: usize = 8 * 256
+pub const TABLE_WORDS: usize = 8 * 256
 
 fn advance(value: u32) -> u32 {
     mut v = value
@@ -25,12 +25,25 @@ pub fn checksum(data: []u8) -> u32 {
         for byte in data { crc = advance(crc ^ byte as u32) }
         return crc ^ 0xffffffff
     }
-    mut table = [WORDS]u32 { repeat 0 }
+    mut table = [TABLE_WORDS]u32 { repeat 0 }
+    init(mut table)
+    return checksum_with(table, data)
+}
+
+// Long-lived callers can initialize their own table once. The caller
+// supplies TABLE_WORDS words and retains them for every checksum_with call.
+pub fn init(table: mut []u32) {
     for i in 0..256 { table[i] = advance(i as u32) }
-    for i in 256..WORDS {
+    for i in 256..TABLE_WORDS {
         let v = table[i - 256]
         table[i] = (v >> 8) ^ table[(v & 255) as usize]
     }
+}
+
+// Borrow an initialized table without rebuilding or mutating it.
+pub fn checksum_with(words: []u32, data: []u8) -> u32 {
+    let table = words[0..TABLE_WORDS]
+    mut crc: u32 = 0xffffffff
     let end = data.len - data.len % 8
     mut i: usize = 0
     while i < end {
@@ -57,12 +70,17 @@ test "Castagnoli check values" {
 }
 
 test "sliced blocks match the byte recurrence at unaligned boundaries and all tails" {
+    mut table = [TABLE_WORDS]u32 { repeat 1 }
+    init(mut table)
+    assert_equal(checksum_with(table, ""), 0)
+    assert_equal(checksum_with(table, "123456789"), 0xe3069283)
     mut data = [265]u8 { repeat 0 }
     for i in 0..data.len { data[i] = (i % 256) as u8 }
     for n in 255..264 {
         let bytes = data[1..n + 1]
         mut crc: u32 = 0xffffffff
         for byte in bytes { crc = advance(crc ^ byte as u32) }
-        assert_equal(checksum(bytes), crc ^ 0xffffffff)
+        assert_equal(checksum_with(table, bytes), crc ^ 0xffffffff)
+        if n == 255 or n == 256 { assert_equal(checksum(bytes), crc ^ 0xffffffff) }
     }
 }

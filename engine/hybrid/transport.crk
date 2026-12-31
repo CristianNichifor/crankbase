@@ -8,7 +8,10 @@ import layout.{HEADER_BYTES}
 
 pub const WIDTH: usize = 1500
 pub const REQUEST: usize = HEADER_BYTES + WIDTH * 8
+// One readiness turn can submit at most CLIENTS updates. The CBU1
+// admission experiment permits additional idle peers on the same turn.
 pub const CLIENTS: usize = 64
+pub const PEERS: usize = 256
 pub const SHORT: usize = 8
 pub const LONG: usize = 16
 // The matched benchmark control waits for a writable event on every reply.
@@ -30,6 +33,8 @@ pub trait Writer {
 
 type Client {
     peer: server.Peer
+    slot: usize
+    header: [HEADER_BYTES]u8
     received: usize
     reply: [LONG]u8
     sent: usize
@@ -37,12 +42,59 @@ type Client {
 }
 
 fn blank(peer: server.Peer) -> Client {
-    return Client { peer, received: 0, reply: [LONG]u8 { repeat 0 }, sent: 0, length: 0 }
+    return Client { peer, slot: CLIENTS, header: [HEADER_BYTES]u8 { repeat 0 }, received: 0, reply: [LONG]u8 { repeat 0 }, sent: 0, length: 0 }
 }
 
-fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.Event, client: mut Client, request: mut []u8, clock: time.Clock) -> server.Error!bool where T: Writer {
+// Empty and replying peers own no input slot. A fragmented request keeps
+// its slot until completion, disconnect or expiry. CLIENTS is the sentinel.
+type Pool {
+    slots: [CLIENTS]usize
+    free: usize
+}
+
+fn pool() -> Pool {
+    mut available = Pool { slots: [CLIENTS]usize { repeat 0 }, free: CLIENTS }
+    for i in 0..CLIENTS { available.slots[i] = i }
+    return available
+}
+
+fn take(available: mut Pool) -> usize {
+    if available.free == 0 { return CLIENTS }
+    available.free -= 1
+    return available.slots[available.free]
+}
+
+fn release(available: mut Pool, client: mut Client) {
+    if client.slot == CLIENTS { return }
+    available.slots[available.free] = client.slot
+    available.free += 1
+    client.slot = CLIENTS
+}
+
+// A busy peer still owes exactly one fixed-size request. Validate its
+// header even across fragments and discard the payload into shared scratch.
+// Never carry a busy decision into a later request on the same connection.
+fn discard(comptime T: Type, writer: ref T, door: mut server.Server, client: mut Client, scratch: mut []u8) -> server.Error!bool where T: Writer {
+    if client.received < HEADER_BYTES {
+        let n = try server.read(mut door, client.peer, mut client.header[client.received..])
+        if n == 0 { fail server.Error.Lost }
+        client.received += n
+        if client.received == HEADER_BYTES {
+            client.length = Writer.reply_size(ref writer, client.header)
+            if client.length != LONG { fail server.Error.Lost }
+        }
+        return false
+    }
+    let n = try server.read(mut door, client.peer, mut scratch[0..REQUEST - client.received])
+    if n == 0 { fail server.Error.Lost }
+    client.received += n
+    return client.received == REQUEST
+}
+
+fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.Event, client: mut Client, request: mut []u8, clock: time.Clock, busy: bool) -> server.Error!bool where T: Writer {
     if event.expired { fail server.Error.Lost }
     if client.received < REQUEST {
+        if busy { return try discard(ref writer, mut door, mut client, mut request) }
         let n = try server.read(mut door, event.peer, mut request[client.received..])
         if n == 0 { fail server.Error.Lost }
         client.received += n
@@ -96,13 +148,19 @@ fn accept_peers(door: mut server.Server, clients: mut []Client, clock: time.Cloc
     }
 }
 
-pub fn run(comptime T: Type, writer: mut T, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void where T: Writer {
+pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void where T: Writer {
     mut heap = system_allocator()
-    mut requests = try buffer.fill(mut heap, REQUEST * CLIENTS, 0 as u8)
+    if server.capacity(door) > N { fail Failure.Storage }
+    // Standard writers have one permanent buffer per peer. The larger
+    // experiment adds one shared discard buffer for all saturated peers.
+    mut count = CLIENTS
+    if N > CLIENTS { count += 1 }
+    mut requests = try buffer.fill(mut heap, REQUEST * count, 0 as u8)
     let rejected = Reply { accepted: false, sequence: 0 }
     let none = server.nobody()
     let idle = blank(none.peer)
-    mut clients = [CLIENTS]Client { repeat idle }
+    mut clients = try buffer.fill(mut heap, N, idle)
+    mut available = pool()
     mut events = [CLIENTS]server.Event { repeat none }
     mut stopping = false
     while !stopping or server.count(door) > 0 {
@@ -115,42 +173,64 @@ pub fn run(comptime T: Type, writer: mut T, door: mut server.Server, clock: time
             }
         }
         mut replies = [CLIENTS]Reply { repeat rejected }
-        for event in events[0..turn.count] {
-            let at = server.place(event.peer)
-            if stopping and clients[at].received < REQUEST { continue }
-            let start = at * REQUEST
-            let ready = step(ref writer, mut door, event, mut clients[at], mut requests[start..start + REQUEST], clock) catch |why| {
-                if why == server.Error.NotReady { continue }
+        mut busy = [CLIENTS]bool { repeat false }
+        // Replies follow event positions. Each peer appears at most once.
+        for at in 0..turn.count {
+            let event = events[at]
+            let id = server.place(event.peer)
+            if stopping and clients[id].received < REQUEST { continue }
+            mut slot = id
+            if N > CLIENTS {
+                if clients[id].received == 0 { clients[id].slot = take(mut available) }
+                slot = clients[id].slot
+            }
+            let start = slot * REQUEST
+            let ready = step(ref writer, mut door, event, mut clients[id], mut requests[start..start + REQUEST], clock, slot == CLIENTS) catch |why| {
+                if why == server.Error.NotReady {
+                    if N > CLIENTS and clients[id].received == 0 { release(mut available, mut clients[id]) }
+                    continue
+                }
+                if N > CLIENTS { release(mut available, mut clients[id]) }
                 server.drop(mut door, event.peer)
-                clients[at] = idle
+                clients[id] = idle
                 continue
             }
             if ready {
-                replies[at] = try Writer.submit(mut writer, ref folder, requests[start..start + REQUEST], clients[at].length)
+                if N > CLIENTS and slot == CLIENTS {
+                    busy[at] = true
+                    continue
+                }
+                replies[at] = try Writer.submit(mut writer, ref folder, requests[start..start + REQUEST], clients[id].length)
+                if N > CLIENTS { release(mut available, mut clients[id]) }
                 if replies[at].accepted { continue }
-            } else if !stopping or clients[at].received == REQUEST { continue }
+            } else if !stopping or clients[id].received == REQUEST { continue }
             server.drop(mut door, event.peer)
-            clients[at] = idle
+            clients[id] = idle
         }
 
         // All new automatic rows in the readiness set share one publication.
         // On uncertainty the entire session exits before enabling any reply.
         let high = try Writer.publish(mut writer, ref folder)
-        for at in 0..CLIENTS {
-            if !replies[at].accepted { continue }
-            let first = try binary.write_u64(mut clients[at].reply, 0, replies[at].sequence, binary.Endian.Little)
-            if clients[at].length == LONG {
-                let end = try binary.write_u64(mut clients[at].reply, first, high, binary.Endian.Little)
+        for at in 0..turn.count {
+            let id = server.place(events[at].peer)
+            if busy[at] {
+                clients[id].reply = [LONG]u8 { repeat 0 }
+            } else {
+                if !replies[at].accepted { continue }
+                let first = try binary.write_u64(mut clients[id].reply, 0, replies[at].sequence, binary.Endian.Little)
+                if clients[id].length == LONG {
+                    let end = try binary.write_u64(mut clients[id].reply, first, high, binary.Endian.Little)
+                }
             }
             if !EAGER {
-                let peer = clients[at].peer
+                let peer = clients[id].peer
                 server.watch(mut door, peer, false, true)
                 server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
                 continue
             }
-            drain(mut door, mut clients[at], clock, true) catch {
-                server.drop(mut door, clients[at].peer)
-                clients[at] = idle
+            drain(mut door, mut clients[id], clock, true) catch {
+                server.drop(mut door, clients[id].peer)
+                clients[id] = idle
             }
         }
         if turn.incoming and !stopping { try accept_peers(mut door, mut clients, clock) }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+module updates
 import "core:dir"
 import "core:file_lock"
 import "core:host"
@@ -7,7 +8,7 @@ import "core:server"
 import transport.{REQUEST, CLIENTS, LONG, Failure, Reply, Writer, run}
 import versions.{KEYS, LIMIT, GROUP, VersionError, Versions, publish_updates, reopen, stage_update, valid_update}
 
-error OpenError { include VersionError, include Failure }
+pub error OpenError { include VersionError, include Failure }
 
 type Updates {
     state: Versions
@@ -33,7 +34,7 @@ impl Writer for Updates {
     }
 }
 
-fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+pub fn serve(comptime N: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
     mut heap = system_allocator()
     mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
     let group = try buffer.fill(mut heap, REQUEST * GROUP, 0 as u8)
@@ -43,7 +44,7 @@ fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryA
     try dir.sync(ref folder)
     let state = try reopen(ref folder, mut latest)
     mut writer = Updates { state, latest: move latest, group: move group }
-    try run(mut writer, mut door, clock, ref folder)
+    try run(Updates, N, mut writer, mut door, clock, ref folder)
 }
 
 fn main(system: host.Host) -> i32 {
@@ -55,6 +56,6 @@ fn main(system: host.Host) -> i32 {
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
-    serve(mut door, clock, ref folder) catch { return 3 }
+    serve(CLIENTS, mut door, clock, ref folder) catch { return 3 }
     return 0
 }
