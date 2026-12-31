@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import generated.{RunError, generate, read_rows}
+import pax.{COLUMNS, PAGE_ROWS, PAGE_CELLS}
+import query.{ALL_COLUMNS, begin, consume}
+import report.{report}
+
+fn main(system: host.Host) -> i32 {
+    run(move system) catch { return 1 }
+    return 0
+}
+
+fn run(system: host.Host) -> RunError!void {
+    let count = try read_rows(ref system.stdin)
+    mut heap = system_allocator()
+    mut page = try buffer.fill(mut heap, PAGE_CELLS, 0 as u64)
+    mut state = try begin(COLUMNS, ALL_COLUMNS)
+    // Exclude input, allocation and output. Total includes loop control,
+    // clock reads and accounting in addition to the two measured stages.
+    let clock = time.monotonic(system)
+    mut generation = time.from_nanos(0)
+    mut scan = time.from_nanos(0)
+    let start = time.now(clock)
+    while state.rows < count {
+        mut live = count - state.rows
+        if live > PAGE_ROWS { live = PAGE_ROWS }
+        let before = time.now(clock)
+        generate(mut page, state.rows, live)
+        let ready = time.now(clock)
+        try consume(mut state, page, live)
+        let done = time.now(clock)
+        generation += ready - before
+        scan += done - ready
+    }
+    let elapsed = time.now(clock) - start
+    report(state, ALL_COLUMNS)
+    print(time.as_nanos(generation))
+    print(time.as_nanos(scan))
+    print(time.as_nanos(elapsed))
+}
