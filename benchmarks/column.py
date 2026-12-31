@@ -172,6 +172,12 @@ def run(args, folder):
             order.reverse()
         result["paired_process_ns"] = samples
         result["paired_scope"] = "whole native process without GNU time wrapper"
+    if args.timed:
+        if __package__:
+            from .timed import measure as measure_stages
+        else:
+            from timed import measure as measure_stages
+        result["timing"] = measure_stages(args.compiler, args.profile)
     return result
 
 
@@ -179,6 +185,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--profile", choices=PROFILES, default="smoke")
+    parser.add_argument("--timed", action="store_true",
+                        help="also measure generation and scan in a separate process")
     parser.add_argument("--peers", type=Path, help="CrankScope checkout containing C and Rust sources")
     parser.add_argument("--baseline", type=Path, help="second CrankBase checkout for paired timing")
     parser.add_argument("--pairs", type=int, choices=(2, 6, 12), default=6)

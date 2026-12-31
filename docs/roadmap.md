@@ -156,12 +156,23 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
 2. **Row.** [Bounded WAL replay](row.md) now supports atomic batches,
    historical point reads and exact retries. Test the acknowledgement
    boundary with seeded schedules, torn writes, OOM and failed syncs.
-   Next define checkpoint retention and replay after a generation switch.
+   P0 measures a long-lived single writer against the fresh-process
+   [scorecard](ci.md#scorecard-and-regression-baseline). Record queue,
+   sync and acknowledgement latency for single requests and group commit.
+   Keep the arena bounded, reject overflow before publication and never
+   acknowledge a batch before its sync succeeds. Define checkpoint
+   retention and replay after a generation switch.
    Preserve every acknowledged batch within the documented history model.
 3. **Hybrid.** Add `engine/hybrid/main.crk`. Pin a Column snapshot and merge
    row versions and tombstones before filtering. Bound compaction and verify
    concurrent queries against their original snapshot while measuring scan
    throughput, commit latency and compaction backlog together.
+   For P1, compare the fixed-page baseline with retaining 1–255 wide rows
+   in a bounded, WAL-backed tail. Seal full 256-row pages within the
+   65,536-row chunk. Test a compact, versioned forced checkpoint at 1,
+   17 and 255 rows. Verify recovery across each switch, including pinned
+   readers and retries, before adopting any new disk format. Today's
+   key/value WAL cannot represent a 1,500-column row.
 
 Keep one modular engine in Crank with explicit imports and no third-party
 runtime dependencies. Follow Crank's [layering and count rules](https://github.com/CristianNichifor/crank-lang/blob/a32a05e834ef83b2b9887477b8a5840905c6c753/ROADMAP.md#standing-rules).

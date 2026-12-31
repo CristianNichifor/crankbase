@@ -4,11 +4,11 @@ Use [the pinned compiler setup](column.md#reproduce-the-check) and GNU time.
 The small smoke check is suitable for local development.
 
 ```sh
-python3 benchmarks/column.py --compiler ../crank-column --profile smoke > /tmp/column-smoke.json
+python3 benchmarks/column.py --compiler ../crank-column --timed --profile smoke > /tmp/column-smoke.json
 ```
 
 The CrankBase CI workflow runs `chunk` on PRs. Select `full` or `scale-sim`
-through manual dispatch for a single hosted scale run. The two large profiles
+through manual dispatch. Each CI profile runs the original scan and a separate instrumented scan. The two large profiles
 skip the persisted snapshot tests. The generated engine reads a short request
 from stdin and prints seven decimal lines. It never writes the table to disk.
 Build products, logs and JSON receipts still use storage.
@@ -25,6 +25,26 @@ page of 3,072,000 bytes, refill it with values derived from the global row
 and column indices and consume it before reuse. The input formula repeats
 every 1,024 rows. Repeating the work preserves the CrankScope reference
 distribution. It does not simulate independent random telemetry.
+
+## Separate generation and scan time
+
+CI passes `--timed`. The original executable still prints seven results
+and contains no benchmark clock calls. A second native executable uses
+the same parser, generator, page size, query and build flags. Both must
+agree with the independent oracle. The extra pass doubles the generated
+work. Each throughput figure uses one pass as its denominator in time
+and one dataset as its numerator in bytes.
+
+The optional `timing` object records integer nanoseconds. On each page,
+three monotonic timestamps bracket generation and the call to `consume`.
+`generation_ns` and `scan_only_ns` sum the respective intervals.
+`total_ns` covers the loop, including timing and bookkeeping. It must
+contain both stages and fit inside `process_wall_ns`. The latter also
+covers allocation, input, launch and output. Never subtract times taken
+from different processes. The ratio `logical_bytes / scan_only_ns` is
+effective decimal GB/s for filtering and checked aggregation on freshly
+written pages. Cache reuse and timer overhead affect it. Compare peers
+using the original whole-process measurements.
 
 ## Reading evidence.json
 

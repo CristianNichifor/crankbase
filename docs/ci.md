@@ -60,3 +60,31 @@ one Linux artifact, run `python3 benchmarks/summary.py DIRECTORY` on
 the directory containing `evidence.json`. The two scale profiles omit
 peer rounds and persisted Row measurements. The optional append matrix
 requires the chunk profile. Artifacts expire after 14 days.
+
+
+## Scorecard and regression baseline
+
+Use the chunk run to compare the paths below. The scale profiles exercise
+only the generated scan and its timed counterpart.
+
+| Question | Measurement | Correctness check |
+| --- | --- | --- |
+| Where does CPU work go? | Whole-process GB/s, generation ms and scan-only GB/s | Both executables match seven oracle fields. |
+| How much memory is needed? | Peak RSS and explicit heap limit | The one-byte-under control must fail. |
+| What does persistence cost? | Load, reopen and checksum after append and retry | The second manifest and file lengths stay unchanged on retry. |
+| How much does one row cost? | Net file growth per payload byte, padding and filesystem output counters | Check segment lengths and reopen results against the model. |
+| How long do writes take? | Row write, read and exact retry p50/p95/p99 | Keep fresh-process samples separate from future long-lived sessions. |
+| What survived faults? | Count of injected Column and Row recovery cases | The fault harness must pass before publication of the summary. |
+
+The [unaltered smoke receipt](evidence/appends-3cedf98.json) from
+[run 52986228459](https://github.com/CristianNichifor/crankbase/actions/runs/52986228459)
+is the fixed-page baseline. Adding one 12,000-byte row grew the file set
+by 3,072,112 bytes (256.009×), including 3,060,000 padding bytes. That
+run recorded 6,016 filesystem output units for append and zero for retry.
+OS counters depend on the host. File growth excludes temporary writes
+and metadata I/O. Reads use fresh processes after file verification has
+warmed the cache. Avoid interpreting them as cold-device latency.
+
+Run `python3 benchmarks/summary.py --ci DIRECTORY` to require the current
+receipt set. Historical runs without separate timings still render with
+the default command.

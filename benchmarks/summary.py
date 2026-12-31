@@ -205,6 +205,20 @@ def render(evidence, latency=None):
         "The one-byte-below-page heap control rejected the one-row scan.",
         f"Engine `{summary['engine']}` · compiler `{summary['compiler']}`",
     ]
+    if "timing" in evidence:
+        if __package__:
+            from .timed import render as render_timing
+        else:
+            from timed import render as render_timing
+        timing = evidence["timing"]
+        require(timing["engine"]["commit"] == summary["engine"] and
+                timing["compiler"]["commit"] == summary["compiler"] and
+                timing["flags"] == evidence["flags"] and timing["profile"] == summary["profile"]
+                and timing["rows"] == summary["rows"], "timed and original runs differ")
+        lines.extend(["", "### Where the time goes", "",
+                      "A second process times each page. Scan includes filtering and checked aggregation "
+                      "on freshly generated data. Loop time includes clock and bookkeeping overhead.", "",
+                      render_timing(timing, summary["logical_bytes"]).rstrip()])
     if summary["peers"] is not None:
         lines.extend(["", f"## Peer medians ({summary['peer_rounds']} rounds)", "",
                       "Elapsed and throughput "
@@ -233,6 +247,50 @@ def render(evidence, latency=None):
     return "\n".join(lines) + "\n"
 
 
+def render_snapshot(data, evidence):
+    require(data["engine"]["commit"] == evidence["builds"]["engine"]["commit"] and
+            data["compiler"]["commit"] == evidence["compiler"]["commit"] and
+            data["profile"] == evidence["profile"], "snapshot and scan revisions or profiles differ")
+    batches = data["dataset"]["batch_rows"]
+    rows = sum(batches)
+    width = COLUMNS * 8
+    require(rows == evidence["rows"] and data["dataset"]["columns"] == COLUMNS and
+            data["dataset"]["logical_bytes"] == rows * width, "snapshot shape differs from scan")
+    snapshots = data["snapshots"]
+    require(snapshots["append"] == snapshots["retry"], "retry changed snapshot")
+    samples = {sample["stage"]: sample for sample in data["samples"]}
+    require(len(samples) == len(data["samples"]), "duplicate snapshot stage")
+    lines = ["## Persisted Column snapshot", "",
+             "Fresh processes include startup and exit. Reads include reopen and verification. "
+             "Filesystem cache state is uncontrolled.", "",
+             "| Operation | Rows | Wall (ms) | Logical GB/s | Peak RSS (KiB) |",
+             "| --- | ---: | ---: | ---: | ---: |"]
+    for label, key, count in (("Load and sync", "load", batches[0]),
+                              ("Reopen and scan", f"reopen_{batches[0]}_checksum", batches[0]),
+                              ("After append", f"before_retry_{rows}_checksum", rows),
+                              ("After retry", f"after_retry_{rows}_checksum", rows)):
+        sample = samples[key]
+        if key != "load":
+            require(sample["stdout"] == expected(count).decode(), "snapshot scan differs from oracle")
+        ns = integer(sample["elapsed_ns"], key, 1)
+        rss = integer(sample["peak_rss_kib"], key, 1)
+        lines.append(f"| {label} | {count:,} | {ns / 1e6:.3f} | {count * width / ns:.3f} | {rss:,} |")
+    lines.extend(["", "Retry preserved the manifest digest, generation and file lengths. "
+                  "Reopened checksums match the independent model.", ""])
+    return "\n".join(lines)
+
+
+def render_recovery(label, trace):
+    lines = trace.splitlines()
+    prefixes = {"Row": ("row first", "row second"), "Column": ("generation=1", "generation=2")}
+    counts = []
+    for prefix in prefixes[label]:
+        matching = [line for line in lines if line.startswith(prefix + " events=")]
+        require(len(matching) == 1, f"incomplete {label} recovery sweep")
+        counts.append(integer(int(matching[0].split(" cases=")[-1]), "fault cases", 1))
+    return f"\n- {label} recovery passed {sum(counts)} injected fault cases.\n"
+
+
 def load_json(path):
     try:
         with path.open(encoding="utf-8") as source:
@@ -244,12 +302,27 @@ def load_json(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="directory containing evidence.json")
+    parser.add_argument("--ci", action="store_true", help="require all current profile receipts")
     args = parser.parse_args()
     try:
         evidence = load_json(args.directory / "evidence.json")
         latency_path = args.directory / "row-store" / "latency.json"
         latency = load_json(latency_path) if latency_path.exists() else None
+        if args.ci:
+            require("timing" in evidence, "missing instrumented scan")
+            if evidence["profile"] == "chunk":
+                require(latency is not None and "peers" in evidence and
+                        len(evidence["peers"]["rounds"]) == 6, "missing latency or balanced peers")
+                for name in ("appends.json", "mvp.json", "row-store/recovery.txt", "loader/recovery.txt"):
+                    require((args.directory / name).is_file(), f"missing {name}")
         markdown = render(evidence, latency)
+        mvp_path = args.directory / "mvp.json"
+        if mvp_path.exists():
+            markdown += "\n" + render_snapshot(load_json(mvp_path), evidence)
+        for label, path in (("Column", "loader/recovery.txt"), ("Row", "row-store/recovery.txt")):
+            trace = args.directory / path
+            if trace.exists():
+                markdown += render_recovery(label, trace.read_text())
         appends_path = args.directory / "appends.json"
         if appends_path.exists():
             if __package__:
@@ -262,7 +335,7 @@ def main():
                     "append and scan revisions differ")
             markdown += "\n" + render_appends(appends)
         print(markdown, end="")
-    except ValueError as error:
+    except (ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
 
 

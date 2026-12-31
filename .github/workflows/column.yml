@@ -277,7 +277,7 @@ jobs:
         run: |
           peers=()
           if [[ "$PROFILE" == chunk ]]; then peers=(--peers "$GITHUB_WORKSPACE/peers"); fi
-          python3 benchmarks/column.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" "${peers[@]}" > "$RUNNER_TEMP/evidence.json"
+          python3 benchmarks/column.py --timed --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$PROFILE" "${peers[@]}" > "$RUNNER_TEMP/evidence.json"
           python3 -m json.tool "$RUNNER_TEMP/evidence.json"
       - name: Replay the persisted Column MVP across a logical chunk
         if: env.PROFILE == 'chunk'
@@ -290,7 +290,7 @@ jobs:
           APPENDS: ${{ github.event_name == 'workflow_dispatch' && inputs.append_matrix && 'matrix' || 'smoke' }}
         run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
       - name: Validate benchmark receipts and publish the run summary
-        run: python3 benchmarks/summary.py "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
+        run: python3 benchmarks/summary.py --ci "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
       - name: Archive Linux measurements and recovery traces
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
