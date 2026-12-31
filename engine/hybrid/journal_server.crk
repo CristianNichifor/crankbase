@@ -2,6 +2,7 @@
 // Experimental loopback CBJ2 writer. It must own the complete store.
 // A complete group can survive a lost reply. An incomplete tail requires
 // operator intervention and is never truncated during startup.
+module journal_server
 import "core:dir"
 import "core:file_lock"
 import "core:fs"
@@ -89,7 +90,7 @@ fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryA
     try run(Journal, CLIENTS, mut writer, mut door, clock, ref folder)
 }
 
-fn main(system: host.Host) -> i32 {
+pub fn launch(system: host.Host) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -100,4 +101,8 @@ fn main(system: host.Host) -> i32 {
     if server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
     serve(mut door, clock, ref folder) catch { return 3 }
     return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    return launch(move system)
 }

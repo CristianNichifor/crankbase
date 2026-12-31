@@ -287,12 +287,12 @@ jobs:
           out="$RUNNER_TEMP/hybrid"
           ../crank-lang/crank build engine/hybrid/server.crk --target native --release --memory-limit 8MiB -o "$out/server"
           python3 benchmarks/test_hybrid_server.py ../crank-lang "$out/server/program" "$out/reader/program"
-      - name: Hybrid · verify version order, latest reads and history export
+      - name: Hybrid · verify CVM1 order, latest reads and history export
         id: updates
         run: |
           out="$RUNNER_TEMP/hybrid"
           for entry in updates current archive; do
-            ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
+            ../crank-lang/crank build "engine/hybrid/cvm1_$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
           done
           python3 benchmarks/test_updates.py ../crank-lang "$out/updates/program" "$out/current/program" "$out/archive/program"
           clang -std=gnu11 -O1 "$out/updates/module.c" benchmarks/short_reply.c -Wl,--wrap=send -lm -o "$out/short-reply"
@@ -310,23 +310,24 @@ jobs:
           ../crank-lang/crank build engine/hybrid/pressure.crk --target native --release --memory-limit 8MiB -o "$out/pressure"
           clang -std=gnu11 -O1 "$out/pressure/module.c" benchmarks/slow_sync.c -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$out/pressure/slow"
           python3 benchmarks/test_backpressure.py ../crank-lang "$out/pressure/slow" "$out/pressure/program"
-      - name: Hybrid · verify CBJ2 TCP recovery and sync failures
+      - name: Hybrid · verify default CBJ2 TCP recovery and sync failures
         id: journal_server
         run: |
           out="$RUNNER_TEMP/hybrid"
-          ../crank-lang/crank build engine/hybrid/journal_server.crk --target native --release --memory-limit 8MiB -o "$out/journal_server"
+          ../crank-lang/crank build engine/hybrid/updates.crk --target native --release --memory-limit 8MiB -o "$out/journal_server"
           clang -std=gnu11 -O1 "$out/journal_server/module.c" benchmarks/journal_gate.c -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$out/journal_server/gate"
           python3 benchmarks/test_journal_server.py ../crank-lang "$out/journal_server/program" "$out/journal_server/gate" "$out/updates/program"
       - name: Hybrid · verify CBJ2 checkpoint ancestry and interrupted journal rotation
         id: rotation
         run: |
           out="$RUNNER_TEMP/hybrid"
-          for entry in rotate journal_current; do
-            ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
+          for pair in rotate:rotate current:journal_current archive:journal_archive journal_sealed:journal_sealed journal_tail:journal_tail; do
+            ../crank-lang/crank build "engine/hybrid/${pair%:*}.crk" --target native --release --memory-limit 8MiB -o "$out/${pair#*:}"
           done
           clang -std=gnu11 -O1 "$out/rotate/module.c" benchmarks/rotation_gate.c \
             -Wl,--wrap=write -Wl,--wrap=fsync -Wl,--wrap=renameat -Wl,--wrap=unlinkat -lm -o "$out/rotate/gate"
           python3 benchmarks/test_rotation.py ../crank-lang "$out/journal_server/program" "$out/rotate/program" "$out/rotate/gate" "$out/journal_current/program" | tee "$out/rotation.txt"
+          python3 benchmarks/test_journal_archive.py "$out/journal_archive/program" "$out/rotate/program" "$out/journal_sealed/program" "$out/journal_tail/program"
       - name: Hybrid · check tenant routing, snapshots and bounded requests
         id: tenants
         run: |

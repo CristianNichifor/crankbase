@@ -110,7 +110,7 @@ pub fn group_rows(comptime V: usize, header: []u8, first: u64) -> JournalError!u
     return try count_after(V, header, 0, first)
 }
 
-fn count_after(comptime V: usize, header: []u8, base: usize, first: u64) -> JournalError!usize where V >= CBJ1, V <= CBJ2 {
+pub fn count_after(comptime V: usize, header: []u8, base: usize, first: u64) -> JournalError!usize where V >= CBJ1, V <= CBJ2 {
     let crc = try binary.read_u32(header, 4, binary.Endian.Little)
     let sequence = try binary.read_u64(header, 8, binary.Endian.Little)
     let rows = try binary.read_u64(header, 16, binary.Endian.Little)

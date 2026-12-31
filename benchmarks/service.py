@@ -39,7 +39,7 @@ from writers import validate_context, row_store, FRAMES
 
 LIMITS = {name: "1MiB" for name in ("rowserver", "rowreader", "session", "rowgate")}
 LIMITS.update({name: "4MiB" for name in ("server", "reader")})
-LIMITS.update({name: "8MiB" for name in ("stall", "journal_server", "rotate", "journal_current", "updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
+LIMITS.update({name: "8MiB" for name in ("stall", "journal_server", "rotate", "journal_current", "journal_sealed", "journal_tail", "updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
                                          "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe", "deferred",
                                          "sliced", "blocked", "paced", "nagle", "nodelay",
                                          "digest_trial", "journal_trial", "recover", "policy",
@@ -197,10 +197,12 @@ def render(data, profile):
     return "\n\n".join(["## Service and recovery trials",
         f"{isolation} Shared host scheduling and storage can affect every result. Targets are descriptive. "
         "Nearest-rank p99.9 equals the maximum below 1,000 observations.",
-        sustained.render(data["sustained"], profile),
-        stalls.render(data["stall"], data["sustained"]["runs"][-1], profile, cpus),
         journal_load.render(data["journal_load"], profile, cpus),
         rotation_load.render(data["rotation"], data["journal_load"]["endurance"]),
+        "The following sustained baseline, stall trace, timing, batch and cadence experiments use the "
+        "CVM1 control. Admission and history export also retain CVM1.",
+        sustained.render(data["sustained"], profile),
+        stalls.render(data["stall"], data["sustained"]["runs"][-1], profile, cpus),
         commit_timing.render(data["timing"], profile), caps.render(data["caps"], profile),
         cadence.render(data["cadence"], profile, cpus), wal_trial.render(data["wal_trial"]),
         admission_load.render(data["admission"], profile), tenant_cost.render(data["tenants"], profile),

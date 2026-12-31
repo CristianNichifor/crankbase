@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Offline export of one complete CBI1 batch. The writer lock covers
+// validation, both source files and the final write to stdout.
+module journal_archive
+import "col:layout" as column_layout
+import "col:pax"
+import "core:binary"
+import "core:bytes"
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import journal.{CBJ2, HEADER, FOOTER64, GROUP, FRAME, JournalError, count_after, verify}
+import rotation.{Recovery, restore}
+import versions.{KEYS}
+
+enum Selection { Complete, Sealed, Tail }
+impl Equal for Selection from fields
+error ArchiveError { include JournalError, include io.Error, InvalidHistory }
+const WIDTH: usize = pax.COLUMNS
+const LANES: usize = pax.PAGE_ROWS
+const ROW_BYTES: usize = WIDTH * 8
+
+// The checkpoint retains every version in sequence order. Fill a row-major
+// page one stripe at a time and emit only live rows from its final page.
+fn checkpoint(folder: ref host.DirectoryAccess, output: ref host.Stream, rows: usize, versions: mut []u64, selected: bool) -> ArchiveError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "s0000000000000001")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    // Tail-only exports need just the key and version stripes on this
+    // second pass. restore already validated the entire checkpoint.
+    mut width = WIDTH
+    if !selected { width = 2 }
+    let stride = width * 8
+    mut stripe = [LANES * 8]u8 { repeat 0 }
+    mut page = try buffer.fill(mut heap, LANES * stride, 0 as u8)
+    mut offset = column_layout.HEADER_BYTES
+    mut remaining = rows
+    while remaining > 0 {
+        mut live = remaining
+        if live > LANES { live = LANES }
+        for col in 0..width {
+            try fs.read_exact_at(mut file, mut stripe, (offset + col * LANES * 8) as u64)
+            for lane in 0..live {
+                let value = try binary.read_u64(stripe, lane * 8, binary.Endian.Little)
+                let end = try binary.write_u64(mut page, lane * stride + col * 8, value, binary.Endian.Little)
+            }
+        }
+        for lane in 0..live {
+            let at = lane * stride
+            let key = try binary.read_u64(page, at, binary.Endian.Little)
+            let version = try binary.read_u64(page, at + 8, binary.Endian.Little)
+            if key >= KEYS as u64 or version != versions[key as usize] + 1 { fail ArchiveError.InvalidHistory }
+            versions[key as usize] = version
+        }
+        if selected { try io.write_stream(ref output, page[0..live * stride]) }
+        offset += LANES * ROW_BYTES
+        remaining -= live
+    }
+}
+
+// Skip the validated ancestry marker and retain global sequence numbers.
+fn journal_rows(folder: ref host.DirectoryAccess, output: ref host.Stream, state: Recovery, versions: mut []u64) -> ArchiveError!void {
+    mut heap = system_allocator()
+    mut label: []u8 = "JOURNAL"
+    if state.base > 0 { label = "JOURNAL.NEXT" }
+    let name = try path.parse(mut heap, label)
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    if try fs.size(ref file) != state.end { fail ArchiveError.InvalidHistory }
+    mut group = try buffer.fill(mut heap, HEADER + GROUP * FRAME + FOOTER64, 0 as u8)
+    if state.base > 0 { try fs.read_exact(mut file, mut group[0..64]) }
+    mut empty = [1]u8 { 0 }
+    mut done = state.base
+    while done < state.rows {
+        try fs.read_exact(mut file, mut group[0..HEADER])
+        let first = done as u64 + 1
+        let count = try count_after(CBJ2, group[0..HEADER], state.base, first)
+        if count > state.rows - done { fail ArchiveError.InvalidHistory }
+        let size = HEADER + count * FRAME + FOOTER64
+        try fs.read_exact(mut file, mut group[HEADER..size])
+        try verify(CBJ2, group[0..size], first, count, mut versions, mut empty[0..0])
+        for i in 0..count {
+            let start = HEADER + i * FRAME + 20
+            bytes.copy_within(mut group, start, start + ROW_BYTES, i * ROW_BYTES)
+        }
+        try io.write_stream(ref output, group[0..count * ROW_BYTES])
+        done += count
+    }
+}
+
+fn emit(folder: ref host.DirectoryAccess, output: ref host.Stream, state: Recovery, pick: Selection, rows: usize) -> ArchiveError!void {
+    mut header = [20]u8 { repeat 0 }
+    let magic = try binary.write_u32(mut header, 0, 0x31494243, binary.Endian.Little)
+    let width = try binary.write_u16(mut header, 4, WIDTH as u16, binary.Endian.Little)
+    let count = try binary.write_u32(mut header, 8, rows as u32, binary.Endian.Little)
+    mut id: u64 = 1
+    if pick == Selection.Tail { id = 2 }
+    let batch = try binary.write_u64(mut header, 12, id, binary.Endian.Little)
+    try io.write_stream(ref output, header)
+    mut versions = [KEYS]u64 { repeat 0 }
+    // Rebuild per-key versions before checking successor groups, even
+    // when the caller only wants the second CBI1 batch.
+    if state.base > 0 { try checkpoint(ref folder, ref output, state.base, mut versions, pick != Selection.Tail) }
+    if pick != Selection.Sealed and state.rows > state.base { try journal_rows(ref folder, ref output, state, mut versions) }
+}
+
+fn export_rows(system: host.Host, pick: Selection) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 1 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    mut latest = buffer.fill(mut heap, KEYS * FRAME, 0 as u8) catch { return 3 }
+    mut versions = [KEYS]u64 { repeat 0 }
+    let state = restore(ref folder, mut versions, mut latest) catch { return 3 }
+    if pick != Selection.Complete and state.base == 0 { return 3 }
+    mut rows = state.rows
+    if pick == Selection.Sealed { rows = state.base }
+    if pick == Selection.Tail { rows -= state.base }
+    if rows == 0 or rows > pax.CHUNK_ROWS { return 3 }
+    emit(ref folder, ref system.stdout, state, pick, rows) catch { return 4 }
+    return 0
+}
+
+pub fn export_archive(system: host.Host) -> i32 {
+    return export_rows(move system, Selection.Complete)
+}
+
+pub fn export_sealed(system: host.Host) -> i32 {
+    return export_rows(move system, Selection.Sealed)
+}
+
+pub fn export_tail(system: host.Host) -> i32 {
+    return export_rows(move system, Selection.Tail)
+}
+
+fn main(system: host.Host) -> i32 {
+    return export_archive(move system)
+}

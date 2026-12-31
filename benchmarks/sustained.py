@@ -146,7 +146,7 @@ def verify_placements(data, plan):
 def render(data, profile):
     if data["profile"] != profile or data["period_ns"] != PERIOD or data["heap_limit_bytes"] != 8 * 1024**2:
         raise ValueError("wrong sustained write profile")
-    lines = ["### Hybrid TCP inserts and versioned updates", "",
+    lines = ["### CVM1 control · Hybrid TCP inserts and versioned updates", "",
              "| Peers | Writes | Window s | Writes/s | p50 ms | p95 ms | p99 ms | p99.9 ms | Max ms | Writes/commit | Targets |",
              "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
     queues = ["| Peers | Outstanding peak | Late ≥6 ms | Max send lag ms | Peak client outq B | First / last / peak RSS MiB |",

@@ -55,7 +55,7 @@ def build(compiler, work):
         else:
             split_turn(src / "transport.crk", LIMITS[variant])
         out = work / variant
-        subprocess.run([sys.executable, compiler / "crank", "build", src / "updates.crk",
+        subprocess.run([sys.executable, compiler / "crank", "build", src / "cvm1_updates.crk",
                         "--target", "native", "--release", "--memory-limit", "8MiB", "-o", out],
                        check=True, stdout=sys.stderr, timeout=180)
         result[variant] = out / "program"

@@ -8,7 +8,7 @@ import "core:host"
 import "core:path"
 import "core:server"
 import transport.{PEERS}
-import updates.{serve}
+import cvm1_updates.{serve}
 
 pub fn launch(comptime budget_ms: usize, system: host.Host) -> i32 {
     mut heap = system_allocator()
