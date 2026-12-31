@@ -43,3 +43,12 @@ class IngestReceipt(unittest.TestCase):
         self.assertEqual(data["engine"]["commit"], "f04478a5e96a96452b1a5fd9e4cf8e9e0e9dec90")
         self.assertEqual(data["profile"], "chunk")
         self.assertIn("First projection", render(data))
+
+    def test_hosted_crc_comparison(self):
+        path = Path(__file__).resolve().parents[1] / "docs/evidence/ingest-54e70ef.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(data["engine"]["commit"], "54e70ef906db9fe6edf348c20f5679ce9b333563")
+        self.assertEqual(data["profile"], "chunk")
+        report = render(data)
+        for value in ("5807.084", "5583.970", "117.048"):
+            self.assertIn(value, report)

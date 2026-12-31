@@ -17,7 +17,14 @@ class ScorecardTests(unittest.TestCase):
         return subprocess.check_output(command, cwd=ROOT, text=True)
 
     def test_published_chunk(self):
-        report = self.replay(ARCHIVE, "--ci")
+        # This archive predates session, indexed ingest and width receipts.
+        for name in ("row-store/latency.json", "row-store/recovery.txt", "loader/recovery.txt",
+                     "mvp.json", "appends.json"):
+            self.assertTrue((ARCHIVE / name).is_file(), name)
+        scan = json.loads((ARCHIVE / "evidence.json").read_text())
+        self.assertIn("timing", scan)
+        self.assertEqual(len(scan["peers"]["rounds"]), 6)
+        report = self.replay(ARCHIVE)
         for value in ("11.236", "1.608", "82 injected", "79 injected", "256.009×"):
             self.assertIn(value, report)
 

@@ -146,3 +146,14 @@ rebuild. The first selective projection after indexed load took 8.187 ms
 at the median. Two trials per method establish a baseline. The index
 work still consumed CPU during writes. The [width receipt](evidence/widths-f04478a.json)
 records file sizes and full process memory on the same runner.
+
+[Run 53005361043](https://github.com/CristianNichifor/crankbase/actions/runs/53005361043)
+compared all three methods on one AMD EPYC 9V45 logical CPU.
+The [six observations](evidence/ingest-54e70ef.json) include both batch
+acknowledgements, any rebuild and a separate first projection.
+Median preparation was 5,695.527 ms with slicing by eight, 9,556.127 ms
+with the original CRC during load and 9,101.005 ms with the standalone
+rebuild. All file hashes matched. The first projections after slicing
+by eight took 7.426 and 7.331 ms. Timing varied across this shared runner,
+including a 117.048 ms projection in the original CRC trial. Compare
+methods within a run and keep the raw observations.
