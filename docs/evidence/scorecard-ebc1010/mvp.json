@@ -1,0 +1,274 @@
+{
+  "profile": "chunk",
+  "engine": {
+    "commit": "ebc10107241b6e08cedda9fe470b621a707c6708",
+    "dirty": false
+  },
+  "compiler": {
+    "commit": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+    "dirty": false
+  },
+  "host": {
+    "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD EPYC 7763 64-Core Processor",
+    "features": "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl tsc_reliable nonstop_tsc cpuid extd_apicid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy svm cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw topoext vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves user_shstk clzero xsaveerptr rdpru arat npt nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold v_vmsave_vmload umip vaes vpclmulqdq rdpid fsrm",
+    "filesystem": "ext2/ext3",
+    "python": "3.14.0",
+    "clang": "Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+    "engine_threads": 1,
+    "cache": "uncontrolled, no eviction between stages"
+  },
+  "samples": [
+    {
+      "stage": "generate",
+      "elapsed_ns": 957343099,
+      "peak_rss_kib": 40300,
+      "fs_inputs": 0,
+      "fs_outputs": 1536032,
+      "stdout": ""
+    },
+    {
+      "stage": "load",
+      "elapsed_ns": 3076387585,
+      "peak_rss_kib": 7604,
+      "fs_inputs": 0,
+      "fs_outputs": 1536016,
+      "stdout": "1\n"
+    },
+    {
+      "stage": "reopen_65536_checksum",
+      "elapsed_ns": 489057248,
+      "peak_rss_kib": 4500,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65536\n1500\n1\n256\n16384\n50282496000\n9402827816960\n"
+    },
+    {
+      "stage": "reopen_65536_projection_0",
+      "elapsed_ns": 429685103,
+      "peak_rss_kib": 4456,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65536\n16384\n2088960\n65536\n16384\n98238464\n"
+    },
+    {
+      "stage": "reopen_65536_projection_1",
+      "elapsed_ns": 430292408,
+      "peak_rss_kib": 4452,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65536\n16384\n2596864\n65536\n16384\n98222080\n"
+    },
+    {
+      "stage": "reopen_65536_projection_1499",
+      "elapsed_ns": 430154024,
+      "peak_rss_kib": 4532,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65536\n16384\n8462336\n65536\n16384\n98222080\n"
+    },
+    {
+      "stage": "append_discard_ack",
+      "elapsed_ns": 464568854,
+      "peak_rss_kib": 7488,
+      "fs_inputs": 0,
+      "fs_outputs": 6016,
+      "stdout": null
+    },
+    {
+      "stage": "before_retry_65537_checksum",
+      "elapsed_ns": 487145876,
+      "peak_rss_kib": 4528,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n1500\n2\n257\n16385\n50283259050\n9403402473070\n"
+    },
+    {
+      "stage": "before_retry_65537_projection_0",
+      "elapsed_ns": 428740666,
+      "peak_rss_kib": 4532,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n2088967\n65537\n16385\n98239963\n"
+    },
+    {
+      "stage": "before_retry_65537_projection_1",
+      "elapsed_ns": 428371096,
+      "peak_rss_kib": 4536,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n2596902\n65537\n16385\n98223578\n"
+    },
+    {
+      "stage": "before_retry_65537_projection_1499",
+      "elapsed_ns": 429642958,
+      "peak_rss_kib": 4528,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n8462732\n65537\n16385\n98223578\n"
+    },
+    {
+      "stage": "retry_append",
+      "elapsed_ns": 461138179,
+      "peak_rss_kib": 7624,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "2\n"
+    },
+    {
+      "stage": "after_retry_65537_checksum",
+      "elapsed_ns": 487095169,
+      "peak_rss_kib": 4528,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n1500\n2\n257\n16385\n50283259050\n9403402473070\n"
+    },
+    {
+      "stage": "after_retry_65537_projection_0",
+      "elapsed_ns": 429239478,
+      "peak_rss_kib": 4508,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n2088967\n65537\n16385\n98239963\n"
+    },
+    {
+      "stage": "after_retry_65537_projection_1",
+      "elapsed_ns": 437636688,
+      "peak_rss_kib": 4536,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n2596902\n65537\n16385\n98223578\n"
+    },
+    {
+      "stage": "after_retry_65537_projection_1499",
+      "elapsed_ns": 441898404,
+      "peak_rss_kib": 4532,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "65537\n16385\n8462732\n65537\n16385\n98223578\n"
+    },
+    {
+      "stage": "excluded_load",
+      "elapsed_ns": 16060396,
+      "peak_rss_kib": 7532,
+      "fs_inputs": 0,
+      "fs_outputs": 6016,
+      "stdout": "1\n"
+    },
+    {
+      "stage": "excluded_projection_0",
+      "elapsed_ns": 4958644,
+      "peak_rss_kib": 4536,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "256\n0\n0\n256\n0\n383744\n"
+    },
+    {
+      "stage": "excluded_projection_1",
+      "elapsed_ns": 5077092,
+      "peak_rss_kib": 4532,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "256\n0\n0\n256\n0\n383744\n"
+    },
+    {
+      "stage": "excluded_projection_1499",
+      "elapsed_ns": 4929669,
+      "peak_rss_kib": 4536,
+      "fs_inputs": 0,
+      "fs_outputs": 0,
+      "stdout": "256\n0\n0\n256\n0\n383744\n"
+    }
+  ],
+  "dataset": {
+    "seed": 7,
+    "formula": "(17*r + 31*c + 7) % 1024",
+    "columns": 1500,
+    "batch_rows": [
+      65536,
+      1
+    ],
+    "batch_ids": [
+      1,
+      2
+    ],
+    "logical_bytes": 786444000
+  },
+  "scope": "Wall time includes GNU time, process startup and exit. Generation writes input files. Load and append include validation, publication and sync. Each read includes reopen, snapshot verification, query and output.",
+  "unmeasured": [
+    "instructions",
+    "stack peak",
+    "device I/O",
+    "isolated sync latency"
+  ],
+  "builds": {
+    "loader": {
+      "flags": [
+        "--target",
+        "native",
+        "--release",
+        "--memory-limit",
+        "8MiB"
+      ],
+      "build_ns": 3075662600,
+      "bytes": 104048,
+      "sha256": "974a25d20e9952f78cf2623621f3e5b563c8c12f7fc6f7c49576619f79e4dcf9"
+    },
+    "reader": {
+      "flags": [
+        "--target",
+        "native",
+        "--release",
+        "--memory-limit",
+        "4MiB"
+      ],
+      "build_ns": 2726208152,
+      "bytes": 71048,
+      "sha256": "1f4bb5a6e7808479687287d39e713c0d2b6eb61bcf8e51287b001e6067c5649a"
+    }
+  },
+  "input_bytes": 786444040,
+  "pinned_reader": {
+    "flags": [
+      "-std=gnu11",
+      "-O3",
+      "-Wl,--wrap=read",
+      "-lm"
+    ],
+    "generation": 1,
+    "verified_rows_after_append": 65536,
+    "stdout": "65536\n1500\n1\n256\n16384\n50282496000\n9402827816960\n"
+  },
+  "snapshots": {
+    "load": {
+      "generation": 1,
+      "manifest_sha256": "2dbadfc8ef6a63bf39e68a6afc4083ae6ecf73daa3affa94678a3b894ad3cd79",
+      "files": {
+        "MANIFEST": 104,
+        "s0000000000000001": 786432080
+      },
+      "snapshot_bytes": 786432184
+    },
+    "append": {
+      "generation": 2,
+      "manifest_sha256": "0b02b1e57ae71ddc25374ea23c90ea1881c412358ca5952dd04a856a497d71aa",
+      "files": {
+        "MANIFEST": 136,
+        "s0000000000000001": 786432080,
+        "s0000000000000002": 3072080
+      },
+      "snapshot_bytes": 789504296
+    },
+    "retry": {
+      "generation": 2,
+      "manifest_sha256": "0b02b1e57ae71ddc25374ea23c90ea1881c412358ca5952dd04a856a497d71aa",
+      "files": {
+        "MANIFEST": 136,
+        "s0000000000000001": 786432080,
+        "s0000000000000002": 3072080
+      },
+      "snapshot_bytes": 789504296
+    }
+  }
+}

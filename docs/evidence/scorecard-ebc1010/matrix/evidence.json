@@ -1,0 +1,336 @@
+{
+  "compiler": {
+    "commit": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+    "dirty": false
+  },
+  "flags": [
+    "--target",
+    "native",
+    "--release",
+    "--memory-limit",
+    "3072000"
+  ],
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "machine": "x86_64",
+  "python": "3.14.0",
+  "clang": "Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+  "profile": "chunk",
+  "rows": 65537,
+  "logical_bytes": 786444000,
+  "verified": {
+    "1": [
+      "1",
+      "1500",
+      "1",
+      "1",
+      "1",
+      "763050",
+      "574656110"
+    ],
+    "255": [
+      "255",
+      "1500",
+      "1",
+      "1",
+      "74",
+      "195609330",
+      "42467014286"
+    ],
+    "256": [
+      "256",
+      "1500",
+      "1",
+      "1",
+      "75",
+      "196378624",
+      "43043029542"
+    ],
+    "257": [
+      "257",
+      "1500",
+      "1",
+      "2",
+      "75",
+      "197141674",
+      "43043029542"
+    ],
+    "65537": [
+      "65537",
+      "1500",
+      "2",
+      "257",
+      "16385",
+      "50283259050",
+      "9403402473070"
+    ]
+  },
+  "invalid_cases": 15,
+  "builds": {
+    "engine": {
+      "commit": "ebc10107241b6e08cedda9fe470b621a707c6708",
+      "dirty": false,
+      "bytes": 32656,
+      "sha256": "9ff1253095ebfd55666926c33ef8b324130156cdee1082231b6eb9cc5155ecd5",
+      "elapsed_ns": 90254385,
+      "elapsed_ms": 90.254385,
+      "effective_mb_s": 8713.63757007485,
+      "effective_gb_s": 8.71363757007485,
+      "peak_rss_kib": 4588,
+      "rss_below_5_mib": true
+    }
+  },
+  "chunks": 2,
+  "pages": 257,
+  "page_bytes": 3072000,
+  "heap_limit_bytes": 3072000,
+  "scope": "whole native process including startup, allocation, generation, predicate, scan, aggregation, output and GNU time wrapper",
+  "clock": "perf_counter_ns",
+  "engine_threads": 1,
+  "dataset": "(17 * row + 31 * column + 7) % 1024",
+  "cache": "uncontrolled, smaller boundary cases run first",
+  "cpu": "AMD EPYC 9V45 96-Core Processor",
+  "heap_control": {
+    "limit_bytes": 3071999,
+    "rows": 1,
+    "exit": 1,
+    "sha256": "40f18e18baf608e6a7ea91f7d30d583f1a188e1f6462dbf91812209f548b9f88"
+  },
+  "peers": {
+    "source": {
+      "commit": "4c2ab07d8df92d5a29aba873db8167ba6960bb0c",
+      "dirty": false
+    },
+    "builds": {
+      "c": {
+        "compiler": "Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+        "flags": [
+          "-std=c11",
+          "-O3",
+          "-Wall",
+          "-Wextra"
+        ],
+        "source_sha256": "f595efb9397baf3a49c23c5e4332edb3cdfe1f6bda3cc30955e3804f021381a9",
+        "bytes": 16408,
+        "sha256": "8f72a85753a919dc578c99f33e4d9914c7467a655561a4b1180bf7ac8ea925ee"
+      },
+      "rust": {
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "flags": [
+          "--edition=2021",
+          "-C",
+          "opt-level=3",
+          "-C",
+          "overflow-checks=yes"
+        ],
+        "source_sha256": "12915e01dfe799ff3ce9a7f9804b2437cf2c4d9e18db4ed3d549abbd9df00116",
+        "bytes": 4504776,
+        "sha256": "67b4693d451702690d28c8338ec5c36e911f49e82900eb9567bac9b54c11c638"
+      }
+    },
+    "rounds": [
+      [
+        {
+          "build": "engine",
+          "elapsed_ns": 90571009,
+          "elapsed_ms": 90.571009,
+          "effective_mb_s": 8683.175871431442,
+          "effective_gb_s": 8.683175871431443,
+          "peak_rss_kib": 4616,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "c",
+          "elapsed_ns": 50440120,
+          "elapsed_ms": 50.44012,
+          "effective_mb_s": 15591.636181674428,
+          "effective_gb_s": 15.59163618167443,
+          "peak_rss_kib": 4324,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "rust",
+          "elapsed_ns": 76197909,
+          "elapsed_ms": 76.197909,
+          "effective_mb_s": 10321.07062150485,
+          "effective_gb_s": 10.32107062150485,
+          "peak_rss_kib": 4904,
+          "rss_below_5_mib": true
+        }
+      ],
+      [
+        {
+          "build": "c",
+          "elapsed_ns": 50582223,
+          "elapsed_ms": 50.582223,
+          "effective_mb_s": 15547.833870409373,
+          "effective_gb_s": 15.547833870409374,
+          "peak_rss_kib": 4324,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "rust",
+          "elapsed_ns": 74244852,
+          "elapsed_ms": 74.244852,
+          "effective_mb_s": 10592.572802219338,
+          "effective_gb_s": 10.592572802219337,
+          "peak_rss_kib": 5036,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "engine",
+          "elapsed_ns": 102732512,
+          "elapsed_ms": 102.732512,
+          "effective_mb_s": 7655.259125757579,
+          "effective_gb_s": 7.6552591257575795,
+          "peak_rss_kib": 4588,
+          "rss_below_5_mib": true
+        }
+      ],
+      [
+        {
+          "build": "rust",
+          "elapsed_ns": 72982599,
+          "elapsed_ms": 72.982599,
+          "effective_mb_s": 10775.77409924796,
+          "effective_gb_s": 10.77577409924796,
+          "peak_rss_kib": 5036,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "engine",
+          "elapsed_ns": 91483486,
+          "elapsed_ms": 91.483486,
+          "effective_mb_s": 8596.56790953506,
+          "effective_gb_s": 8.596567909535061,
+          "peak_rss_kib": 4564,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "c",
+          "elapsed_ns": 50240739,
+          "elapsed_ms": 50.240739,
+          "effective_mb_s": 15653.511784530081,
+          "effective_gb_s": 15.65351178453008,
+          "peak_rss_kib": 4260,
+          "rss_below_5_mib": true
+        }
+      ],
+      [
+        {
+          "build": "rust",
+          "elapsed_ns": 73910787,
+          "elapsed_ms": 73.910787,
+          "effective_mb_s": 10640.449546288824,
+          "effective_gb_s": 10.640449546288826,
+          "peak_rss_kib": 5036,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "c",
+          "elapsed_ns": 50309483,
+          "elapsed_ms": 50.309483,
+          "effective_mb_s": 15632.12247679031,
+          "effective_gb_s": 15.63212247679031,
+          "peak_rss_kib": 4324,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "engine",
+          "elapsed_ns": 91466701,
+          "elapsed_ms": 91.466701,
+          "effective_mb_s": 8598.145460608665,
+          "effective_gb_s": 8.598145460608665,
+          "peak_rss_kib": 4588,
+          "rss_below_5_mib": true
+        }
+      ],
+      [
+        {
+          "build": "c",
+          "elapsed_ns": 50636266,
+          "elapsed_ms": 50.636266,
+          "effective_mb_s": 15531.240000990594,
+          "effective_gb_s": 15.531240000990595,
+          "peak_rss_kib": 4324,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "engine",
+          "elapsed_ns": 92083652,
+          "elapsed_ms": 92.083652,
+          "effective_mb_s": 8540.538770117415,
+          "effective_gb_s": 8.540538770117415,
+          "peak_rss_kib": 4564,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "rust",
+          "elapsed_ns": 74391894,
+          "elapsed_ms": 74.391894,
+          "effective_mb_s": 10571.635667724766,
+          "effective_gb_s": 10.571635667724767,
+          "peak_rss_kib": 4896,
+          "rss_below_5_mib": true
+        }
+      ],
+      [
+        {
+          "build": "engine",
+          "elapsed_ns": 91116914,
+          "elapsed_ms": 91.116914,
+          "effective_mb_s": 8631.15271880257,
+          "effective_gb_s": 8.63115271880257,
+          "peak_rss_kib": 4588,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "rust",
+          "elapsed_ns": 74600238,
+          "elapsed_ms": 74.600238,
+          "effective_mb_s": 10542.111139109235,
+          "effective_gb_s": 10.542111139109235,
+          "peak_rss_kib": 4912,
+          "rss_below_5_mib": true
+        },
+        {
+          "build": "c",
+          "elapsed_ns": 50488873,
+          "elapsed_ms": 50.488873,
+          "effective_mb_s": 15576.580606186239,
+          "effective_gb_s": 15.576580606186239,
+          "peak_rss_kib": 4324,
+          "rss_below_5_mib": true
+        }
+      ]
+    ],
+    "scope": "equal generated workload and output, Crank heap limit applies only to engine"
+  },
+  "timing": {
+    "profile": "chunk",
+    "rows": 65537,
+    "logical_bytes": 786444000,
+    "compiler": {
+      "commit": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+      "dirty": false
+    },
+    "engine": {
+      "commit": "ebc10107241b6e08cedda9fe470b621a707c6708",
+      "dirty": false
+    },
+    "flags": [
+      "--target",
+      "native",
+      "--release",
+      "--memory-limit",
+      "3072000"
+    ],
+    "build_ns": 1320829833,
+    "binary_bytes": 34720,
+    "binary_sha256": "16ba7f799c95eb784d12fc741235134b240b4862162c8a4e5e2d89300ee98852",
+    "generation_ns": 49522296,
+    "scan_only_ns": 49836144,
+    "total_ns": 99620356,
+    "process_wall_ns": 101864532,
+    "scan_only_gb_s": 15.780594903169073
+  }
+}

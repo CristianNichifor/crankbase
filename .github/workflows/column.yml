@@ -5,6 +5,7 @@ run-name: >-
       github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.event.pull_request.title)
       || github.event_name == 'schedule' && 'Daily compatibility · dev'
       || github.event_name == 'push' && format('Integration · {0}', github.ref_name)
+      || inputs.profile == 'macos-intel' && format('Native smoke · Intel Mac · {0}', github.ref_name)
       || format('Benchmark · {0} · {1}', inputs.profile, github.ref_name),
       (github.event_name == 'schedule' || inputs.upstream) && 'Crank dev' || 'pinned Crank',
       inputs.append_matrix && ' · append matrix' || '',
@@ -18,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Generated scan (full is 100M rows, scale-sim is 1526 whole chunks)
+        description: Run a generated scan or an Intel Mac smoke test alone
         type: choice
-        options: [chunk, full, scale-sim]
+        options: [chunk, full, scale-sim, macos-intel]
         default: chunk
       append_matrix:
         description: Run three rounds of persisted append measurements on the chunk profile
@@ -82,6 +83,7 @@ jobs:
           echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
           echo "CrankBase $engine · compiler $compiler · default pin $PIN" >> "$GITHUB_STEP_SUMMARY"
   verify:
+    if: github.event_name != 'workflow_dispatch' || inputs.profile != 'macos-intel'
     name: ${{ github.event_name == 'pull_request' && 'verify' || format('Linux · engine tests and {0} benchmarks', inputs.profile || 'chunk') }}
     needs: check
     runs-on: ubuntu-24.04
@@ -319,13 +321,13 @@ jobs:
 
   native-smoke:
     needs: check
-    if: github.event_name == 'schedule' || inputs.platforms
+    if: github.event_name == 'schedule' || inputs.platforms || inputs.profile == 'macos-intel'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(inputs.profile == 'macos-intel' && '["macos-15-intel"]' || '["macos-latest","windows-latest"]') }}
     permissions:
       contents: read
     defaults:

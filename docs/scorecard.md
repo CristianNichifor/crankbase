@@ -1,0 +1,88 @@
+# CrankBase benchmark scorecard
+
+These hosted Linux observations use [CrankBase ebc1010](https://github.com/CristianNichifor/crankbase/commit/ebc10107241b6e08cedda9fe470b621a707c6708)
+and [Crank 6057e13](https://github.com/CristianNichifor/crank-lang/commit/6057e1315eb661cef838f783994c6f9b3f2bf5d3).
+The [CI guide](ci.md) explains how to rerun each workload.
+
+## What fits in memory?
+
+The generated scan reuses a single 256-row page. A 3,072,000-byte
+Crank heap limit succeeds and a limit one byte smaller rejects one row.
+Peak RSS includes other process memory. Throughput uses decimal GB.
+[Timing definitions](streaming.md#separate-generation-and-scan-time)
+explain why the original process time and instrumented stages differ.
+
+| Run and CPU | Rows | Whole process GB/s | Generation ms | Scan ms | Scan GB/s | Peak RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [PR · EPYC 7763](https://github.com/CristianNichifor/crankbase/actions/runs/52989095698) | 65,537 | 4.358 | 64.249 | 69.993 | 11.236 | 4,524 |
+| [Matrix · EPYC 9V45](https://github.com/CristianNichifor/crankbase/actions/runs/52989106436) | 65,537 | 8.714 | 49.522 | 49.836 | 15.781 | 4,588 |
+
+The [full run](https://github.com/CristianNichifor/crankbase/actions/runs/52989102881)
+processed 100,000,000 rows × 1,500 columns, or 1.2 TB of generated data,
+on an EPYC 7763. The [full receipt](evidence/scorecard-ebc1010/full/evidence.json)
+records 257.809 seconds for the original process (4.655 GB/s, 4,436 KiB
+peak RSS). In the independent timed process, generation took 98.147
+seconds and filtering and checked aggregation took 107.249 seconds
+(11.189 GB/s). The timed loop took 205.409 seconds overall. The two
+process durations differ, so use the paired stage times within the
+instrumented process to analyze where the time went. No table file
+was read in either pass.
+
+The [PR](evidence/scorecard-ebc1010/evidence.json) and
+[matrix](evidence/scorecard-ebc1010/matrix/evidence.json) receipts
+have identical executable hashes for each of the two builds. The runners
+differ. In six balanced whole-process rounds on the PR host, CrankBase
+reached a median 4.587 GB/s, C 11.109 GB/s and Rust 7.613 GB/s. Each
+program generated its own input. Comparing CrankBase scan-only rates
+to peer whole-process results would omit generation on one side.
+
+## What changes on disk?
+
+The [persisted replay](evidence/scorecard-ebc1010/mvp.json) on the PR
+host loaded and synced 65,536 rows in 3.076 seconds. A new process
+reopened, verified and scanned them in 489.057 ms (1.608 logical GB/s).
+After a one-row append and exact retry, a new process got all seven
+expected results in 487.095 ms. The manifest digest and file lengths
+were unchanged by retry. The filesystem cache was uncontrolled.
+
+| Rows appended after 256 | Payload bytes | Net file growth | Padding bytes | Growth / payload |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 12,000 | 3,072,112 | 3,060,000 | 256.009× |
+| 64 | 768,000 | 3,072,112 | 2,304,000 | 4.000× |
+| 256 | 3,072,000 | 3,072,112 | 0 | 1.000× |
+| 257 | 3,084,000 | 6,144,112 | 3,060,000 | 1.992× |
+
+The [48-case matrix](evidence/scorecard-ebc1010/matrix/appends.json)
+also varied existing history with a single prior segment. For a one-row
+append, median retry time rose from 8.050 ms at 256 prior rows to
+298.963 ms at 65,536. The file set did not grow on retry. Investigate
+validation cost separately from tail padding. Preserve verification of
+unprojected data and previously published segments.
+
+## What does an acknowledged write cost?
+
+The [Row receipt](evidence/scorecard-ebc1010/row-store/latency.json)
+measures 128 commits. Each operation starts a native process. The Row
+store uses key/value batches. A Column row contains 1,500 values.
+
+| Operation | p50 ms | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: |
+| Durable Row write | 1.798 | 2.086 | 3.311 |
+| Fresh read | 0.777 | 0.847 | 0.912 |
+| Exact retry | 0.983 | 1.059 | 1.235 |
+
+The same job passed [82 Column](evidence/scorecard-ebc1010/loader/recovery.txt)
+and [79 Row](evidence/scorecard-ebc1010/row-store/recovery.txt) injected
+fault cases. These exercises cover the modeled filesystem operations.
+Power loss on physical devices remains untested.
+
+## Regenerate the tables in the CI summaries
+
+Run from the repository root with Python 3.14. The matrix directory
+contains the generated scan and 48 append cases only.
+
+```sh
+python3 benchmarks/summary.py --ci docs/evidence/scorecard-ebc1010
+python3 benchmarks/summary.py docs/evidence/scorecard-ebc1010/matrix
+python3 benchmarks/summary.py --ci docs/evidence/scorecard-ebc1010/full
+```
