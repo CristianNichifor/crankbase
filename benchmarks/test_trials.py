@@ -36,3 +36,16 @@ class TrialTests(unittest.TestCase):
     def test_missing_round_rejected(self):
         with self.assertRaisesRegex(ValueError, "unbalanced"):
             trials.report({"builds": dict.fromkeys(trials.GENERATORS), "rounds": []})
+
+    def test_published_trials(self):
+        import json
+        for revision, original, wrapping in (("e65d461", "90.749", "59.463"),
+                                             ("72d7497", "167.763", "107.267")):
+            path = trials.ROOT / f"docs/evidence/trials-{revision}.json"
+            data = json.loads(path.read_text())
+            result = trials.report(data["baseline"])
+            self.assertIn(original, result)
+            self.assertIn(wrapping, result)
+            self.assertIn("6/6", result)
+            wide = trials.report(data["candidate"])
+            self.assertIn("0/10", next(line for line in wide.splitlines() if line.startswith("| wide |")))

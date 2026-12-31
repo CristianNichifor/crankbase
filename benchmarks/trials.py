@@ -46,11 +46,12 @@ def prepare(directory, variant):
         shutil.copyfile(path, directory / path.name)
     if variant == "mask":
         replace_once(directory / "generated.crk", "as u64 % 1024", "as u64 & 1023")
-    if variant.startswith("wrapping"):
-        shutil.copyfile(COLUMN / "trials/masked.crk", directory / "masked.crk")
+    if not variant.startswith("wrapping"):
         for entry in ("main.crk", "timed.crk"):
-            replace_once(directory / entry, "import generated.{RunError, generate, read_rows}",
-                         "import generated.{RunError, read_rows}\nimport masked.{generate}")
+            replace_once(directory / entry, "import generated.{RunError, read_rows}\nimport masked.{generate}",
+                         "import generated.{RunError, generate, read_rows}")
+    else:
+        shutil.copyfile(COLUMN / "trials/generator_test.crk", directory / "generator_test.crk")
     if variant in WIDE:
         shutil.copyfile(COLUMN / "trials/wide.crk", directory / "wide.crk")
         replace_once(directory / "query.crk", ", scan_page}", "}\nimport wide.{wide_scan_page}")
@@ -67,7 +68,7 @@ def build(compiler, flags, work, name, archive):
     src = work / name
     prepare(src, name)
     crank = [sys.executable, compiler / "crank"]
-    for module, variant in (("wide", "wide"), ("masked", "wrapping")):
+    for module, variant in (("wide", "wide"), ("generator_test", "wrapping")):
         if name == variant:
             subprocess.run([*crank, "test", src / f"{module}.crk", "--backend", "native",
                             "--steps", "50000000"], check=True, stdout=sys.stderr, timeout=180)

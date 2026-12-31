@@ -26,6 +26,15 @@ and column indices and consume it before reuse. The input formula repeats
 every 1,024 rows. Repeating the work preserves the CrankScope reference
 distribution. It does not simulate independent random telemetry.
 
+## Input formula and implementation
+
+Both entry points use [the masked generator](../engine/column/masked.crk).
+The wrapping operations are limited to the low ten bits of the synthetic
+formula. Each stored value is identical to the original remainder.
+[Controlled trials](kernel-trials.md) retain the original checked
+generator as a comparison. The scalar scan, heap controls and persisted
+reader are independent of this choice.
+
 ## Separate generation and scan time
 
 CI passes `--timed`. The original executable still prints seven results

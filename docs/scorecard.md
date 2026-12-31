@@ -38,6 +38,9 @@ to peer whole-process results would omit generation on one side.
 
 ## What changes on disk?
 
+The [persisted CLI comparison](database-comparison.md#65537-row-result) covers
+the full checksum and a filtered projection in CrankBase, DuckDB and ClickHouse.
+
 The [persisted replay](evidence/scorecard-ebc1010/mvp.json) on the PR
 host loaded and synced 65,536 rows in 3.076 seconds. A new process
 reopened, verified and scanned them in 489.057 ms (1.608 logical GB/s).

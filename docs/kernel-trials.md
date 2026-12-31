@@ -43,3 +43,39 @@ variant disassembly and `peers-asm` from the exact binaries used by the
 ordinary C, Rust and Crank comparison. Compare within each compiler
 group. CPUs, compiler versions and code generation flags can affect
 results. A single host does not establish a portable speedup.
+
+
+## Why the scalar scan stays enabled
+
+The [first hosted trial](https://github.com/CristianNichifor/crankbase/actions/runs/52993713659)
+on an EPYC 9V45 compared 65,537 × 1,500 values. Here are the process
+medians in milliseconds from the [raw rounds](evidence/trials-e65d461.json).
+
+| Compiler | Original | Mask only | Wrapping and hoisting | Four lanes | Wrapping and four lanes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6057e13 | 90.749 | 89.966 | 59.463 | — | — |
+| ebcd234 | 90.077 | 90.711 | 59.008 | 109.133 | 82.356 |
+
+On the pinned compiler the wrapping variant won six of six process
+pairs. Its generation median fell from 49.134 to 21.226 ms. Masking
+alone measured 49.028 ms. The scalar scan source was unchanged but
+its measured time changed as well. Code layout, compiler optimization
+and cache state may all affect the timed executable. This experiment
+cannot attribute the whole process difference to arithmetic checks.
+
+The four-lane version lost all ten pairs against the scalar reference
+on the second compiler. Hosted disassembly showed pairs of XMM loads
+and additions. The C peer also emitted XMM operations, storing generated
+values before loading them for the scan. There was no ZMM loop in
+that binary. These observations apply to the recorded flags and host.
+
+The [second trial](https://github.com/CristianNichifor/crankbase/actions/runs/52994665569)
+on an EPYC 9V74 [recorded](evidence/trials-72d7497.json) 167.763 ms for
+the pinned reference, 168.236 ms with only a mask and 107.267 ms with
+wrapping and hoisting. The latter won six of six process pairs again.
+The four-lane version lost ten of ten pairs on the trial compiler.
+
+Both generated entry points now import the wrapping generator. The
+original generator remains the `reference` control. This change only
+affects synthetic input generation. It does not change scans of
+persisted tables, the checked scalar query or the compiler pin.

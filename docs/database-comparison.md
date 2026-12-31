@@ -53,3 +53,31 @@ inflate the apparent rate when most columns can be skipped.
 Use the results for this specific CLI use case. Server throughput,
 prepared statements, cold storage, concurrency, broader datasets and
 production memory requirements need separate measurements.
+
+## 65,537-row result
+
+[Run 52994665569](https://github.com/CristianNichifor/crankbase/actions/runs/52994665569)
+used an AMD EPYC 9V74, one allowed logical CPU, CrankBase `72d7497`,
+Crank `6057e13`, DuckDB 2.0.1 and ClickHouse local 26.8.82.12.
+The [original JSON](evidence/databases-72d7497.json) includes the SQL,
+host, binary hashes and observations. Each query matched the oracle in
+its warm-up and all six measured rounds.
+
+| Engine | Full checksum ms | Full peak RSS KiB | Projection ms | Projection peak RSS KiB | Files after load (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CrankBase | 521.218 | 4,536 | 464.068 | 4,484 | 789,504,296 |
+| DuckDB | 804.221 | 280,544 | 52.190 | 45,886 | 131,608,576 |
+| ClickHouse local | 2,594.649 | 605,356 | 508.372 | 257,600 | 100,188,174 |
+
+RSS columns are medians of process peaks. File totals include metadata.
+The full checksum favored CrankBase. DuckDB completed the projection
+about 8.9 times faster than CrankBase and stored the table in about one
+sixth of the space. The [CrankBase reader](storage.md) validates all
+segment bytes even on a projection. Investigate how much time goes to
+validation, decoding and aggregation before changing the layout. Any
+alternative must keep corruption detection and retry guarantees intact.
+
+This comparison covers two operations and one runner. The 1.509 GB/s
+CrankBase checksum result includes reading the persisted snapshot.
+The generated-page rates in the [scorecard](scorecard.md) cannot be
+substituted into this table.
