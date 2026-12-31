@@ -1,0 +1,228 @@
+{
+  "engine": {
+    "commit": "f04478a5e96a96452b1a5fd9e4cf8e9e0e9dec90",
+    "dirty": false
+  },
+  "compiler": {
+    "commit": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+    "dirty": false
+  },
+  "host": {
+    "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "Intel(R) Xeon(R) 6975P-C",
+    "features": "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq monitor vmx ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd ida arat vnmi avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq rdpid bus_lock_detect cldemote movdiri movdir64b md_clear serialize amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities",
+    "filesystem": "ext2/ext3",
+    "python": "3.14.0",
+    "clang": "Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+    "engine_threads": 1,
+    "cache": "uncontrolled, no eviction between stages"
+  },
+  "cpu": 0,
+  "profile": "chunk",
+  "columns": 1500,
+  "binary_sha256": {
+    "loader": "70aafd9b6997fef16d3f3cc28d2e5ea842f590d878e496e6775e41f010a8ca68",
+    "reader": "1f4bb5a6e7808479687287d39e713c0d2b6eb61bcf8e51287b001e6067c5649a",
+    "selective": "002e27ba235758b6b80f2bc06ae68c8c0c398f89e30b79eddb1a2fe04ef92c43",
+    "indexer": "345cd7967bcd45eb7e537c911ed5a6f73906e5cd7df596b301ffc3a9f76ff9df"
+  },
+  "runs": [
+    {
+      "mode": "standalone",
+      "samples": [
+        {
+          "stage": "load-1",
+          "elapsed_ns": 3494974329,
+          "peak_rss_kib": 7736,
+          "fs_inputs": 64,
+          "fs_outputs": 1536016,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "load-2",
+          "elapsed_ns": 295881664,
+          "peak_rss_kib": 7692,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "index",
+          "elapsed_ns": 3385393509,
+          "peak_rss_kib": 1976,
+          "fs_inputs": 0,
+          "fs_outputs": 32,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "selective",
+          "elapsed_ns": 8353641,
+          "peak_rss_kib": 1976,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "65537\n16385\n8462732\n65537\n16385\n98223578\n"
+        },
+        {
+          "stage": "reader",
+          "elapsed_ns": 350842441,
+          "peak_rss_kib": 4584,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "65537\n1500\n2\n257\n16385\n50283259050\n9403402473070\n"
+        }
+      ],
+      "prepare_ns": 7176249502,
+      "sha256": {
+        "MANIFEST": "0b02b1e57ae71ddc25374ea23c90ea1881c412358ca5952dd04a856a497d71aa",
+        "c0000000000000001": "c6b690f2178fd17843e9134855588d0d1e9602771fcc4dcc726cbee9cbbffbbd",
+        "c0000000000000002": "e1997fa2cd0e4dc8687ef6f9811f9da1e9b745b82b30077979f9ae1571840442",
+        "s0000000000000001": "593436aaed7f9e8787c9e1ab25874a75cd170799385230ab7236fac5efa8b4a6",
+        "s0000000000000002": "2e680a22b70829a0f0dacfce08ed40364780dfd99190912303b0bcd60ee1bcbd"
+      }
+    },
+    {
+      "mode": "integrated",
+      "samples": [
+        {
+          "stage": "load-1",
+          "elapsed_ns": 6312093407,
+          "peak_rss_kib": 7784,
+          "fs_inputs": 0,
+          "fs_outputs": 1536032,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "load-2",
+          "elapsed_ns": 323098924,
+          "peak_rss_kib": 7688,
+          "fs_inputs": 0,
+          "fs_outputs": 6032,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "selective",
+          "elapsed_ns": 8482263,
+          "peak_rss_kib": 1916,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "65537\n16385\n8462732\n65537\n16385\n98223578\n"
+        },
+        {
+          "stage": "reader",
+          "elapsed_ns": 363122382,
+          "peak_rss_kib": 4664,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "65537\n1500\n2\n257\n16385\n50283259050\n9403402473070\n"
+        }
+      ],
+      "prepare_ns": 6635192331,
+      "sha256": {
+        "MANIFEST": "0b02b1e57ae71ddc25374ea23c90ea1881c412358ca5952dd04a856a497d71aa",
+        "c0000000000000001": "c6b690f2178fd17843e9134855588d0d1e9602771fcc4dcc726cbee9cbbffbbd",
+        "c0000000000000002": "e1997fa2cd0e4dc8687ef6f9811f9da1e9b745b82b30077979f9ae1571840442",
+        "s0000000000000001": "593436aaed7f9e8787c9e1ab25874a75cd170799385230ab7236fac5efa8b4a6",
+        "s0000000000000002": "2e680a22b70829a0f0dacfce08ed40364780dfd99190912303b0bcd60ee1bcbd"
+      }
+    },
+    {
+      "mode": "integrated",
+      "samples": [
+        {
+          "stage": "load-1",
+          "elapsed_ns": 6268310417,
+          "peak_rss_kib": 7736,
+          "fs_inputs": 0,
+          "fs_outputs": 1536032,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "load-2",
+          "elapsed_ns": 308052979,
+          "peak_rss_kib": 7748,
+          "fs_inputs": 0,
+          "fs_outputs": 6032,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "selective",
+          "elapsed_ns": 7891289,
+          "peak_rss_kib": 1952,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "65537\n16385\n8462732\n65537\n16385\n98223578\n"
+        },
+        {
+          "stage": "reader",
+          "elapsed_ns": 368402329,
+          "peak_rss_kib": 4592,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "65537\n1500\n2\n257\n16385\n50283259050\n9403402473070\n"
+        }
+      ],
+      "prepare_ns": 6576363396,
+      "sha256": {
+        "MANIFEST": "0b02b1e57ae71ddc25374ea23c90ea1881c412358ca5952dd04a856a497d71aa",
+        "c0000000000000001": "c6b690f2178fd17843e9134855588d0d1e9602771fcc4dcc726cbee9cbbffbbd",
+        "c0000000000000002": "e1997fa2cd0e4dc8687ef6f9811f9da1e9b745b82b30077979f9ae1571840442",
+        "s0000000000000001": "593436aaed7f9e8787c9e1ab25874a75cd170799385230ab7236fac5efa8b4a6",
+        "s0000000000000002": "2e680a22b70829a0f0dacfce08ed40364780dfd99190912303b0bcd60ee1bcbd"
+      }
+    },
+    {
+      "mode": "standalone",
+      "samples": [
+        {
+          "stage": "load-1",
+          "elapsed_ns": 3013804835,
+          "peak_rss_kib": 7784,
+          "fs_inputs": 0,
+          "fs_outputs": 1536016,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "load-2",
+          "elapsed_ns": 309209481,
+          "peak_rss_kib": 7744,
+          "fs_inputs": 0,
+          "fs_outputs": 6016,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "index",
+          "elapsed_ns": 3384690464,
+          "peak_rss_kib": 1976,
+          "fs_inputs": 0,
+          "fs_outputs": 32,
+          "stdout": "2\n"
+        },
+        {
+          "stage": "selective",
+          "elapsed_ns": 7745009,
+          "peak_rss_kib": 1976,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "65537\n16385\n8462732\n65537\n16385\n98223578\n"
+        },
+        {
+          "stage": "reader",
+          "elapsed_ns": 362897926,
+          "peak_rss_kib": 4592,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "65537\n1500\n2\n257\n16385\n50283259050\n9403402473070\n"
+        }
+      ],
+      "prepare_ns": 6707704780,
+      "sha256": {
+        "MANIFEST": "0b02b1e57ae71ddc25374ea23c90ea1881c412358ca5952dd04a856a497d71aa",
+        "c0000000000000001": "c6b690f2178fd17843e9134855588d0d1e9602771fcc4dcc726cbee9cbbffbbd",
+        "c0000000000000002": "e1997fa2cd0e4dc8687ef6f9811f9da1e9b745b82b30077979f9ae1571840442",
+        "s0000000000000001": "593436aaed7f9e8787c9e1ab25874a75cd170799385230ab7236fac5efa8b4a6",
+        "s0000000000000002": "2e680a22b70829a0f0dacfce08ed40364780dfd99190912303b0bcd60ee1bcbd"
+      }
+    }
+  ]
+}

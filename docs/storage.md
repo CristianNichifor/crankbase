@@ -161,3 +161,13 @@ Each final index must be absent or byte-identical to the independent
 model. The selective reader must succeed exactly when both are present.
 A retry must leave two complete indexes. Process kills leave the OS
 cache intact, so these checks do not simulate device power loss.
+
+### CRC implementation
+
+The indexed loader initializes an 8 KiB table per request and updates
+the reflected IEEE CRC-32 eight bytes at a time in portable Crank. The
+table is reused across stripes. It requires no special CPU instructions.
+Plain loads skip table generation and CRC updates. The indexer and
+selective reader retain the four-bit implementation. Split updates,
+odd column counts, padding and both readers are checked against the
+same on-disk bytes. CRC agreement is a correctness requirement.

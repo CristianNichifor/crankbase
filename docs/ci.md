@@ -118,11 +118,14 @@ The two successful x86-64 jobs provide no Apple Silicon result.
 ## Indexed snapshot preparation
 
 The Linux chunk job archives [ingest.json](../benchmarks/ingest.py) and
-[widths.json](../benchmarks/widths.py). Two trials per method alternate
-which method runs first. Each starts with an empty store and the same
+[widths.json](../benchmarks/widths.py). The three methods run in forward and reverse order. Each starts with an empty store and the same
 65,536-row batch followed by a one-row append. Plain loads run one
 standalone rebuild after both batches. Indexed loads include CRC work
-and index publication in each acknowledgement. Compare total preparation
+and index publication in each acknowledgement. A temporary reference
+build substitutes the original four-bit CRC in the same loader. The current
+loader processes eight bytes per update using a table initialized once per
+indexed request. Both use the same release flags and 8 MiB heap limit.
+Compare total preparation
 time, the cost of each load and the first selective projection separately.
 The first query has no query warm-up, but writes can warm the OS cache.
 The strict query and SHA-256 file comparisons run afterward.
@@ -132,3 +135,14 @@ The width smoke uses a separate 257-row store for each of 1, 256, 1,024
 and 1,500 columns and checks rejection at 1,501. This is the current
 CrankBase bound. The sweep measures one process per stage and provides
 no evidence of another database's column limit.
+
+### Initial indexed write measurement
+
+[Run 53003977938](https://github.com/CristianNichifor/crankbase/actions/runs/53003977938)
+used an Intel Xeon 6975P-C. Before the slicing-by-eight trial, the
+[ingest receipt](evidence/ingest-f04478a.json) recorded 6,605.778 ms
+median preparation with CRCs during load and 6,941.977 ms with a separate
+rebuild. The first selective projection after indexed load took 8.187 ms
+at the median. Two trials per method establish a baseline. The index
+work still consumed CPU during writes. The [width receipt](evidence/widths-f04478a.json)
+records file sizes and full process memory on the same runner.

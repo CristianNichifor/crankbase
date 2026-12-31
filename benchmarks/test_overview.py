@@ -31,7 +31,7 @@ def ingest_fixture(scan):
         samples.append(sample("reader", ingest.expected(scan["rows"]).decode()))
         runs.append({"mode": mode, "samples": samples, "prepare_ns": prepare, "sha256": hashes})
     return {"profile": "chunk", "engine": scan["builds"]["engine"], "compiler": scan["compiler"],
-            "columns": ingest.COLUMNS, "runs": runs}
+            "columns": ingest.COLUMNS, "runs": runs, "binary_sha256": {"nibble": "b" * 64}}
 
 
 def width_fixture(scan):

@@ -1,0 +1,161 @@
+{
+  "engine": "f04478a5e96a96452b1a5fd9e4cf8e9e0e9dec90",
+  "compiler": "6057e1315eb661cef838f783994c6f9b3f2bf5d3",
+  "host": {
+    "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "Intel(R) Xeon(R) 6975P-C",
+    "features": "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq monitor vmx ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd ida arat vnmi avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq rdpid bus_lock_detect cldemote movdiri movdir64b md_clear serialize amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities",
+    "filesystem": "ext2/ext3",
+    "python": "3.14.0",
+    "clang": "Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+    "engine_threads": 1,
+    "cache": "uncontrolled, no eviction between stages"
+  },
+  "rows": 257,
+  "formula": "(17*r+31*c+7)%1024",
+  "binary_sha256": {
+    "loader": "70aafd9b6997fef16d3f3cc28d2e5ea842f590d878e496e6775e41f010a8ca68",
+    "reader": "1f4bb5a6e7808479687287d39e713c0d2b6eb61bcf8e51287b001e6067c5649a",
+    "selective": "002e27ba235758b6b80f2bc06ae68c8c0c398f89e30b79eddb1a2fe04ef92c43"
+  },
+  "cases": [
+    {
+      "width": 1,
+      "files": {
+        "c0000000000000001": 72,
+        "s0000000000000001": 4176,
+        "MANIFEST": 104
+      },
+      "samples": [
+        {
+          "stage": "loader",
+          "elapsed_ns": 2872713,
+          "peak_rss_kib": 2056,
+          "fs_inputs": 0,
+          "fs_outputs": 32,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "reader",
+          "elapsed_ns": 1338604,
+          "peak_rss_kib": 1848,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n75\n9615\n257\n75\n0\n"
+        },
+        {
+          "stage": "selective",
+          "elapsed_ns": 1281804,
+          "peak_rss_kib": 1976,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n75\n9615\n257\n75\n0\n"
+        }
+      ]
+    },
+    {
+      "width": 256,
+      "files": {
+        "c0000000000000001": 1092,
+        "s0000000000000001": 1048656,
+        "MANIFEST": 104
+      },
+      "samples": [
+        {
+          "stage": "loader",
+          "elapsed_ns": 8390864,
+          "peak_rss_kib": 2584,
+          "fs_inputs": 0,
+          "fs_outputs": 2072,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "reader",
+          "elapsed_ns": 1980116,
+          "peak_rss_kib": 2152,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n75\n64890\n257\n75\n65460\n"
+        },
+        {
+          "stage": "selective",
+          "elapsed_ns": 1274094,
+          "peak_rss_kib": 1892,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n75\n64890\n257\n75\n65460\n"
+        }
+      ]
+    },
+    {
+      "width": 1024,
+      "files": {
+        "c0000000000000001": 4164,
+        "s0000000000000001": 4194384,
+        "MANIFEST": 104
+      },
+      "samples": [
+        {
+          "stage": "loader",
+          "elapsed_ns": 28451896,
+          "peak_rss_kib": 5820,
+          "fs_inputs": 0,
+          "fs_outputs": 8224,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "reader",
+          "elapsed_ns": 4609667,
+          "peak_rss_kib": 3768,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n75\n16506\n257\n75\n262836\n"
+        },
+        {
+          "stage": "selective",
+          "elapsed_ns": 1791636,
+          "peak_rss_kib": 1944,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n75\n16506\n257\n75\n262836\n"
+        }
+      ]
+    },
+    {
+      "width": 1500,
+      "files": {
+        "c0000000000000001": 6068,
+        "s0000000000000001": 6144080,
+        "MANIFEST": 104
+      },
+      "samples": [
+        {
+          "stage": "loader",
+          "elapsed_ns": 37714316,
+          "peak_rss_kib": 7784,
+          "fs_inputs": 0,
+          "fs_outputs": 12032,
+          "stdout": "1\n"
+        },
+        {
+          "stage": "reader",
+          "elapsed_ns": 5420833,
+          "peak_rss_kib": 4672,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n75\n38790\n257\n75\n385168\n"
+        },
+        {
+          "stage": "selective",
+          "elapsed_ns": 1450670,
+          "peak_rss_kib": 1916,
+          "fs_inputs": 0,
+          "fs_outputs": 0,
+          "stdout": "257\n75\n38790\n257\n75\n385168\n"
+        }
+      ]
+    }
+  ],
+  "refused_width": 1501
+}

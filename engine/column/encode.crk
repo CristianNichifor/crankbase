@@ -7,7 +7,7 @@ import "core:host"
 import "core:io"
 import layout.{HEADER_BYTES, LayoutError, Segment, check_header, mix}
 import pax.{PAGE_ROWS, ScanError}
-import stripes.{crc}
+import crc_wide.{TABLE_WORDS, init, update}
 import transpose.{transpose}
 
 pub error EncodeError {
@@ -83,14 +83,14 @@ fn pack(values: []u64, dest: mut []u8, seed: u64) -> EncodeError!u64 {
 
 // Each block holds two whole stripes, or one for an odd final column.
 // Hash the same bytes emitted for this page, including all zero padding.
-fn update_stripes(block: []u8, checks: mut []u32) {
+fn update_stripes(table: []u32, block: []u8, checks: mut []u32) {
     for i in 0..checks.len {
         let start = i * STRIPE_BYTES
-        checks[i] = crc(checks[i], block[start..start + STRIPE_BYTES])
+        checks[i] = update(table, checks[i], block[start..start + STRIPE_BYTES])
     }
 }
 
-fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64, checks: mut []u32) -> EncodeError!u64 {
+fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64, table: []u32, checks: mut []u32) -> EncodeError!u64 {
     mut block = [BLOCK_BYTES]u8 { repeat 0 }
     mut hash = seed
     mut offset: usize = 0
@@ -101,7 +101,7 @@ fn emit_page(file: mut host.FileAccess, page: []u64, retry: bool, seed: u64, che
         try emit(mut file, block[0..cells * 8], retry)
         if checks.len != 0 {
             let first = offset / PAGE_ROWS
-            update_stripes(block[0..cells * 8], mut checks[first..first + cells / PAGE_ROWS])
+            update_stripes(table, block[0..cells * 8], mut checks[first..first + cells / PAGE_ROWS])
         }
         offset += cells
     }
@@ -119,6 +119,8 @@ pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize,
     mut values = try buffer.fill(mut heap, width * PAGE_ROWS, 0 as u64)
     mut page = try buffer.fill(mut heap, width * PAGE_ROWS, 0 as u64)
     try emit(mut file, header, retry)
+    mut table = [TABLE_WORDS]u32 { repeat 0 }
+    if checks.len != 0 { init(mut table) }
     mut remaining = entry.rows
     while remaining > 0 {
         mut rows = remaining
@@ -126,7 +128,7 @@ pub fn transfer(input: ref host.Stream, file: mut host.FileAccess, width: usize,
         let cells = rows * width
         try read_rows(ref input, mut values[0..cells])
         try prepare(values[0..cells], rows, width, mut page)
-        hash = try emit_page(mut file, page, retry, hash, mut checks)
+        hash = try emit_page(mut file, page, retry, hash, table, mut checks)
         remaining -= rows
     }
     mut extra = [1]u8 { 0 }
@@ -173,14 +175,16 @@ test "word checksum includes zeros across block boundaries" {
 
 test "independent column CRCs continue across a single-stripe block" {
     mut block = [BLOCK_BYTES]u8 { repeat 0 }
+    mut table = [TABLE_WORDS]u32 { repeat 0 }
+    init(mut table)
     mut checks = [2]u32 { repeat 0 }
     block[0] = 1
     block[BLOCK_BYTES - 1] = 2
-    update_stripes(block, mut checks)
+    update_stripes(table, block, mut checks)
     assert_equal(checks[0], 0x795e00fd)
     assert_equal(checks[1], 0x1fe6dbb2)
     block[0] = 0
-    update_stripes(block[0..STRIPE_BYTES], mut checks[0..1])
+    update_stripes(table, block[0..STRIPE_BYTES], mut checks[0..1])
     assert_equal(checks[0], 0x9dc4a93d)
     assert_equal(checks[1], 0x1fe6dbb2)
 }

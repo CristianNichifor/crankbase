@@ -360,8 +360,11 @@ def render_directory(directory, ci=False):
         ingest = receipt("ingest.json")
         require(ingest["profile"] == profile, "ingest and scan profiles differ")
         sections.append(("Indexed snapshot preparation", render_ingest(ingest)))
-        for mode, label in (("integrated", "Index during load"), ("standalone", "Index after load")):
+        for mode, label in (("integrated", "Index during load"), ("nibble", "Original CRC during load"),
+                            ("standalone", "Index after load")):
             runs = [r for r in ingest["runs"] if r["mode"] == mode]
+            if not runs:
+                continue
             duration = statistics.median(r["prepare_ns"] for r in runs)
             lines.append(f"| {label} | {duration/1e6:,.3f} ms | "
                          "Two durable batches including index creation, median of two trials |")
