@@ -48,17 +48,23 @@ def percentiles(values):
             for p in (50, 95, 99)}
 
 
+def workload(count):
+    """Identical input frames for fresh writers and persistent sessions."""
+    rng = random.Random(0xCB06)
+    for sequence in range(1, count + 1):
+        key, value = rng.randrange(16), rng.getrandbits(64)
+        rows = [(key, value, False)]
+        yield rows, frame(sequence, sequence, rows)
+
+
 def benchmark(compiler, profile, work):
     writer, writer_build = build(compiler, work, "writer")
     reader, reader_build = build(compiler, work, "reader")
     folder = work / "store"
     folder.mkdir()
-    rng = random.Random(0xCB06)
     history, encoded_frames, writes, reads, retries, outputs = [], [], [], [], [], []
-    for sequence in range(1, PROFILES[profile] + 1):
-        key, value = rng.randrange(16), rng.getrandbits(64)
-        rows = [(key, value, False)]
-        encoded = frame(sequence, sequence, rows)
+    for sequence, (rows, encoded) in enumerate(workload(PROFILES[profile]), 1):
+        key = rows[0][0]
         elapsed, output = run(writer, folder, encoded, f"{sequence}\n".encode())
         writes.append(elapsed)
         encoded_frames.append(encoded)

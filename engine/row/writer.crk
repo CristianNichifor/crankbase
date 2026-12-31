@@ -1,62 +1,14 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-import "base:mem"
 import "core:dir"
 import "core:file_lock"
-import "core:fs"
 import "core:host"
 import "core:io"
 import "core:path"
-import frame.{decode, hash_bytes}
+import frame.{decode}
 import index.{Change, empty, apply}
-import manifest.{Head, encode_head}
+import manifest.{Head}
+import publication.{WriteError, initialize, append_group}
 import store.{LOG_BYTES, StoreError, read_head, recover}
-
-error WriteError {
-    include StoreError,
-    include mem.Error,
-    include io.Error,
-    BatchConflict,
-    MissingHead,
-    TooLong,
-}
-
-fn publish(folder: ref host.DirectoryAccess, head: Head) -> WriteError!void {
-    mut bytes = [48]u8 { repeat 0 }
-    try encode_head(head, mut bytes)
-    mut heap = system_allocator()
-    let name = try path.parse(mut heap, "ROW.MANIFEST")
-    try dir.replace_file(ref folder, ref name, bytes)
-    try dir.sync(ref folder)
-}
-
-// Make the empty generation durable before the first append. Never
-// reconstruct a missing manifest by guessing which frames committed.
-fn initialize(folder: ref host.DirectoryAccess) -> WriteError!Head {
-    try extend(ref folder, 0, "")
-    try dir.sync(ref folder)
-    let head = Head { end: 0, sequence: 0, log_hash: 14695981039346656037 }
-    try publish(ref folder, head)
-    return head
-}
-
-fn extend(folder: ref host.DirectoryAccess, end: usize, data: []u8) -> WriteError!void {
-    mut heap = system_allocator()
-    let name = try path.parse(mut heap, "ROW.WAL")
-    mut file = try dir.append(ref folder, ref name)
-    let prepared = prepare_log(mut file, end, data)
-    let closed = fs.close(move file)
-    try prepared
-    try closed
-}
-
-fn prepare_log(file: mut host.FileAccess, end: usize, data: []u8) -> WriteError!void {
-    let size = try fs.size(ref file)
-    if data.len == 0 and size != 0 { fail WriteError.MissingHead }
-    if size < end as u64 { fail WriteError.BadCommittedRange }
-    if size > end as u64 { try fs.resize(mut file, end as u64) }
-    if data.len != 0 { try fs.write(mut file, data) }
-    try fs.sync(mut file)
-}
 
 fn commit(folder: ref host.DirectoryAccess, data: []u8) -> WriteError!u64 {
     let blank = Change { key: 0, value: 0, deleted: false }
@@ -85,13 +37,8 @@ fn append_to(folder: ref host.DirectoryAccess, head: Head, data: []u8, changes: 
     if prior.matched { return state.sequence }
     if batch <= prior.last or sequence != state.sequence + 1 { fail WriteError.BatchConflict }
     try apply(mut state, changes)
-    if data.len > bytes.len - head.end { fail WriteError.BadCommittedRange }
-    for i in 0..data.len { bytes[head.end + i] = data[i] }
-    let end = head.end + data.len
-    let next = Head { end: end, sequence: sequence, log_hash: hash_bytes(bytes[0..end]) }
-    try extend(ref folder, head.end, data)
-    try publish(ref folder, next)
-    return sequence
+    let next = try append_group(ref folder, head, data, sequence)
+    return next.sequence
 }
 
 fn run(folder: ref host.DirectoryAccess, input: ref host.Stream) -> WriteError!u64 {

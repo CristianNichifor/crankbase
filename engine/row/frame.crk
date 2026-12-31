@@ -33,7 +33,11 @@ fn frame_bytes(count: usize) -> usize {
 }
 
 pub fn hash_bytes(data: []u8) -> u64 {
-    mut hash = HASH_SEED
+    return hash_from(HASH_SEED, data)
+}
+
+pub fn hash_from(seed: u64, data: []u8) -> u64 {
+    mut hash = seed
     for byte in data {
         hash = int.wrapping_mul(hash ^ byte as u64, HASH_PRIME)
     }
@@ -174,4 +178,14 @@ test "validate encode shape and duplicate or invalid delete before writing" {
     let valid = [1]Change { Change { key: 8, value: 5, deleted: false } }
     assert(encode_error(1, 1, valid, mut dest[0..79], FrameError.ShortDestination))
     for byte in dest { assert_equal(byte, 0xCC) }
+}
+
+test "extending the log hash is independent of group boundaries" {
+    let bytes = [8]u8 { 1, 0, 0xff, 4, 17, 0, 3, 5 }
+    let expected = hash_bytes(bytes)
+    for i in 0..bytes.len {
+        let prefix = hash_bytes(bytes[0..i])
+        assert_equal(hash_from(prefix, bytes[i..]), expected)
+    }
+    assert_equal(hash_from(expected, ""), expected)
 }

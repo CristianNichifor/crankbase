@@ -316,6 +316,14 @@ def main():
                 for name in ("appends.json", "mvp.json", "row-store/recovery.txt", "loader/recovery.txt"):
                     require((args.directory / name).is_file(), f"missing {name}")
         markdown = render(evidence, latency)
+        session_path = args.directory / "row-store" / "session.json"
+        if session_path.exists():
+            if __package__:
+                from .session_summary import render as render_session
+            else:
+                from session_summary import render as render_session
+            require(latency is not None, "missing fresh writer control")
+            markdown += "\n" + render_session(load_json(session_path), latency)
         mvp_path = args.directory / "mvp.json"
         if mvp_path.exists():
             markdown += "\n" + render_snapshot(load_json(mvp_path), evidence)

@@ -173,7 +173,7 @@ jobs:
         if: env.PROFILE == 'chunk'
         run: |
           out="$RUNNER_TEMP/row-store"
-          for entry in writer reader; do
+          for entry in writer reader session; do
             for limit in 1MiB 16KiB; do
               ../crank-lang/crank build "engine/row/$entry.crk" --target native --release \
                 --memory-limit "$limit" -o "$out/$entry-$limit"
@@ -182,7 +182,12 @@ jobs:
           writer="$out/writer-1MiB/program"
           reader="$out/reader-1MiB/program"
           python3 benchmarks/test_row_store.py "$writer" "$reader"
-          python3 benchmarks/test_row_oom.py "$writer" "$out/writer-16KiB/program" "$reader" "$out/reader-16KiB/program"
+          python3 benchmarks/test_row_oom.py "$writer" "$out/writer-16KiB/program" "$reader" "$out/reader-16KiB/program" \
+            --limited-session "$out/session-16KiB/program"
+          python3 benchmarks/test_row_session.py "$out/session-1MiB/program" "$writer" "$reader"
+          clang -std=gnu11 -O1 "$out/session-1MiB/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/session-faults"
+          python3 benchmarks/test_session_crashes.py "$out/session-faults" "$reader" | tee "$out/session-recovery.txt"
           clang -std=gnu11 -O1 "$out/writer-1MiB/module.c" benchmarks/faults.c \
             -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
           python3 benchmarks/test_row_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
@@ -192,6 +197,10 @@ jobs:
         if: env.PROFILE == 'chunk'
         run: |
           python3 benchmarks/row.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile sample > "$RUNNER_TEMP/row-store/latency.json"
+      - name: Row · verify persistent group commits and measure acknowledgements
+        if: env.PROFILE == 'chunk'
+        run: |
+          python3 benchmarks/session.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile sample > "$RUNNER_TEMP/row-store/session.json"
       - name: Build freestanding exports and record object sizes
         run: |
           for entry in freestanding pack rle tail dictionary bitpack; do
@@ -340,6 +349,8 @@ jobs:
             ${{ runner.temp }}/row-store/recovery.txt
             ${{ runner.temp }}/row-store/schedule.json
             ${{ runner.temp }}/row-store/latency.json
+            ${{ runner.temp }}/row-store/session.json
+            ${{ runner.temp }}/row-store/session-recovery.txt
             ${{ runner.temp }}/vector/host.txt
             ${{ runner.temp }}/vector/disassembly.txt
             ${{ runner.temp }}/vector/samples.csv
