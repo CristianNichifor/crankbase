@@ -90,6 +90,8 @@ class ColumnSessionRecovery(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session", type=Path)
     parser.add_argument("selective", type=Path)
@@ -98,4 +100,4 @@ if __name__ == "__main__":
     session = args.session.resolve()
     ingest.selective = args.selective.resolve()
     ingest.reader = args.reader.resolve()
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

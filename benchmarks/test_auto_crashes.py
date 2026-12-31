@@ -139,9 +139,11 @@ class AutomaticCrashRecovery(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("automatic", type=Path)
     parser.add_argument("reader", type=Path)
     args = parser.parse_args()
     automatic, row_reader = (path.resolve() for path in (args.automatic, args.reader))
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

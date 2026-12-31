@@ -184,13 +184,11 @@ jobs:
         env:
           APPENDS: ${{ github.event_name == 'workflow_dispatch' && inputs.append_matrix && 'matrix' || 'smoke' }}
         run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
-      - name: Validate benchmark receipts and publish the run summary
-        run: python3 benchmarks/summary.py --ci "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure warm TCP projections and durable Row replies
         if: env.PROFILE == 'chunk'
         run: |
           python3 benchmarks/resident.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \
-            --receipt "$RUNNER_TEMP/resident.json" >> "$GITHUB_STEP_SUMMARY"
+            --receipt "$RUNNER_TEMP/resident.json" > /dev/null
       - name: Check out the isolated SIMD trial compiler
         if: inputs.kernel_trials
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -202,7 +200,7 @@ jobs:
       - name: Compare checked scalar and four-lane generated scans
         if: inputs.kernel_trials
         run: |
-          python3 benchmarks/trials.py ../crank-lang ../crank-trial "$RUNNER_TEMP/trials" >> "$GITHUB_STEP_SUMMARY"
+          python3 benchmarks/trials.py ../crank-lang ../crank-trial "$RUNNER_TEMP/trials" > /dev/null
       - name: Compare one-CPU persisted reads with DuckDB and ClickHouse
         if: inputs.databases
         run: |
@@ -210,21 +208,44 @@ jobs:
           bash benchmarks/database_tools.sh "$tools"
           python3 benchmarks/databases.py --compiler ../crank-lang --profile chunk \
             --duckdb "$tools/duckdb" --clickhouse "$tools/clickhouse" \
-            --receipt "$RUNNER_TEMP/databases.json" >> "$GITHUB_STEP_SUMMARY"
-      - name: Report interrupted benchmark
-        if: failure()
-        run: |
-          echo "## Benchmark incomplete" >> "$GITHUB_STEP_SUMMARY"
-          echo "Check the failed step in the Linux job. Only completed measurement groups may have results." >> "$GITHUB_STEP_SUMMARY"
+            --receipt "$RUNNER_TEMP/databases.json" > /dev/null
+      - name: Verify and seal benchmark evidence
+        if: success()
+        env:
+          DATABASES: ${{ inputs.databases == true }}
+          KERNEL_TRIALS: ${{ inputs.kernel_trials == true }}
+          APPEND_MATRIX: ${{ inputs.append_matrix == true }}
+        run: python3 benchmarks/proof.py seal "$RUNNER_TEMP" --kind benchmark >> "$GITHUB_STEP_SUMMARY"
       - name: Archive benchmark receipts
+        id: archive
+        if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: crankbase-linux-${{ env.PROFILE }}-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence.json
-            ${{ runner.temp }}/trials/
+            ${{ runner.temp }}/proof.json
+            ${{ runner.temp }}/trials/trials.json
+            ${{ runner.temp }}/trials/baseline/reference-main.asm
+            ${{ runner.temp }}/trials/baseline/reference-timed.asm
+            ${{ runner.temp }}/trials/baseline/mask-main.asm
+            ${{ runner.temp }}/trials/baseline/mask-timed.asm
+            ${{ runner.temp }}/trials/baseline/wrapping-main.asm
+            ${{ runner.temp }}/trials/baseline/wrapping-timed.asm
+            ${{ runner.temp }}/trials/candidate/reference-main.asm
+            ${{ runner.temp }}/trials/candidate/reference-timed.asm
+            ${{ runner.temp }}/trials/candidate/mask-main.asm
+            ${{ runner.temp }}/trials/candidate/mask-timed.asm
+            ${{ runner.temp }}/trials/candidate/wrapping-main.asm
+            ${{ runner.temp }}/trials/candidate/wrapping-timed.asm
+            ${{ runner.temp }}/trials/candidate/wide-main.asm
+            ${{ runner.temp }}/trials/candidate/wide-timed.asm
+            ${{ runner.temp }}/trials/candidate/wrapping-wide-main.asm
+            ${{ runner.temp }}/trials/candidate/wrapping-wide-timed.asm
+            ${{ runner.temp }}/peers-asm/engine.asm
+            ${{ runner.temp }}/peers-asm/c.asm
+            ${{ runner.temp }}/peers-asm/rust.asm
             ${{ runner.temp }}/databases.json
-            ${{ runner.temp }}/peers-asm/
             ${{ runner.temp }}/mvp.json
             ${{ runner.temp }}/appends.json
             ${{ runner.temp }}/ingest.json
@@ -235,6 +256,25 @@ jobs:
             ${{ runner.temp }}/row-store/session.json
           if-no-files-found: error
           retention-days: 14
+      - name: Link archived evidence and show its SHA-256 digest
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          URL: ${{ steps.archive.outputs.artifact-url }}
+          DIGEST: ${{ steps.archive.outputs.artifact-digest }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## Archived evidence"
+            if [[ "$JOB_STATUS" != success ]]; then
+              echo "**Incomplete run. Any files below may be partial.**"
+            fi
+            if [[ -n "$URL" && -n "$DIGEST" ]]; then
+              printf '[Download archive](%s) · SHA-256 `%s`\n' "$URL" "$DIGEST"
+            else
+              echo "The archive link or digest is unavailable."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   platforms:
     if: inputs.platforms || inputs.profile == 'macos-intel'

@@ -66,12 +66,45 @@ matched machines, compiler revisions and data. A change in the timing
 on a shared runner alone does not fail CI. The RSS threshold is reported
 separately from the one-page heap control.
 
-To validate and regenerate the summary after downloading and extracting
-one Linux artifact, run `python3 benchmarks/summary.py DIRECTORY` on
-the directory containing `evidence.json`. The two scale profiles omit
-peer rounds and persisted Row measurements. The optional append matrix
-requires the chunk profile. Artifacts expire after 14 days.
+## Verify a Linux run
 
+Use the exact commit and attempt shown in Actions. Check the latest attempt
+and the final job conclusion first. A failed, cancelled or queued run supplies
+no passing evidence. A failed job may upload partial files for diagnosis.
+Compare the downloaded ZIP's SHA-256 with the digest in the job summary
+before extracting it to an empty directory. Keep the two jobs separate.
+Artifacts expire after 14 days.
+
+From a checkout of the measured engine revision, run the verifier for each
+extracted artifact. Supply the actual run ID and attempt for that job.
+
+```bash
+python3 benchmarks/proof.py verify DIRECTORY --run-id RUN_ID --attempt ATTEMPT \
+  --engine "$(git rev-parse HEAD)" --compiler "$(cat tools/crank-revision)" --profile chunk
+```
+
+For upstream runs use the resolved compiler SHA from the job. The generated
+profiles use `full` or `scale-sim`. They cover generated CPU work alone.
+The optional database comparison, kernel trials and append matrix require
+`chunk`. Check the selected options in `proof.json` against the dispatch.
+The file inventory detects missing, added or changed receipts. It is unsigned.
+A matching inventory alone cannot authenticate its producer or establish
+that a recorded binary ran. Older benchmark artifacts can still be inspected
+with `python3 benchmarks/summary.py DIRECTORY` under their original contract.
+
+| Record | What it establishes |
+| --- | --- |
+| `units.json` | Python discovery records method IDs and skip reasons. A skipped method contributes no pass at this stage. |
+| `native.jsonl` | Each deferred ID must subsequently pass against a native build. Both vector builds run. Repeated methods count once. |
+| `checks.json` | Required Linux step outcomes and fault totals checked against the event sequences. Fault cases, Python methods and job steps are different units. |
+| `proof.json` | Selected profile and options, revisions, run attempt, byte sizes and SHA-256 for the expected files. |
+| `resident.json` | Observed reply hashes for each projection path including warm-up. Row writes use pipes. A four-request send measures time to its final durable reply. Hybrid appends include process startup. |
+
+When comparing latency, first hold the checksum implementation fixed.
+The loopback control changes process lifetime, metadata handling, transport
+and encoding together. It cannot isolate process startup. With 36 samples
+the nearest-rank p99 is the slowest sample. Neither the Row pipe nor the
+fresh Hybrid process measures wide inserts over a network.
 
 ## Scorecard and regression baseline
 

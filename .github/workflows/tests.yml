@@ -105,6 +105,7 @@ jobs:
       - name: Check formatting, types and backend agreement
         id: backends
         run: |
+          echo "NATIVE_RESULTS=$RUNNER_TEMP/native.jsonl" >> "$GITHUB_ENV"
           clang --version
           wasm-ld --version
           for file in engine/column/*.crk; do
@@ -114,7 +115,7 @@ jobs:
               ../crank-lang/crank test "$file" --backend all --steps 50000000
             fi
           done
-          python3 -m unittest discover -s benchmarks
+          python3 benchmarks/unit_report.py "$RUNNER_TEMP/units.json" >> "$GITHUB_STEP_SUMMARY"
           python3 tools/check_zone_borrows.py ../crank-lang/crank
       - name: Replay bounded Row batches and check historical reads
         id: row
@@ -322,13 +323,22 @@ jobs:
         if: always()
         env:
           STEPS_JSON: ${{ toJSON(steps) }}
-        run: python3 benchmarks/check_summary.py "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
+        run: python3 benchmarks/check_summary.py "$RUNNER_TEMP" --ci --receipt "$RUNNER_TEMP/checks.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify and seal engine test evidence
+        if: success()
+        run: python3 benchmarks/proof.py seal "$RUNNER_TEMP" --kind tests >> "$GITHUB_STEP_SUMMARY"
       - name: Archive test evidence
+        id: archive
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: engine-checks-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
           path: |
+            ${{ runner.temp }}/native.jsonl
+            ${{ runner.temp }}/units.json
+            ${{ runner.temp }}/checks.json
+            ${{ runner.temp }}/proof.json
+            ${{ runner.temp }}/tail/conversions.csv
             ${{ runner.temp }}/loader/column-session.txt
             ${{ runner.temp }}/row-store/automatic.txt
             ${{ runner.temp }}/hybrid/recovery.txt
@@ -352,6 +362,25 @@ jobs:
             ${{ runner.temp }}/mvp.json
           if-no-files-found: warn
           retention-days: 14
+      - name: Link archived evidence and show its SHA-256 digest
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          URL: ${{ steps.archive.outputs.artifact-url }}
+          DIGEST: ${{ steps.archive.outputs.artifact-digest }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## Archived evidence"
+            if [[ "$JOB_STATUS" != success ]]; then
+              echo "**Incomplete run. Any files below may be partial.**"
+            fi
+            if [[ -n "$URL" && -n "$DIGEST" ]]; then
+              printf '[Download archive](%s) · SHA-256 `%s`\n' "$URL" "$DIGEST"
+            else
+              echo "The archive link or digest is unavailable."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   compatibility:
     if: github.event_name == 'schedule'

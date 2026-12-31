@@ -132,10 +132,12 @@ class IndexedLoader(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("loader", "selective", "reader", "indexer"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
     loader, selective, reader, indexer = (p.resolve() for p in
                                           (args.loader, args.selective, args.reader, args.indexer))
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

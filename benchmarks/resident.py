@@ -21,7 +21,9 @@ from row import workload
 from session import read_u64, stop_session, verify_store
 from test_row import word
 from trials import replace_once
+from writers import FRAMES, groups, row_store, validate_context
 
+BINARIES = ("server", "loader", "selective", "automatic", "hybrid", "control")
 REPEATS = 36
 REQUEST = struct.pack("<H", COLUMNS - 1)
 
@@ -95,15 +97,18 @@ def projections(work, compiler, bins, profile):
     answer = projected(PROFILES[profile] + 1, COLUMNS - 1)
     binary = struct.pack("<6Q", *map(int, answer.splitlines()))
 
+    observed = {name: hashlib.sha256() for name in ("cli", "control", "tcp")}
+
     def fresh():
         start = perf_counter_ns()
         output = subprocess.check_output([bins["selective"]], cwd=folder, input=REQUEST, timeout=15)
         elapsed = perf_counter_ns() - start
         if output != answer:
             raise ValueError("fresh projection differs from oracle")
+        observed["cli"].update(output)
         return elapsed
 
-    def query(peer):
+    def query(peer, path):
         start = perf_counter_ns()
         peer.sendall(REQUEST)
         output = bytearray()
@@ -115,26 +120,28 @@ def projections(work, compiler, bins, profile):
         elapsed = perf_counter_ns() - start
         if output != binary:
             raise ValueError("server projection differs from oracle")
+        observed[path].update(output)
         return elapsed
 
     data = {"answer": answer.decode(), "cli_ns": [], "control_ns": [], "tcp_ns": []}
     with serve(compiler, bins["server"], work) as (peer, start):
-        query(peer)
+        query(peer, "tcp")
         data["start_to_first_ns"] = perf_counter_ns() - start
         with serve(compiler, bins["control"], work) as (control, first):
-            query(control)
+            query(control, "control")
             data["control_start_ns"] = perf_counter_ns() - first
             data["first_cli_ns"] = fresh()
-            calls = {"cli_ns": fresh, "control_ns": lambda: query(control), "tcp_ns": lambda: query(peer)}
+            calls = {"cli_ns": fresh, "control_ns": lambda: query(control, "control"), "tcp_ns": lambda: query(peer, "tcp")}
             for _ in range(REPEATS // 6):
                 for order in itertools.permutations(calls):
                     for key in order:
                         data[key].append(calls[key]())
+    data["answer_sha256"] = {name: digest.hexdigest() for name, digest in observed.items()}
     return data
 
 
 def write_trial(work, writer, size):
-    frames = [data for _, data in workload(128)]
+    frames = [data for _, data in workload(FRAMES)]
     folder = work / f"row-{size}"
     folder.mkdir()
     times = []
@@ -156,7 +163,7 @@ def write_trial(work, writer, size):
         finally:
             if proc.poll() is None:
                 proc.kill()
-    return {"size": size, "ack_ns": times, "replies": replies, "store": verify_store(folder, frames, 128)}
+    return {"size": size, "ack_ns": times, "replies": replies, "store": verify_store(folder, frames, FRAMES)}
 
 
 def wide_trial(work, writer):
@@ -184,40 +191,67 @@ def stats(samples):
     return [ordered[(len(samples) * p - 1) // 100] / 1e6 for p in (50, 95, 99)]
 
 
-def render(data):
-    from writers import groups
+def render(data, *, require_hashes=False):
+    validate_context(data, BINARIES)
+    if type(data.get("cpu")) is not int or data["cpu"] < 0:
+        raise ValueError("invalid CPU affinity")
     reads = data["projections"]
-    if reads["answer"].encode() != projected(PROFILES[data["profile"]] + 1, COLUMNS - 1):
+    expected = projected(PROFILES[data["profile"]] + 1, COLUMNS - 1)
+    if reads["answer"] != expected.decode():
         raise ValueError("bad projection receipt")
+    if require_hashes or "answer_sha256" in reads:
+        binary = struct.pack("<6Q", *map(int, expected.splitlines()))
+        replies = {"cli": expected, "control": binary, "tcp": binary}
+        # Include the first response as well as all balanced rounds.
+        hashes = {k: hashlib.sha256(v * (REPEATS + 1)).hexdigest() for k, v in replies.items()}
+        if reads.get("answer_sha256") != hashes:
+            raise ValueError("observed projection replies differ from the oracle")
+    first = ("start_to_first_ns", "control_start_ns", "first_cli_ns")
+    if any(type(reads.get(k)) is not int or reads[k] <= 0 for k in first):
+        raise ValueError("invalid first projection timing")
     lines = ["## Resident latency", "",
              "| Path | Samples | p50 ms | p95 ms | p99 ms |", "| --- | ---: | ---: | ---: | ---: |"]
 
-    def add(name, values, n):
-        if len(values) != n:
+    def add(name, values, n, warmup=0):
+        if not isinstance(values, list) or len(values) != n + warmup:
             raise ValueError("missing samples")
-        values_ms = " | ".join(f"{v:.3f}" for v in stats(values))
+        if warmup and (type(values[0]) is not int or values[0] <= 0):
+            raise ValueError("invalid first acknowledgement")
+        values_ms = " | ".join(f"{v:.3f}" for v in stats(values[warmup:]))
         lines.append(f"| {name} | {n} | {values_ms} |")
 
     add("Fresh selective process", reads["cli_ns"], REPEATS)
     add("Loopback · same CRC as CLI", reads["control_ns"], REPEATS)
     add("Loopback · eight-byte CRC", reads["tcp_ns"], REPEATS)
     single, pipeline = data["writes"]
-    if single["store"] != pipeline["store"]:
-        raise ValueError("Row stores differ")
+    store = row_store(frame for _, frame in workload(FRAMES))
     for size, trial in ((1, single), (4, pipeline)):
-        if len(trial["replies"]) != 128 or trial["size"] != size or any(trial["replies"][i-1] != i for i in range(size, 129, size)):
-            raise ValueError("incorrect durable sequence")
-        count = groups(trial["replies"], size)
-        add(f"Row pipe · {size} per send · {count} commits", trial["ack_ns"][1:], 128 // size - 1)
-    if data["wide"]["wal_bytes"] != (REPEATS + 1) * (20 + COLUMNS * 8):
+        actual = trial["store"]
+        if (actual != store or type(actual["wal_bytes"]) is not int or type(actual["manifest_bytes"]) is not int):
+            raise ValueError("Row WAL or manifest differs from the workload")
+        if type(trial["size"]) is not int or trial["size"] != size:
+            raise ValueError("incorrect pipe send size")
+        replies = trial["replies"]
+        count = groups(replies, size)
+        # Each send waits for all its replies before submitting the next frame.
+        if any(replies[i-1] != i for i in range(size, FRAMES + 1, size)):
+            raise ValueError("acknowledgement crossed a send boundary")
+        add(f"Row pipe · {size} per send · {count} commits", trial["ack_ns"], FRAMES // size - 1, warmup=1)
+    if (type(data["wide"]["wal_bytes"]) is not int or
+            data["wide"]["wal_bytes"] != (REPEATS + 1) * (20 + COLUMNS * 8)):
         raise ValueError("Hybrid WAL length differs from the submitted rows")
-    add("Hybrid · one wide row per process", data["wide"]["ack_ns"][1:], REPEATS)
-    lines += ["", f"Server launch through first answer took {reads['start_to_first_ns']/1e6:.3f} ms. "
+    add("Hybrid · one wide row per process", data["wide"]["ack_ns"], REPEATS, warmup=1)
+    lines += ["", f"First answers including startup took {reads['first_cli_ns']/1e6:.3f} ms for the CLI, "
+              f"{reads['control_start_ns']/1e6:.3f} ms for loopback with the CLI CRC and "
+              f"{reads['start_to_first_ns']/1e6:.3f} ms for loopback with the eight-byte CRC. "
               "Steady reads balance all six orders on the same files after one warm-up per path. "
-              "The difference includes process, metadata, transport and output encoding costs.", "",
-              "Row samples time a send through its last durable reply after one initial send. "
-              "Each frame writes one key/value pair. Four requests share a send. These timings exclude "
-              "client batching. Hybrid includes startup, revalidation, sync and exit per 1,500-column row after one initial append. No writes use TCP. With 31 or 36 samples p99 is the maximum.", ""]
+              "Both loopback paths reuse a connection. Comparing the CLI with the same-CRC server "
+              "includes process, metadata, transport and output encoding costs.", "",
+              "Row latency covers one pipe send through its last durable reply, excluding client batching. "
+              "Each send carries one or four single-key frames. Commit counts include the first send. "
+              "Hybrid includes startup, revalidation, sync and exit per 1,500-column row. "
+              "Write percentiles exclude the first send or append. No writes use TCP. "
+              "With 31 or 36 samples p99 is the maximum. These short trials do not measure sustained load.", ""]
     return "\n".join(lines)
 
 
@@ -228,8 +262,7 @@ if __name__ == "__main__":
     parser.add_argument("--profile", choices=PROFILES, default="smoke")
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
-    binaries = {name: args.bin_dir.resolve() / name / "program" for name in
-                ("server", "loader", "selective", "automatic", "hybrid")}
+    binaries = {name: args.bin_dir.resolve() / name / "program" for name in BINARIES if name != "control"}
     cpu = min(os.sched_getaffinity(0))
     os.sched_setaffinity(0, {cpu})
     with tempfile.TemporaryDirectory() as tmp:
@@ -241,6 +274,6 @@ if __name__ == "__main__":
                   "projections": projections(base, args.compiler, binaries, args.profile),
                   "wide": wide_trial(base, binaries["hybrid"]),
                   "writes": [write_trial(base, binaries["automatic"], n) for n in (1, 4)]}
-    report = render(result)
+    report = render(result, require_hashes=True)
     args.receipt.write_text(json.dumps(result, indent=2) + "\n")
     print(report)

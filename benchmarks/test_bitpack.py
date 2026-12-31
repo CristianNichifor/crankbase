@@ -137,10 +137,12 @@ class NativeBitpack(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     native = binding("bitpack", parser.parse_args().directory)
-    tests = unittest.main(argv=[__file__], exit=False)
+    tests = native_main(argv=[__file__], exit=False)
     if not tests.result.wasSuccessful():
         raise SystemExit(1)
     print(json.dumps(sizes(), indent=2))

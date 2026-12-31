@@ -45,17 +45,11 @@ def width_fixture(scan):
 
 
 def writer_fixture(scan):
-    def row(size):
-        return {"elapsed_ns": 10, "sha256": {"ROW.WAL": "a" * 64, "ROW.MANIFEST": "b" * 64},
-                "sequences": [((i // size) + 1) * size for i in range(128)]}
-
-    return {"engine": scan["builds"]["engine"], "compiler": scan["compiler"],
-            "column": {"column": {"file_bytes_read": 3072688, "elapsed_ns": 100},
-                       "loader": {"file_bytes_read": 30721408, "elapsed_ns": 200}},
-            "row": {"session": row(1), "automatic": row(16)},
-            "hybrid": [{"rows": n, "wal_bytes": n * 12000 + i * 20,
-                        "manifest_bytes": 64, "elapsed_ns": 1}
-                       for i, n in enumerate((1, 17, 255, 256), 1)]}
+    data = summary.load_json(ARCHIVE / "writers-6420e45.json")
+    data["engine"]["commit"] = scan["builds"]["engine"]["commit"]
+    data["compiler"]["commit"] = scan["compiler"]["commit"]
+    data["row"]["automatic"]["sequences"] = [((i // 16) + 1) * 16 for i in range(128)]
+    return data
 
 
 class OverviewTests(unittest.TestCase):

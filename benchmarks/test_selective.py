@@ -228,6 +228,8 @@ class SelectiveIndex(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("indexer", type=Path)
     parser.add_argument("selective", type=Path)
@@ -235,4 +237,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     indexer, selective, strict_reader = (path.resolve() for path in
                                          (args.indexer, args.selective, args.reader))
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

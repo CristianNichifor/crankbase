@@ -5,14 +5,15 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 
 if __package__:
-    from .column import PAGE_BYTES, PROFILES
-    from .oracle import COLUMNS, VALID_ROWS, expected
+    from .column import FLAGS, PAGE_BYTES, PROFILES
+    from .oracle import COLUMNS, INVALID_INPUTS, VALID_ROWS, expected
 else:
-    from column import PAGE_BYTES, PROFILES
-    from oracle import COLUMNS, VALID_ROWS, expected
+    from column import FLAGS, PAGE_BYTES, PROFILES
+    from oracle import COLUMNS, INVALID_INPUTS, VALID_ROWS, expected
 
 PEER_NAMES = {"engine", "c", "rust"}
 
@@ -161,6 +162,59 @@ def validate_evidence(data):
     }
 
 
+def sha256(value, label):
+    require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value),
+            f"invalid SHA-256 for {label}")
+
+
+def validate_current(data, engine, compiler, peers):
+    """Check current hosted receipts against resolved checkout SHAs before publication."""
+    def checkout(source, revision, label):
+        require(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision)
+                and isinstance(source, dict) and source.get("commit") == revision
+                and source.get("dirty") is False, f"{label} checkout is dirty or mismatched")
+
+    # Reuse the archived report's oracle, timing and peer-order checks.
+    render(data)
+    build = data["builds"]["engine"]
+    checkout(build, engine, "engine")
+    checkout(data["compiler"], compiler, "compiler")
+    require(data["flags"] == FLAGS, "unexpected engine flags")
+    require(integer(data.get("invalid_cases"), "invalid_cases") == len(INVALID_INPUTS),
+            "incomplete invalid input checks")
+    integer(build.get("bytes"), "engine bytes", 1)
+    sha256(build.get("sha256"), "engine")
+    sha256(data["heap_control"].get("sha256"), "heap control")
+    require(build["sha256"] != data["heap_control"]["sha256"], "heap control reused engine binary")
+    timing = data.get("timing")
+    require(isinstance(timing, dict), "missing instrumented scan")
+    checkout(timing.get("engine"), engine, "timed engine")
+    checkout(timing.get("compiler"), compiler, "timed compiler")
+    sha256(timing.get("binary_sha256"), "timed engine")
+    integer(timing.get("binary_bytes"), "timed engine bytes", 1)
+    integer(timing.get("build_ns"), "timed build_ns", 1)
+
+    if peers is None:
+        require("peers" not in data, "unexpected peer measurements")
+        return
+    comparison = data.get("peers")
+    require(isinstance(comparison, dict) and len(comparison["rounds"]) == 6,
+            "missing balanced peers")
+    checkout(comparison.get("source"), peers, "peers")
+    flags = {"c": ["-std=c11", "-O3", "-Wall", "-Wextra"],
+             "rust": ["--edition=2021", "-C", "opt-level=3", "-C", "overflow-checks=yes"]}
+    builds = comparison.get("builds")
+    require(isinstance(builds, dict) and set(builds) == set(flags), "missing peer builds")
+    for name, options in flags.items():
+        peer = builds[name]
+        require(isinstance(peer, dict) and peer.get("flags") == options, f"unexpected {name} flags")
+        require(isinstance(peer.get("compiler"), str) and peer["compiler"].strip(),
+                f"missing {name} compiler")
+        integer(peer.get("bytes"), f"{name} bytes", 1)
+        sha256(peer.get("sha256"), name)
+        sha256(peer.get("source_sha256"), f"{name} source")
+
+
 def validate_latency(data):
     require(isinstance(data, dict), "row latency evidence must be a JSON object")
     percentiles = data.get("nearest_rank_percentiles_ns")
@@ -251,15 +305,62 @@ def render_snapshot(data, evidence):
     require(data["engine"]["commit"] == evidence["builds"]["engine"]["commit"] and
             data["compiler"]["commit"] == evidence["compiler"]["commit"] and
             data["profile"] == evidence["profile"], "snapshot and scan revisions or profiles differ")
-    batches = data["dataset"]["batch_rows"]
-    rows = sum(batches)
+    if __package__:
+        from .mvp import PROFILES as initial_rows, projected
+    else:
+        from mvp import PROFILES as initial_rows, projected
+
+    dataset = data["dataset"]
+    rows = evidence["rows"]
     width = COLUMNS * 8
-    require(rows == evidence["rows"] and data["dataset"]["columns"] == COLUMNS and
-            data["dataset"]["logical_bytes"] == rows * width, "snapshot shape differs from scan")
-    snapshots = data["snapshots"]
+    batches = [rows - 1, 1]
+    require(initial_rows.get(data["profile"]) == batches[0] and dataset.get("batch_rows") == batches
+            and dataset.get("batch_ids") == [1, 2] and dataset.get("columns") == COLUMNS
+            and dataset.get("logical_bytes") == rows * width and data.get("input_bytes") == rows * width + 40,
+            "snapshot shape differs from scan")
+    snapshots = data.get("snapshots")
+    require(isinstance(snapshots, dict) and set(snapshots) == {"load", "append", "retry"},
+            "missing snapshot records")
     require(snapshots["append"] == snapshots["retry"], "retry changed snapshot")
+    files = {}
+    for generation, stage in enumerate(("load", "append"), 1):
+        files["MANIFEST"] = 72 + 32 * generation
+        files[f"s{generation:016x}"] = 80 + ((batches[generation - 1] + 255) // 256) * PAGE_BYTES
+        record = snapshots[stage]
+        require(isinstance(record, dict) and record.get("files") == files
+                and record.get("snapshot_bytes") == sum(files.values())
+                and integer(record.get("generation"), "generation") == generation,
+                f"incorrect {stage} snapshot layout")
+        sha256(record.get("manifest_sha256"), f"{stage} manifest")
+    require(snapshots["load"]["manifest_sha256"] != snapshots["append"]["manifest_sha256"],
+            "append did not change manifest")
+
+    pinned = data.get("pinned_reader")
+    require(isinstance(pinned, dict) and pinned.get("generation") == 1
+            and pinned.get("verified_rows_after_append") == batches[0]
+            and pinned.get("stdout") == expected(batches[0]).decode(), "incorrect pinned reader result")
+
+    # Preserve the order as well as the results. A retry scan must follow the actual retry.
+    answers = {"generate": ""}
+    columns = (0, 1, COLUMNS - 1)
+    for operation, reply, phase, count in (("load", "1\n", "reopen", batches[0]),
+                                           ("append_discard_ack", None, "before_retry", rows),
+                                           ("retry_append", "2\n", "after_retry", rows)):
+        answers[operation] = reply
+        answers[f"{phase}_{count}_checksum"] = expected(count).decode()
+        for column in columns:
+            answers[f"{phase}_{count}_projection_{column}"] = projected(count, column).decode()
+    answers["excluded_load"] = "1\n"
+    for column in columns:
+        answers[f"excluded_projection_{column}"] = f"256\n0\n0\n256\n0\n{256 * (COLUMNS - 1)}\n"
+    require([sample.get("stage") for sample in data["samples"]] == list(answers),
+            "missing or misordered snapshot stages")
     samples = {sample["stage"]: sample for sample in data["samples"]}
-    require(len(samples) == len(data["samples"]), "duplicate snapshot stage")
+    for name, sample in samples.items():
+        require("stdout" in sample and sample["stdout"] == answers[name],
+                f"snapshot {name} differs from oracle")
+        integer(sample.get("elapsed_ns"), name, 1)
+        integer(sample.get("peak_rss_kib"), name, 1)
     lines = ["## Persisted Column snapshot", "",
              "Fresh processes include startup and exit. Reads include reopen and verification. "
              "Filesystem cache state is uncontrolled.", "",
@@ -270,10 +371,7 @@ def render_snapshot(data, evidence):
                               ("After append", f"before_retry_{rows}_checksum", rows),
                               ("After retry", f"after_retry_{rows}_checksum", rows)):
         sample = samples[key]
-        if key != "load":
-            require(sample["stdout"] == expected(count).decode(), "snapshot scan differs from oracle")
-        ns = integer(sample["elapsed_ns"], key, 1)
-        rss = integer(sample["peak_rss_kib"], key, 1)
+        ns, rss = sample["elapsed_ns"], sample["peak_rss_kib"]
         lines.append(f"| {label} | {count:,} | {ns / 1e6:.3f} | {count * width / ns:.3f} | {rss:,} |")
     lines.extend(["", "Retry preserved the manifest digest, generation and file lengths. "
                   "Reopened checksums match the independent model.", ""])
@@ -375,7 +473,10 @@ def render_directory(directory, ci=False):
                              "Key and last column after load, no query warm-up, OS cache uncontrolled |")
 
     if (directory / "writers.json").exists():
-        from writers import groups, render as render_writers
+        if __package__:
+            from .writers import groups, render as render_writers
+        else:
+            from writers import groups, render as render_writers
         writers = receipt("writers.json")
         sections.append(("Column sessions, automatic commits and Hybrid storage", render_writers(writers)))
         col = writers["column"]
@@ -426,10 +527,13 @@ def render_directory(directory, ci=False):
     for label, content in sections:
         lines.extend(["", "<details>", f"<summary>{label}</summary>", "", content.strip(), "", "</details>"])
     if (directory / "resident.json").exists():
-        from resident import render as render_resident
+        if __package__:
+            from .resident import render as render_resident
+        else:
+            from resident import render as render_resident
         resident = receipt("resident.json")
         require(resident["profile"] == profile, "resident and scan profiles differ")
-        lines.extend(["", render_resident(resident)])
+        lines.extend(["", render_resident(resident, require_hashes=ci)])
     return "\n".join(lines) + "\n"
 
 

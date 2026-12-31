@@ -105,10 +105,12 @@ class IndexedIngestRecovery(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("loader", type=Path)
     parser.add_argument("selective", type=Path)
     parser.add_argument("reader", type=Path)
     args = parser.parse_args()
     loader, selective, reader = args.loader.resolve(), args.selective.resolve(), args.reader.resolve()
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

@@ -139,9 +139,11 @@ class ColumnServer(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("compiler", "loader", "selective"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
     compiler, loader, selective = (p.resolve() for p in (args.compiler, args.loader, args.selective))
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

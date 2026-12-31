@@ -191,6 +191,8 @@ class HybridTail(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     programs = ("writer", "hotreader", "seal", "loader", "reader")
     for name in programs:
@@ -199,4 +201,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     limited = args.limited.resolve() if args.limited else None
     writer, hotreader, seal, loader, reader = (getattr(args, name).resolve() for name in programs)
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])
