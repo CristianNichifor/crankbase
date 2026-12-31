@@ -1,15 +1,20 @@
 # CrankBase CI
 
-[CrankBase CI](../.github/workflows/column.yml) identifies each run by
-PR number and title, integration branch, scheduled compiler check or
-manual benchmark profile. The run name also distinguishes the pinned
-compiler from upstream Crank. The summary records both exact revisions.
+| Workflow | When it runs | What to look for |
+| --- | --- | --- |
+| [Engine tests](../.github/workflows/tests.yml) | PRs targeting dev and pushes to dev | Failed checks appear first. Completed recovery sweeps report fault counts. Download `engine-checks-*` for traces and codec trials. |
+| [Benchmarks](../.github/workflows/column.yml) | Pushes to dev and manual runs | Compare scan rates, RSS, indexed ingestion and write latency. Expand any measurement for scope and controls. Download `crankbase-linux-*` for raw samples. |
+| [Native platforms](../.github/workflows/native.yml) | Called by scheduled compatibility or manual platform runs | Check OS, architecture, column boundaries and storage behavior. |
+
+Both Linux workflows use [the same compiler pin](../tools/crank-revision).
+A failed benchmark is visible separately from the required PR checks.
+The benchmark workflow retains its existing filename for manual dispatch.
 
 ## What each platform checks
 
 | Platform | When | Coverage |
 | --- | --- | --- |
-| Linux x64 | PR, integration, daily and manual | Required PR jobs `check` and `verify`. The chunk run checks four backends, sanitizers, persisted snapshots, WAL recovery, allocation failures and benchmarks. |
+| Linux x64 | PR, integration, daily and manual | Required PR jobs `check` and `verify`. Engine tests check four backends, sanitizers, persisted snapshots, WAL recovery and allocation failures. |
 | macOS | Daily and manual with `platforms` | Native Column scan, Row replay, file-backed append, exact retry and historical reads after reopening. |
 | Windows | Daily and manual with `platforms` | Native Column scan and Row replay. A valid write must fail without an acknowledgement or published files. |
 
@@ -51,9 +56,8 @@ This manual profile still resolves both revisions and checks licenses.
 It skips Linux and Windows, so it cannot produce a benchmark receipt or
 qualify an ARM64 build. The usual daily and PR checks are unchanged.
 
-The daily run resolves both development branches once. A manual run
-uses the pinned compiler unless `upstream=true`. The scheduled trigger
-takes effect when this workflow reaches the default branch.
+The scheduled engine test resolves both development branches once. A manual run
+uses the pinned compiler unless `upstream=true`. GitHub uses the default branch for schedules and the workflow picker. While changes stay on dev, dispatch `column.yml` with `--ref dev` for the split benchmark workflow. The default branch keeps its existing schedule.
 
 Read the run summary for [generated scan throughput](streaming.md),
 peer medians, persisted append costs and [Row latency](row.md#latency-receipt). Keep the raw

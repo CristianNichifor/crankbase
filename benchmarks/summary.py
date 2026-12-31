@@ -299,50 +299,126 @@ def load_json(path):
         raise ValueError(f"cannot read {path}: {error}") from error
 
 
+CHUNK_FILES = ("row-store/latency.json", "row-store/session.json", "mvp.json",
+               "appends.json", "ingest.json", "widths.json")
+
+
+def render_directory(directory, ci=False):
+    evidence = load_json(directory / "evidence.json")
+    profile = evidence["profile"]
+    if ci:
+        require("timing" in evidence, "missing instrumented scan")
+        if profile == "chunk":
+            require("peers" in evidence and len(evidence["peers"]["rounds"]) == 6,
+                    "missing balanced peers")
+            for name in CHUNK_FILES:
+                require((directory / name).is_file(), f"missing {name}")
+
+    engine = evidence["builds"]["engine"]
+    compiler = evidence["compiler"]["commit"]
+
+    def receipt(name):
+        data = load_json(directory / name)
+        # Width runs record the workflow SHAs directly, other tools record revision objects.
+        revisions = (data["engine"], data["compiler"])
+        if name != "widths.json":
+            revisions = tuple(r["commit"] for r in revisions)
+        require(revisions == (engine["commit"], compiler), f"{name} and scan revisions differ")
+        return data
+
+    latency = receipt("row-store/latency.json") if (directory / "row-store/latency.json").exists() else None
+    sections = [("Generated scan, build settings and controls", render(evidence, latency))]
+    lines = [f"## CrankBase benchmark · {profile}", "",
+             f"{evidence['rows']:,} rows × {COLUMNS:,} columns · {evidence['logical_bytes']:,} logical bytes · "
+             "one scan thread · "
+             f"{evidence.get('cpu', evidence.get('machine', 'CPU unknown'))}",
+             "", f"CrankBase `{engine['commit'][:12]}` · Crank `{compiler[:12]}`", "",
+             "Generated scans reuse one page in memory. Rates use logical bytes per second. "
+             "Peak RSS covers the whole process. The heap limit covers Crank allocations.", "",
+             "| Measurement | Result | Scope |", "| --- | ---: | --- |",
+             f"| Generated scan | {engine['effective_gb_s']:.3f} GB/s | "
+             f"{engine['elapsed_ms']:,.3f} ms including startup, generation and output |",
+             f"| Peak RSS | {engine['peak_rss_kib']/1024:.2f} MiB | "
+             f"Generated scan with a heap limit of {evidence['heap_limit_bytes']:,} bytes |"]
+    if "timing" in evidence:
+        timing = evidence["timing"]
+        lines.append(f"| Scan only | {timing['scan_only_gb_s']:.3f} GB/s | "
+                     f"{timing['scan_only_ns']/1e6:,.3f} ms on freshly generated pages in a separate run |")
+
+    if (directory / "mvp.json").exists():
+        mvp = receipt("mvp.json")
+        sections.append(("Durable load, reopen and retry", render_snapshot(mvp, evidence)))
+        scan = next(s for s in mvp["samples"] if s["stage"] == f"after_retry_{evidence['rows']}_checksum")
+        lines.append(f"| Persisted scan | {scan['elapsed_ns']/1e6:,.3f} ms | "
+                     "Fresh process, reopen and full verification after retry |")
+
+    if (directory / "ingest.json").exists():
+        if __package__:
+            from .ingest import render as render_ingest
+        else:
+            from ingest import render as render_ingest
+        ingest = receipt("ingest.json")
+        require(ingest["profile"] == profile, "ingest and scan profiles differ")
+        sections.append(("Indexed snapshot preparation", render_ingest(ingest)))
+        for mode, label in (("integrated", "Index during load"), ("standalone", "Index after load")):
+            runs = [r for r in ingest["runs"] if r["mode"] == mode]
+            duration = statistics.median(r["prepare_ns"] for r in runs)
+            lines.append(f"| {label} | {duration/1e6:,.3f} ms | "
+                         "Two durable batches including index creation, median of two trials |")
+
+            if mode == "integrated":
+                first = statistics.median(r["samples"][-2]["elapsed_ns"] for r in runs)
+                lines.append(f"| First indexed projection | {first/1e6:,.3f} ms | "
+                             "Key and last column after load, no query warm-up, OS cache uncontrolled |")
+
+    if (directory / "widths.json").exists():
+        if __package__:
+            from .widths import render as render_widths
+        else:
+            from widths import render as render_widths
+        widths = receipt("widths.json")
+        sections.append(("Width sweep and projection checks", render_widths(widths)))
+
+    if (directory / "row-store/session.json").exists():
+        if __package__:
+            from .session_summary import render as render_session
+        else:
+            from session_summary import render as render_session
+        require(latency is not None, "missing fresh writer control")
+        session = receipt("row-store/session.json")
+        if ci:
+            require(session["profile"] == "sample", "expected the 128-frame session sample")
+        sections.append(("Persistent writer and group sizes", render_session(session, latency)))
+        warm = session["groups"][0]["warmed_ack_ns"]
+        lines.append(f"| Warm Row write | {warm['p50_ns']/1e6:.3f} ms | "
+                     f"Median durable acknowledgement for one frame across {warm['count']} requests |")
+
+    if (directory / "appends.json").exists():
+        if __package__:
+            from .append_summary import render_appends
+        else:
+            from append_summary import render_appends
+        sections.append(("Append costs and padding", render_appends(receipt("appends.json"))))
+
+    for label, path in (("Column", "loader/recovery.txt"), ("Row", "row-store/recovery.txt")):
+        trace = directory / path
+        if trace.exists():
+            sections.append((f"{label} recovery", render_recovery(label, trace.read_text())))
+
+    lines.extend(["", "Oracle results matched. The one-page allocation succeeded and the control "
+                  "with one byte less failed as expected.", "", "### Measurements and validation"])
+    for label, content in sections:
+        lines.extend(["", "<details>", f"<summary>{label}</summary>", "", content.strip(), "", "</details>"])
+    return "\n".join(lines) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="directory containing evidence.json")
     parser.add_argument("--ci", action="store_true", help="require all current profile receipts")
     args = parser.parse_args()
     try:
-        evidence = load_json(args.directory / "evidence.json")
-        latency_path = args.directory / "row-store" / "latency.json"
-        latency = load_json(latency_path) if latency_path.exists() else None
-        if args.ci:
-            require("timing" in evidence, "missing instrumented scan")
-            if evidence["profile"] == "chunk":
-                require(latency is not None and "peers" in evidence and
-                        len(evidence["peers"]["rounds"]) == 6, "missing latency or balanced peers")
-                for name in ("appends.json", "mvp.json", "row-store/recovery.txt", "loader/recovery.txt"):
-                    require((args.directory / name).is_file(), f"missing {name}")
-        markdown = render(evidence, latency)
-        session_path = args.directory / "row-store" / "session.json"
-        if session_path.exists():
-            if __package__:
-                from .session_summary import render as render_session
-            else:
-                from session_summary import render as render_session
-            require(latency is not None, "missing fresh writer control")
-            markdown += "\n" + render_session(load_json(session_path), latency)
-        mvp_path = args.directory / "mvp.json"
-        if mvp_path.exists():
-            markdown += "\n" + render_snapshot(load_json(mvp_path), evidence)
-        for label, path in (("Column", "loader/recovery.txt"), ("Row", "row-store/recovery.txt")):
-            trace = args.directory / path
-            if trace.exists():
-                markdown += render_recovery(label, trace.read_text())
-        appends_path = args.directory / "appends.json"
-        if appends_path.exists():
-            if __package__:
-                from .append_summary import render_appends
-            else:
-                from append_summary import render_appends
-            appends = load_json(appends_path)
-            require(appends["engine"]["commit"] == evidence["builds"]["engine"]["commit"] and
-                    appends["compiler"]["commit"] == evidence["compiler"]["commit"],
-                    "append and scan revisions differ")
-            markdown += "\n" + render_appends(appends)
-        print(markdown, end="")
+        print(render_directory(args.directory, args.ci), end="")
     except (ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
 

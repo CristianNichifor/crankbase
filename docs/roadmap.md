@@ -193,8 +193,9 @@ self-hosted compiler qualification until separate evidence supports them.
 
 ## Following Crank development
 
-The CrankBase CI workflow runs an upstream compatibility check daily at 04:23
-UTC and on manual dispatch with `upstream` enabled. The scheduled job
+The [engine tests](ci.md) define a daily upstream compatibility check at
+04:23 UTC. The schedule uses the workflow on the default branch. Manual
+benchmarks can select the upstream compiler with `upstream=true`. The scheduled job
 resolves the CrankBase and crank-lang `dev` branches to immutable commits
 before building. It runs the chunk checks, four-backend tests, fault sweep
 and persisted MVP replay. Each run records the two revisions. Pushes and
