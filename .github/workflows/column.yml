@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 name: CrankBase CI
 run-name: >-
-  ${{ format('{0} · {1}{2}{3}{4}',
+  ${{ format('{0} · {1}{2}{3}{4}{5}',
       github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.event.pull_request.title)
       || github.event_name == 'schedule' && 'Daily compatibility · dev'
       || github.event_name == 'push' && format('Integration · {0}', github.ref_name)
@@ -10,7 +10,8 @@ run-name: >-
       (github.event_name == 'schedule' || inputs.upstream) && 'Crank dev' || 'pinned Crank',
       inputs.append_matrix && ' · append matrix' || '',
       inputs.platforms && ' · native platforms' || '',
-      inputs.kernel_trials && ' · kernel trials' || '') }}
+      inputs.kernel_trials && ' · kernel trials' || '',
+      inputs.databases && ' · database CLIs' || '') }}
 on:
   pull_request:
   schedule:
@@ -24,6 +25,10 @@ on:
         type: choice
         options: [chunk, full, scale-sim, macos-intel]
         default: chunk
+      databases:
+        description: Compare persisted CLI reads with DuckDB and ClickHouse on the chunk profile
+        type: boolean
+        default: false
       kernel_trials:
         description: Compare generation and checked four-lane scans on the chunk profile
         type: boolean
@@ -67,9 +72,9 @@ jobs:
       - name: Check license boundaries
         run: python3 tools/check_licenses.py
       - name: Validate benchmark options
-        if: (inputs.append_matrix || inputs.kernel_trials) && inputs.profile != 'chunk'
+        if: (inputs.append_matrix || inputs.kernel_trials || inputs.databases) && inputs.profile != 'chunk'
         run: |
-          echo "::error::Select chunk for the append matrix and kernel trials."
+          echo "::error::Select chunk for the append matrix, kernel trials or database comparison."
           exit 1
       - name: Resolve immutable revisions
         id: resolve
@@ -311,6 +316,14 @@ jobs:
         if: inputs.kernel_trials
         run: |
           python3 benchmarks/trials.py ../crank-lang ../crank-trial "$RUNNER_TEMP/trials" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare one-CPU persisted reads with DuckDB and ClickHouse
+        if: inputs.databases
+        run: |
+          tools="$RUNNER_TEMP/peers-db"
+          bash benchmarks/database_tools.sh "$tools"
+          python3 benchmarks/databases.py --compiler ../crank-lang --profile chunk \
+            --duckdb "$tools/duckdb" --clickhouse "$tools/clickhouse" \
+            --receipt "$RUNNER_TEMP/databases.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Archive Linux measurements and recovery traces
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -318,6 +331,7 @@ jobs:
           path: |
             ${{ runner.temp }}/evidence.json
             ${{ runner.temp }}/trials/
+            ${{ runner.temp }}/databases.json
             ${{ runner.temp }}/peers-asm/
             ${{ runner.temp }}/mvp.json
             ${{ runner.temp }}/appends.json

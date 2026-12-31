@@ -72,6 +72,7 @@ requires the chunk profile. Artifacts expire after 14 days.
 ## Scorecard and regression baseline
 
 See [generated scan experiments](kernel-trials.md) for controlled generator and SIMD comparisons.
+See [persisted CLI comparisons](database-comparison.md) for DuckDB and ClickHouse.
 
 Use the chunk run to compare the paths below. The scale profiles exercise
 only the generated scan and its timed counterpart.
