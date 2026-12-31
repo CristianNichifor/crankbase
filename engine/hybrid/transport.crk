@@ -11,7 +11,7 @@ pub const REQUEST: usize = HEADER_BYTES + WIDTH * 8
 // One readiness turn can submit at most CLIENTS updates. The CBU1
 // admission experiment permits additional idle peers on the same turn.
 pub const CLIENTS: usize = 64
-pub const PEERS: usize = 256
+pub const PEERS: usize = 4096
 pub const SHORT: usize = 8
 pub const LONG: usize = 16
 // The matched benchmark control waits for a writable event on every reply.
@@ -159,7 +159,7 @@ pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.
     let rejected = Reply { accepted: false, sequence: 0 }
     let none = server.nobody()
     let idle = blank(none.peer)
-    mut clients = try buffer.fill(mut heap, N, idle)
+    mut clients = try buffer.fill(mut heap, server.capacity(door), idle)
     mut available = pool()
     mut events = [CLIENTS]server.Event { repeat none }
     mut stopping = false

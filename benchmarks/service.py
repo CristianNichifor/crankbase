@@ -17,6 +17,7 @@ import caps
 import cadence
 import admission_load
 import tenant_cost
+import tenant_load
 import wal_trial
 import commit_probe
 import commit_timing
@@ -38,7 +39,8 @@ LIMITS.update({name: "4MiB" for name in ("server", "reader")})
 LIMITS.update({name: "8MiB" for name in ("updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
                                          "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe", "deferred",
                                          "sliced", "blocked", "paced", "nagle", "nodelay",
-                                         "digest_trial", "journal_trial", "recover", "policy")})
+                                         "digest_trial", "journal_trial", "recover", "policy",
+                                         "journal64_trial", "recover64", "tenants")})
 PERIOD = 4_000_000
 TAILS = (1, 17, 255, 256)
 
@@ -177,6 +179,8 @@ def render(data, profile):
             and hashes["loader"] != hashes["sliced"], "archive variants reused a binary")
     require(len({hashes[key] for key in ("updates", "nagle", "nodelay")}) == 3,
             "TCP controls reused a binary")
+    require(hashes["journal_trial"] != hashes["journal64_trial"] and hashes["recover"] != hashes["recover64"],
+            "journal versions reused a binary")
     require(data["sizes"] == checkpoint_sizes(), "compact checkpoint sizes or hashes differ")
     sizes = ["### Compact checkpoint files", "", "| Rows | Live bytes | Checkpoint bytes | Retained WAL bytes |",
              "| ---: | ---: | ---: | ---: |"]
@@ -191,7 +195,8 @@ def render(data, profile):
         sustained.render(data["sustained"], profile),
         commit_timing.render(data["timing"], profile), caps.render(data["caps"], profile),
         cadence.render(data["cadence"], profile, cpus), wal_trial.render(data["wal_trial"]),
-        admission_load.render(data["admission"]), tenant_cost.render(data["tenants"], profile),
+        admission_load.render(data["admission"], profile), tenant_cost.render(data["tenants"], profile),
+        tenant_load.render(data["tenant_load"], profile),
         history.render(data["archive"], data["sustained"]["runs"][-1]["samples"], profile, cpus),
         checkpoint_budget.render(data["checkpoint_budget"], profile),
         stress.render(data["stress"], profile), render_row(data["row"]),
@@ -229,7 +234,8 @@ def measure(compiler, bins, profile):
             ("caps", caps.collect, (compiler, bins, profile)),
             ("cadence", cadence.collect, (compiler, bins, profile)),
             ("wal_trial", wal_trial.collect, (bins,)),
-            ("admission", admission_load.collect, (compiler, bins)),
+            ("admission", admission_load.collect, (compiler, bins, profile)),
+            ("tenant_load", tenant_load.collect, (compiler, bins, profile)),
             ("tenants", tenant_cost.collect, (bins, profile)),
             ("checkpoint_budget", checkpoint_budget.collect, (compiler, bins, profile)),
             ("row", lambda work: [row_trial(work, compiler, bins["rowserver"], n) for n in (1, 4)], ()),

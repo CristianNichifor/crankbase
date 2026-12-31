@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 import "core:dir"
 import "core:host"
-import journal.{scan}
+import journal.{CBJ1, scan}
 
 fn main(system: host.Host) -> i32 {
     let folder = dir.read_only(ref system.files) catch { return 1 }
     defer dir.discard(move folder)
-    let prefix = scan(ref folder) catch { return 1 }
+    let prefix = scan(CBJ1, ref folder) catch { return 1 }
     print(prefix.groups)
     print(prefix.rows)
     print(prefix.valid_bytes)

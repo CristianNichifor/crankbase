@@ -86,3 +86,9 @@ establish the memory cost of idle tenants, isolation inside a shared
 daemon or a safe tenant count. Directory entries and file blocks are
 filesystem-specific. A 16 KiB buffer per 10,000 idle peers alone would
 consume 156.25 MiB, before any worker arenas or kernel socket buffers.
+
+The [CBT1 routing trial](service.md#tenant-routing-and-idle-memory)
+measures a single read-only daemon separately from the directory sizing
+trial. It pins a fixture manifest for each validated ID and reuses a
+shared scratch buffer. It cannot authorize clients, route writes or
+replace isolation tests for a production deployment.

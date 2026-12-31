@@ -25,10 +25,9 @@ def records(i):
     return [packet(key, i + 1, 32 * i + key + 1) for key in range(32)]
 
 
-@unittest.skipUnless(__name__ == "__main__", "needs native journal trial and recovery")
-class JournalTrial(unittest.TestCase):
+class TrialCases:
     def invoke(self, root, data, status=1):
-        result = subprocess.run([writer], cwd=root, input=data, capture_output=True, timeout=30)
+        result = subprocess.run([self.writer], cwd=root, input=data, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, status, result.stderr[:240])
         if status:
             self.assertEqual(result.stdout, b"")
@@ -38,24 +37,26 @@ class JournalTrial(unittest.TestCase):
         self.assertTrue((root / "JOURNAL").read_bytes() == expected)
         marker = root / "TRIAL.HEAD"
         if replace:
-            self.assertEqual(marker.read_bytes(), expected[-16:] + bytes(48))
+            self.assertEqual(marker.read_bytes(), expected[-self.footer_size:] + bytes(64 - self.footer_size))
         else:
             self.assertFalse(marker.exists())
         self.reopen(root, groups, len(expected))
 
     def reopen(self, root, groups, size):
-        result = subprocess.run([recover], cwd=root, capture_output=True, check=True, timeout=30)
+        result = subprocess.run([self.recover], cwd=root, capture_output=True, check=True, timeout=30)
         self.assertEqual(result.stdout, reply(groups, groups * 32, size))
 
     def check_ack(self, data, high):
         sequence, seal_ns, sync_ns, total_ns = ACK.unpack(data)
         self.assertEqual(sequence, high)
+        self.assertGreater(seal_ns, 0)
+        self.assertGreater(sync_ns, 0)
         self.assertGreaterEqual(total_ns, seal_ns + sync_ns)
 
     def test_exact_bytes_and_durable_watermarks(self):
         batches = [records(i) for i in range(16)]
         data = b"".join(b"".join(batch) for batch in batches)
-        expected = b"".join(group(32 * i + 1, batch) for i, batch in enumerate(batches))
+        expected = b"".join(self.group(32 * i + 1, batch) for i, batch in enumerate(batches))
         for mode in (0, 1):
             with self.subTest(mode=mode), TemporaryDirectory() as work:
                 root = Path(work)
@@ -67,11 +68,11 @@ class JournalTrial(unittest.TestCase):
 
     def test_kill_after_ack_with_partial_input_and_refuse_reuse(self):
         batch = records(0)
-        expected = group(1, batch)
+        expected = self.group(1, batch)
         for mode in (0, 1):
             with self.subTest(mode=mode), TemporaryDirectory() as work:
                 root = Path(work)
-                with subprocess.Popen([writer], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                with subprocess.Popen([self.writer], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
                     try:
                         child.stdin.write(bytes([mode]) + b"".join(batch))
                         child.stdin.flush()
@@ -96,7 +97,7 @@ class JournalTrial(unittest.TestCase):
             marker.mkdir()
             self.invoke(root, b"\x01" + b"".join(batch))
             self.assertTrue(marker.is_dir())
-            expected = group(1, batch)
+            expected = self.group(1, batch)
             self.assertTrue((root / "JOURNAL").read_bytes() == expected)
             # Structural completeness alone cannot prove an ACK was sent.
             self.reopen(root, 1, len(expected))
@@ -117,6 +118,12 @@ class JournalTrial(unittest.TestCase):
                 self.assertEqual(list(root.iterdir()), [])
 
 
+@unittest.skipUnless(__name__ == "__main__", "needs native journal trial and recovery")
+class JournalTrial(TrialCases, unittest.TestCase):
+    group = staticmethod(group)
+    footer_size = 16
+
+
 if __name__ == "__main__":
     from unit_report import native_main
 
@@ -124,5 +131,6 @@ if __name__ == "__main__":
     parser.add_argument("writer", type=Path)
     parser.add_argument("recover", type=Path)
     args = parser.parse_args()
-    writer, recover = args.writer.resolve(), args.recover.resolve()
+    JournalTrial.writer = args.writer.resolve()
+    JournalTrial.recover = args.recover.resolve()
     native_main(argv=[__file__])

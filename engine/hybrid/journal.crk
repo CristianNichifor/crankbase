@@ -7,13 +7,19 @@ import "core:fs"
 import "core:host"
 import "core:path"
 import crc32c.{checksum}
+import xxh64.{digest64}
 
 // Experimental little-endian group format for a single bounded history.
-// CBJ1, CRC32C of first and count, first sequence, count
+// CBJ1 or CBJ2, CRC32C of first and count, first sequence, count
 // count assigned CBU1 records
 // END1, CRC32C of header and records, last sequence
+// END2, seed-zero XXH64 of header and records, last sequence
+// The entry point selects a single version for the whole file.
+pub const CBJ1: usize = 1
+pub const CBJ2: usize = 2
 pub const HEADER: usize = 24
 pub const FOOTER: usize = 16
+pub const FOOTER64: usize = 20
 pub const FRAME: usize = 12020
 pub const GROUP: usize = 64
 pub const LIMIT: usize = 65536
@@ -32,6 +38,11 @@ pub type Prefix {
     rows: usize
     valid_bytes: u64
     trailing_bytes: u64
+}
+
+pub fn footer_bytes(comptime V: usize) -> usize where V >= CBJ1, V <= CBJ2 {
+    if V == CBJ2 { return FOOTER64 }
+    return FOOTER
 }
 
 type Update { key: usize, version: u64 }
@@ -57,42 +68,56 @@ fn bounded(first: u64, rows: u64) -> bool {
 
 // The writer supplies assigned records and owns per-key version ordering.
 // Reserve header and footer space in the same buffer as the records.
-pub fn seal(frame: mut []u8, first: u64, rows: usize) -> JournalError!void {
+pub fn seal(comptime V: usize, frame: mut []u8, first: u64, rows: usize) -> JournalError!void where V >= CBJ1, V <= CBJ2 {
     if !bounded(first, rows as u64) { fail JournalError.BadGroup }
     let end = HEADER + rows * FRAME
-    if frame.len != end + FOOTER { fail JournalError.BadGroup }
+    if frame.len != end + footer_bytes(V) { fail JournalError.BadGroup }
     for i in 0..rows {
         let start = HEADER + i * FRAME
         let record = try update(frame[start..start + FRAME], first + i as u64)
     }
-    let magic = try binary.write_u32(mut frame, 0, 0x314a4243, binary.Endian.Little)
+    mut tag: u32 = 0x314a4243
+    if V == CBJ2 { tag = 0x324a4243 }
+    let magic = try binary.write_u32(mut frame, 0, tag, binary.Endian.Little)
     let initial = try binary.write_u64(mut frame, 8, first, binary.Endian.Little)
     let count = try binary.write_u64(mut frame, 16, rows as u64, binary.Endian.Little)
     let header_crc = checksum(frame[8..HEADER])
     let check = try binary.write_u32(mut frame, 4, header_crc, binary.Endian.Little)
-    let group_crc = checksum(frame[0..end])
-    let marker = try binary.write_u32(mut frame, end, 0x31444e45, binary.Endian.Little)
-    let digest = try binary.write_u32(mut frame, end + 4, group_crc, binary.Endian.Little)
-    let high = try binary.write_u64(mut frame, end + 8, first + rows as u64 - 1, binary.Endian.Little)
+    if V == CBJ2 {
+        let hash = digest64(frame[0..end])
+        let marker = try binary.write_u32(mut frame, end, 0x32444e45, binary.Endian.Little)
+        let digest = try binary.write_u64(mut frame, end + 4, hash, binary.Endian.Little)
+    } else {
+        let group_crc = checksum(frame[0..end])
+        let marker = try binary.write_u32(mut frame, end, 0x31444e45, binary.Endian.Little)
+        let digest = try binary.write_u32(mut frame, end + 4, group_crc, binary.Endian.Little)
+    }
+    let high = try binary.write_u64(mut frame, frame.len - 8, first + rows as u64 - 1, binary.Endian.Little)
 }
 
 // Validate the length before deciding whether a group extends beyond EOF.
-fn group_rows(header: []u8, first: u64) -> JournalError!usize {
+fn group_rows(comptime V: usize, header: []u8, first: u64) -> JournalError!usize where V >= CBJ1, V <= CBJ2 {
     let crc = try binary.read_u32(header, 4, binary.Endian.Little)
     let sequence = try binary.read_u64(header, 8, binary.Endian.Little)
     let rows = try binary.read_u64(header, 16, binary.Endian.Little)
-    if header[0..4] != "CBJ1" or sequence != first or !bounded(first, rows) or crc != checksum(header[8..HEADER]) {
+    if V == CBJ1 and header[0..4] != "CBJ1" { fail JournalError.BadGroup }
+    if V == CBJ2 and header[0..4] != "CBJ2" { fail JournalError.BadGroup }
+    if sequence != first or !bounded(first, rows) or crc != checksum(header[8..HEADER]) {
         fail JournalError.BadGroup
     }
     return rows as usize
 }
 
-fn verify(frame: []u8, first: u64, rows: usize, versions: mut []u64) -> JournalError!void {
+fn verify(comptime V: usize, frame: []u8, first: u64, rows: usize, versions: mut []u64) -> JournalError!void where V >= CBJ1, V <= CBJ2 {
     let end = HEADER + rows * FRAME
-    let crc = try binary.read_u32(frame, end + 4, binary.Endian.Little)
-    let high = try binary.read_u64(frame, end + 8, binary.Endian.Little)
-    if frame[end..end + 4] != "END1" or high != first + rows as u64 - 1 or crc != checksum(frame[0..end]) {
-        fail JournalError.BadGroup
+    let high = try binary.read_u64(frame, frame.len - 8, binary.Endian.Little)
+    if high != first + rows as u64 - 1 { fail JournalError.BadGroup }
+    if V == CBJ2 {
+        let hash = try binary.read_u64(frame, end + 4, binary.Endian.Little)
+        if frame[end..end + 4] != "END2" or hash != digest64(frame[0..end]) { fail JournalError.BadGroup }
+    } else {
+        let crc = try binary.read_u32(frame, end + 4, binary.Endian.Little)
+        if frame[end..end + 4] != "END1" or crc != checksum(frame[0..end]) { fail JournalError.BadGroup }
     }
     for i in 0..rows {
         let start = HEADER + i * FRAME
@@ -105,23 +130,23 @@ fn verify(frame: []u8, first: u64, rows: usize, versions: mut []u64) -> JournalE
 // This scanner never repairs or truncates. A short suffix is reported as
 // observed bytes only. No local checksum can prove a missing tail was never
 // acknowledged or that a complete group reached stable storage.
-pub fn scan(folder: ref host.DirectoryAccess) -> JournalError!Prefix {
+pub fn scan(comptime V: usize, folder: ref host.DirectoryAccess) -> JournalError!Prefix where V >= CBJ1, V <= CBJ2 {
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "JOURNAL")
     mut file = try dir.open_read(ref folder, ref name)
     defer fs.discard(move file)
     let length = try fs.size(ref file)
-    mut frame = try buffer.fill(mut heap, HEADER + GROUP * FRAME + FOOTER, 0 as u8)
+    mut frame = try buffer.fill(mut heap, HEADER + GROUP * FRAME + footer_bytes(V), 0 as u8)
     mut versions = [KEYS]u64 { repeat 0 }
     mut result = Prefix { groups: 0, rows: 0, valid_bytes: 0, trailing_bytes: length }
     while result.trailing_bytes >= HEADER as u64 {
         try fs.read_exact(mut file, mut frame[0..HEADER])
         let first = result.rows as u64 + 1
-        let rows = try group_rows(frame[0..HEADER], first)
-        let size = HEADER + rows * FRAME + FOOTER
+        let rows = try group_rows(V, frame[0..HEADER], first)
+        let size = HEADER + rows * FRAME + footer_bytes(V)
         if result.trailing_bytes < size as u64 { break }
         try fs.read_exact(mut file, mut frame[HEADER..size])
-        try verify(frame[0..size], first, rows, mut versions)
+        try verify(V, frame[0..size], first, rows, mut versions)
         result.groups += 1
         result.rows += rows
         result.valid_bytes += size as u64
@@ -141,19 +166,27 @@ test "group spans fit the bounded history without overflowing" {
     assert(!bounded(int.max_value(u64), 1))
 }
 
-test "seal emits the independent CRC32C fixture for the first update" {
+test "both journal versions match independent first-update fixtures" {
     mut heap = system_allocator()
-    mut frame = try buffer.fill(mut heap, HEADER + FRAME + FOOTER, 0 as u8)
+    mut frame = try buffer.fill(mut heap, HEADER + FRAME + FOOTER64, 0 as u8)
     let magic = try binary.write_u32(mut frame, HEADER, 0x31554243, binary.Endian.Little)
     let width = try binary.write_u16(mut frame, HEADER + 4, 1500, binary.Endian.Little)
     frame[HEADER + 8] = 1
     frame[HEADER + 12] = 1
     frame[HEADER + 28] = 1
-    try seal(mut frame, 1, 1)
+    try seal(CBJ1, mut frame[0..HEADER + FRAME + FOOTER], 1, 1)
     assert_equal(try binary.read_u32(frame, 4, binary.Endian.Little), 0xf940ea33)
     assert_equal(try binary.read_u32(frame, HEADER + FRAME + 4, binary.Endian.Little), 0x5c1cd14d)
-    assert_equal(try group_rows(frame[0..HEADER], 1), 1)
+    assert_equal(try group_rows(CBJ1, frame[0..HEADER], 1), 1)
     mut versions = [KEYS]u64 { repeat 0 }
-    try verify(frame, 1, 1, mut versions)
+    try verify(CBJ1, frame[0..HEADER + FRAME + FOOTER], 1, 1, mut versions)
+    assert_equal(versions[0], 1)
+
+    versions[0] = 0
+    try seal(CBJ2, mut frame, 1, 1)
+    assert_equal(try binary.read_u32(frame, 4, binary.Endian.Little), 0xf940ea33)
+    assert_equal(try binary.read_u64(frame, HEADER + FRAME + 4, binary.Endian.Little), 0xc6782ea6d18ada86)
+    assert_equal(try group_rows(CBJ2, frame[0..HEADER], 1), 1)
+    try verify(CBJ2, frame, 1, 1, mut versions)
     assert_equal(versions[0], 1)
 }
