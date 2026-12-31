@@ -42,7 +42,14 @@ Use the Actions menu or dispatch from a branch containing this workflow.
 gh workflow run column.yml --ref dev -f profile=chunk -f platforms=true
 gh workflow run column.yml --ref dev -f profile=chunk -f append_matrix=true
 gh workflow run column.yml --ref dev -f profile=full
+gh workflow run column.yml --ref dev -f profile=macos-intel
 ```
+
+When Apple Silicon runners have no capacity, `macos-intel` runs only
+the native smoke checks on a [GitHub-hosted Intel Mac](https://github.com/actions/runner-images).
+This manual profile still resolves both revisions and checks licenses.
+It skips Linux and Windows, so it cannot produce a benchmark receipt or
+qualify an ARM64 build. The usual daily and PR checks are unchanged.
 
 The daily run resolves both development branches once. A manual run
 uses the pinned compiler unless `upstream=true`. The scheduled trigger
