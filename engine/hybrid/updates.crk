@@ -5,7 +5,7 @@ import "core:file_lock"
 import "core:host"
 import "core:path"
 import "core:server"
-import transport.{REQUEST, CLIENTS, LONG, Failure, Reply, Writer, run}
+import transport.{REQUEST, CLIENTS, LONG, Failure, Reply, Writer, run, run_budgeted}
 import versions.{KEYS, LIMIT, GROUP, VersionError, Versions, publish_updates, reopen, stage_update, valid_update}
 
 pub error OpenError { include VersionError, include Failure }
@@ -34,7 +34,7 @@ impl Writer for Updates {
     }
 }
 
-pub fn serve(comptime N: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+pub fn serve(comptime N: usize, comptime budget_ms: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
     mut heap = system_allocator()
     mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
     let group = try buffer.fill(mut heap, REQUEST * GROUP, 0 as u8)
@@ -44,6 +44,9 @@ pub fn serve(comptime N: usize, door: mut server.Server, clock: time.Clock, fold
     try dir.sync(ref folder)
     let state = try reopen(ref folder, mut latest)
     mut writer = Updates { state, latest: move latest, group: move group }
+    if budget_ms > 0 {
+        return try run_budgeted(Updates, N, budget_ms, mut writer, mut door, clock, ref folder)
+    }
     try run(Updates, N, mut writer, mut door, clock, ref folder)
 }
 
@@ -56,6 +59,6 @@ fn main(system: host.Host) -> i32 {
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
-    serve(CLIENTS, mut door, clock, ref folder) catch { return 3 }
+    serve(CLIENTS, 0, mut door, clock, ref folder) catch { return 3 }
     return 0
 }

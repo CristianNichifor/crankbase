@@ -2,6 +2,7 @@
 // Experimental CBU1 service for up to 4,096 peers sharing 64 input slots.
 // Both reply words zero mean insufficient admission slots.
 // Retry the same version on the same socket.
+module admission
 import "core:dir"
 import "core:host"
 import "core:path"
@@ -9,7 +10,7 @@ import "core:server"
 import transport.{PEERS}
 import updates.{serve}
 
-fn main(system: host.Host) -> i32 {
+pub fn launch(comptime budget_ms: usize, system: host.Host) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -18,6 +19,10 @@ fn main(system: host.Host) -> i32 {
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if server.capacity(door) == 0 or server.capacity(door) > PEERS { return 2 }
-    serve(PEERS, mut door, clock, ref folder) catch { return 3 }
+    serve(PEERS, budget_ms, mut door, clock, ref folder) catch { return 3 }
     return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    return launch(0, move system)
 }

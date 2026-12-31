@@ -34,11 +34,11 @@ class EngineChecks(unittest.TestCase):
                              env={**os.environ, "STEPS_JSON": json.dumps(steps),
                                   "ENGINE_REV": "a" * 40, "COMPILER_REV": "b" * 40},
                              text=True, capture_output=True, check=True, timeout=30)
-        self.assertIn("1 failed · 1 cancelled · 1 passed · 1 skipped · 26 not run", run.stdout)
+        self.assertIn("1 failed · 1 cancelled · 1 passed · 1 skipped · 28 not run", run.stdout)
         self.assertIn("CrankBase `aaaaaaaaaaaa` · Crank `bbbbbbbbbbbb`", run.stdout)
         self.assertNotIn("secret", run.stdout)
         rows = [line for line in run.stdout.splitlines() if line.startswith("| ")][2:]
-        self.assertEqual(len(rows), 30)
+        self.assertEqual(len(rows), 32)
         self.assertTrue(rows[0].startswith("| Failed | Persisted snapshot"))
         self.assertIn("| Not run | Column formatting", run.stdout)
 
@@ -62,7 +62,7 @@ class EngineChecks(unittest.TestCase):
     def test_counts_only_completed_recovery_sweeps(self):
         steps = self.complete_traces()
         report = check_summary.render(self.root, steps)
-        self.assertIn("30 passed · 535 injected faults verified", report)
+        self.assertIn("32 passed · 535 injected faults verified", report)
         for count in (104, 82, 58, 34, 55, 28, 79, 75, 20):
             self.assertIn(f"| {count} |", report)
         for outcome in ("failure", "cancelled", "skipped"):

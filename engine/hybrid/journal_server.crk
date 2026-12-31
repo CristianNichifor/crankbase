@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Experimental loopback CBJ2 writer. It must own the complete store.
+// A complete group can survive a lost reply. An incomplete tail requires
+// operator intervention and is never truncated during startup.
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "core:server"
+import journal.{CBJ2, HEADER, FOOTER64, JournalError, replay_journal, seal}
+import transport.{REQUEST, CLIENTS, LONG, Failure, Reply, Writer, run}
+import versions.{KEYS, LIMIT, GROUP, VersionError, Versions, from_journal, journal_high, mark_synced, stage_update, valid_update}
+
+error OpenError { include VersionError, include JournalError, include Failure }
+
+type Journal {
+    state: Versions
+    latest: Buffer(u8)
+    group: Buffer(u8)
+    end: u64
+}
+
+fn write_group(file: mut host.FileAccess, end: u64, data: []u8) -> OpenError!void {
+    if try fs.size(ref file) != end { fail OpenError.BadHistory }
+    if data.len != 0 { try fs.write(mut file, data) }
+    try fs.sync(mut file)
+}
+
+fn append(folder: ref host.DirectoryAccess, end: u64, data: []u8) -> OpenError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "JOURNAL")
+    mut file = try dir.append(ref folder, ref name)
+    let written = write_group(mut file, end, data)
+    let closed = fs.close(move file)
+    try written
+    try closed
+}
+
+impl Writer for Journal {
+    fn reply_size(self: ref Journal, request: []u8) -> usize {
+        if valid_update(request) { return LONG }
+        return 0
+    }
+
+    fn submit(self: mut Journal, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
+        let sequence = stage_update(mut self.state, mut self.latest, mut self.group[HEADER..HEADER + GROUP * REQUEST], request) catch fail Failure.Storage
+        if sequence == (LIMIT + 1) as u64 { return Reply { accepted: true, sequence: 0 } }
+        return Reply { accepted: sequence > 0, sequence }
+    }
+
+    fn publish(self: mut Journal, folder: ref host.DirectoryAccess) -> Failure!u64 {
+        let high = journal_high(ref self.state)
+        let count = self.state.rows - high
+        if count == 0 { return high as u64 }
+        let size = HEADER + count * REQUEST + FOOTER64
+        seal(CBJ2, mut self.group[0..size], (high + 1) as u64, count) catch fail Failure.Storage
+        append(ref folder, self.end, self.group[0..size]) catch fail Failure.Storage
+        self.end += size as u64
+        mark_synced(mut self.state) catch fail Failure.Storage
+        return self.state.rows as u64
+    }
+}
+
+fn reopen(folder: ref host.DirectoryAccess) -> OpenError!Journal {
+    mut heap = system_allocator()
+    mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
+    let entries = try dir.entries(ref folder, mut heap)
+    mut existing = false
+    for i in 0..dir.count(entries) {
+        let name = dir.name(entries, i)
+        if name == "VERSIONS.WRITER" { continue }
+        if name != "JOURNAL" or dir.kind(entries, i) != dir.Kind.File { fail OpenError.BadHistory }
+        existing = true
+    }
+    mut versions = [KEYS]u64 { repeat 0 }
+    mut rows: usize = 0
+    mut end: u64 = 0
+    if existing {
+        let prefix = try replay_journal(CBJ2, ref folder, mut versions, mut latest)
+        if prefix.trailing_bytes != 0 { fail OpenError.BadHistory }
+        rows = prefix.rows
+        end = prefix.valid_bytes
+    }
+    // Establish the directory entry once. Re-sync before serving retries
+    // because a previous writer may have exited after a complete write.
+    try append(ref folder, end, "")
+    try dir.sync(ref folder)
+    let state = try from_journal(rows, versions)
+    let group = try buffer.fill(mut heap, HEADER + REQUEST * GROUP + FOOTER64, 0 as u8)
+    return Journal { state, latest: move latest, group: move group, end }
+}
+
+fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+    mut heap = system_allocator()
+    let lock = try path.parse(mut heap, "VERSIONS.WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    mut writer = try reopen(ref folder)
+    try run(Journal, CLIENTS, mut writer, mut door, clock, ref folder)
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
+    serve(mut door, clock, ref folder) catch { return 3 }
+    return 0
+}

@@ -300,6 +300,20 @@ jobs:
           out="$RUNNER_TEMP/hybrid"
           ../crank-lang/crank build engine/hybrid/admission.crk --target native --release --memory-limit 8MiB -o "$out/admission"
           python3 benchmarks/test_admission.py ../crank-lang "$out/admission/program"
+      - name: Hybrid · refuse delayed frames and retry after slow sync
+        id: pressure
+        run: |
+          out="$RUNNER_TEMP/hybrid"
+          ../crank-lang/crank build engine/hybrid/pressure.crk --target native --release --memory-limit 8MiB -o "$out/pressure"
+          clang -std=gnu11 -O1 "$out/pressure/module.c" benchmarks/slow_sync.c -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$out/pressure/slow"
+          python3 benchmarks/test_backpressure.py ../crank-lang "$out/pressure/slow" "$out/pressure/program"
+      - name: Hybrid · verify CBJ2 TCP recovery and sync failures
+        id: journal_server
+        run: |
+          out="$RUNNER_TEMP/hybrid"
+          ../crank-lang/crank build engine/hybrid/journal_server.crk --target native --release --memory-limit 8MiB -o "$out/journal_server"
+          clang -std=gnu11 -O1 "$out/journal_server/module.c" benchmarks/journal_gate.c -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$out/journal_server/gate"
+          python3 benchmarks/test_journal_server.py ../crank-lang "$out/journal_server/program" "$out/journal_server/gate" "$out/updates/program"
       - name: Hybrid · check tenant routing, snapshots and bounded requests
         id: tenants
         run: |

@@ -149,8 +149,15 @@ fn accept_peers(door: mut server.Server, clients: mut []Client, clock: time.Cloc
 }
 
 pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void where T: Writer {
+    try run_budgeted(T, N, 0, mut writer, mut door, clock, ref folder)
+}
+
+// Experimental admission policy for pooled CBU1 peers. Only new,
+// unsubmitted frames may receive Busy. A blocked publication cannot be
+// preempted and its durable acknowledgements must always be delivered.
+pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usize, writer: mut T, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void where T: Writer {
     mut heap = system_allocator()
-    if server.capacity(door) > N { fail Failure.Storage }
+    if server.capacity(door) > N or (budget_ms > 0 and N <= CLIENTS) { fail Failure.Storage }
     // Standard writers have one permanent buffer per peer. The larger
     // experiment adds one shared discard buffer for all saturated peers.
     mut count = CLIENTS
@@ -162,9 +169,18 @@ pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.
     mut clients = try buffer.fill(mut heap, server.capacity(door), idle)
     mut available = pool()
     mut events = [CLIENTS]server.Event { repeat none }
+    let pressure = budget_ms > 0
+    let budget = time.from_millis(budget_ms as i64)
+    let initial = time.now(clock)
+    mut resume = initial
+    mut arrivals = [CLIENTS]time.Instant { repeat initial }
     mut stopping = false
     while !stopping or server.count(door) > 0 {
         let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
+        // The first readable turn starts the admission clock. This includes
+        // time between fragments, never time queued before server.wait.
+        mut observed = initial
+        if pressure { observed = time.now(clock) }
         if turn.stopping and !stopping {
             stopping = true
             server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
@@ -174,6 +190,7 @@ pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.
         }
         mut replies = [CLIENTS]Reply { repeat rejected }
         mut busy = [CLIENTS]bool { repeat false }
+        mut submitted = false
         // Replies follow event positions. Each peer appears at most once.
         for at in 0..turn.count {
             let event = events[at]
@@ -181,7 +198,16 @@ pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.
             if stopping and clients[id].received < REQUEST { continue }
             mut slot = id
             if N > CLIENTS {
-                if clients[id].received == 0 { clients[id].slot = take(mut available) }
+                if clients[id].received == 0 {
+                    if pressure and observed < resume {
+                        // Use the ordinary saturated-frame drain. A fragmented
+                        // refusal stays refused after the cooldown expires.
+                        clients[id].slot = CLIENTS
+                    } else {
+                        clients[id].slot = take(mut available)
+                        if pressure and clients[id].slot < CLIENTS { arrivals[clients[id].slot] = observed }
+                    }
+                }
                 slot = clients[id].slot
             }
             let start = slot * REQUEST
@@ -200,6 +226,12 @@ pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.
                     busy[at] = true
                     continue
                 }
+                if pressure and (observed < resume or time.now(clock) - arrivals[slot] > budget) {
+                    release(mut available, mut clients[id])
+                    busy[at] = true
+                    continue
+                }
+                submitted = true
                 replies[at] = try Writer.submit(mut writer, ref folder, requests[start..start + REQUEST], clients[id].length)
                 if N > CLIENTS { release(mut available, mut clients[id]) }
                 if replies[at].accepted { continue }
@@ -210,7 +242,13 @@ pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.
 
         // All new automatic rows in the readiness set share one publication.
         // On uncertainty the entire session exits before enabling any reply.
+        mut publishing = initial
+        if pressure and submitted { publishing = time.now(clock) }
         let high = try Writer.publish(mut writer, ref folder)
+        if pressure and submitted {
+            let finished = time.now(clock)
+            if finished - publishing > budget { resume = finished + budget }
+        }
         for at in 0..turn.count {
             let id = server.place(events[at].peer)
             if busy[at] {
