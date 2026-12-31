@@ -172,6 +172,20 @@ independently generated records. A separate paired trial compares the
 existing FNV-1a digest and portable CRC32C on the same payloads. SHA-256
 protects evidence integrity separately.
 
+The CBJ2 experiment retains the 24-byte header structure with CBJ2 magic
+and the CRC32C over first sequence and count. The 20-byte footer holds
+END2, seed-zero XXH64 over the header and records, and the final sequence.
+Each reader accepts exactly one version. A complete foreign header fails
+even if the remaining group is incomplete. Group overhead is 40 bytes for
+CBJ1 and 44 bytes for CBJ2. The receipt measures both formats with and
+without a marker, then reverses the order.
+
+Linux test builds also stop inside a partial second append before SIGKILL
+or inject EIO at its sync. Each test checks the first acknowledgement,
+absence of a second, exact bytes and scanner output in both marker modes.
+After EIO a complete second group can remain visible in the page cache.
+These eight combinations are separate from the event-trace fault total.
+
 The live CVM1 writer retains its manifest. The test writer cannot resume
 a journal. A complete group can survive a failed publication or a lost
 reply. A valid shorter file can also hide a lost tail. Before adoption,
@@ -182,7 +196,7 @@ rotation, and inject failures across write, sync, recovery and repair.
 ## Bounded peer admission
 
 The optional [admission writer](../engine/hybrid/admission.crk) accepts up
-to 256 loopback peers. The standard writers retain their 64-peer limit.
+to 4,096 loopback peers. The standard writers retain their 64-peer limit.
 The larger service multiplexes 64 input slots across peers. Each slot
 holds one 12,020-byte CBU1 frame. A shared discard buffer adds one more
 frame, for 781,300 input bytes total. Per-peer state includes a header
@@ -206,9 +220,15 @@ the granted listener. A test-only accept wrapper checks inheritance on
 every peer. It does not set the options. Other launchers need their own
 verification. The default pinned runtime and ordinary writer trials keep
 their existing settings. Each socket is written separately. The comparison
-records process RSS at 1, 64, 128 and 256 connected peers, then records
-the response to sequential retries while 64 fragmented frames occupy
-the pool. Kernel socket memory is outside process RSS.
+starts a fresh process for each limit of 256, 1,024 and 4,096 connections.
+It checks all sockets before and after 64 fragmented frames occupy the
+pool. Every remaining peer attempts the same update sequentially during
+saturation. The final sweep checks every original socket and exactly one
+new committed version. This measures open connections and bounded refusal,
+not thousands of simultaneous commits. CI reports the process high water
+against 6 and 8 MiB. Kernel socket buffers and driver memory are separate.
+The chunk run needs a hard file descriptor limit of at least 4,160.
+The driver temporarily raises a lower soft limit and then restores it.
 
 ## Checksum comparison
 
@@ -218,5 +238,33 @@ the current version log digest. Portable slicing-by-eight CRC32C runs
 both with a fresh 8 KiB table and with a borrowed table initialized once
 before timing. Seed-zero XXH64 processes four 64-bit lanes per stripe.
 The reference implementation checks every result. Neither checksum speed
-nor hash width alone establishes the right integrity policy. The journal
-trial still uses CRC32C and retains the original CBJ1 byte layout.
+nor hash width alone establishes the right integrity policy. The versioned journal
+trial includes both CRC32C and XXH64.
+
+## Tenant routing and idle memory
+
+The separate [CBT1 server](../engine/hybrid/tenants.crk) is a read-only
+fixture for trusted loopback clients. It has no authentication. A numeric
+tenant ID selects a directory and does not authorize access. Keep the
+fixture root separate from user data. The service accepts up to eight
+peers. Its memory test uses one connection throughout.
+
+Each request contains CBT1, a little-endian u16 tenant ID from 1 through
+1,024 and a little-endian u16 column from 0 through 1,499. The server
+constructs the directory name from the validated ID. It checks a
+one-row manifest, the committed WAL prefix, the checkpoint and a fixture
+owner tag in the first cell. It closes the store handles on each call.
+A failed check closes that peer. The five little-endian u64 reply words
+report ID, column, value, number of pinned manifests and occupied bytes.
+Each first successful read pins the exact manifest. A change to a pinned
+manifest requires restarting this experiment.
+
+The router reserves 65,536 bytes for 1,024 manifests and a single
+24,108-byte workspace for the WAL row and checkpoint. The benchmark
+constructs distinct fixtures outside the server, samples before any
+visits, visits the first column in ascending order and reads the last
+column in reverse. Each sample follows 50 ms without a pending query.
+Replay verifies all responses, pinned occupancy and a constant descriptor
+count. Linux status and smaps_rollup use different accounting methods.
+Report the observations directly. Dividing RSS by tenant count cannot
+establish an incremental cost, especially with a preallocated table.

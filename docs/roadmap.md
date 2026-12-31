@@ -13,6 +13,8 @@ proceed in parallel without delaying this milestone.
 
 [Bounded request admission and socket capacity](service.md#bounded-peer-admission)
 
+[Read-only tenant routing and idle memory](service.md#tenant-routing-and-idle-memory)
+
 ## What runs today
 
 The [Column guide](column.md) explains how to run the generated scan and

@@ -17,6 +17,7 @@ CHECKS = {
     "row_tcp": "Row loopback inserts and retries",
     "tcp_faults": "Row and Hybrid TCP recovery after acknowledgement",
     "admission": "Hybrid admission, Busy retries and slot reuse",
+    "tenants": "Tenant selection, checkpoint routing and snapshot pinning",
     "journal": "Experimental journal recovery, corruption and interruption",
     "updates": "Hybrid versioned writes, current values and history export",
     "paced": "Paced and blocked history export, sliced loads and retries",

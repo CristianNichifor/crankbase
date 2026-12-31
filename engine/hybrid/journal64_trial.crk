@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import journal.{CBJ2}
+import journal_trial.{run}
+
+fn main(system: host.Host) -> i32 {
+    let clock = time.monotonic(system)
+    run(CBJ2, ref system.files, ref system.stdin, ref system.stdout, clock) catch { return 1 }
+    return 0
+}

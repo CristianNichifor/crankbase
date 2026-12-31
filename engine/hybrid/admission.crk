@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-// Experimental CBU1 service. Sequence and watermark both zero mean
-// insufficient admission slots. Retry the same version on the same socket.
+// Experimental CBU1 service for up to 4,096 peers sharing 64 input slots.
+// Both reply words zero mean insufficient admission slots.
+// Retry the same version on the same socket.
 import "core:dir"
 import "core:host"
 import "core:path"

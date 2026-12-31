@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+module journal_trial
 // Matched barrier experiment on fresh files only. No live writer opens these.
 import "core:binary"
 import "core:dir"
@@ -6,26 +7,27 @@ import "core:fs"
 import "core:host"
 import "core:io"
 import "core:path"
-import journal.{HEADER, FOOTER, FRAME, JournalError, seal}
+import journal.{CBJ1, CBJ2, HEADER, FRAME, JournalError, footer_bytes, seal}
 
 const ROWS: usize = 32
-const SIZE: usize = HEADER + ROWS * FRAME + FOOTER
 
-error TrialError {
+pub error TrialError {
     include JournalError,
     include io.ExactReadError,
     BadInput,
 }
 
-fn trial(folder: ref host.DirectoryAccess, file: mut host.FileAccess, input: ref host.Stream, output: ref host.Stream, clock: time.Clock, replace: bool) -> TrialError!void {
+fn trial(comptime V: usize, folder: ref host.DirectoryAccess, file: mut host.FileAccess, input: ref host.Stream, output: ref host.Stream, clock: time.Clock, replace: bool) -> TrialError!void where V >= CBJ1, V <= CBJ2 {
     mut heap = system_allocator()
     let marker = try path.parse(mut heap, "TRIAL.HEAD")
-    mut frame = try buffer.fill(mut heap, SIZE, 0 as u8)
+    let end = HEADER + ROWS * FRAME
+    let footer = footer_bytes(V)
+    mut frame = try buffer.fill(mut heap, end + footer, 0 as u8)
     mut received: usize = 0
     mut reply = [32]u8 { repeat 0 }
     mut head = [64]u8 { repeat 0 }
     for i in 0..16 {
-        try io.read_exact(ref input, mut frame[HEADER..SIZE - FOOTER], mut received)
+        try io.read_exact(ref input, mut frame[HEADER..end], mut received)
         // The preassigned workload owns exactly one key per position.
         for key in 0..ROWS {
             let at = HEADER + key * FRAME
@@ -33,20 +35,20 @@ fn trial(folder: ref host.DirectoryAccess, file: mut host.FileAccess, input: ref
             if try binary.read_u64(frame, at + 28, binary.Endian.Little) != (i + 1) as u64 { fail TrialError.BadInput }
         }
         let start = time.now(clock)
-        try seal(mut frame, (i * ROWS + 1) as u64, ROWS)
+        try seal(V, mut frame, (i * ROWS + 1) as u64, ROWS)
         let sealed = time.now(clock)
         try fs.write(mut file, frame)
         try fs.sync(mut file)
         let synced = time.now(clock)
         if replace {
-            for j in 0..FOOTER { head[j] = frame[SIZE - FOOTER + j] }
+            for j in 0..footer { head[j] = frame[end + j] }
             try dir.replace_file(ref folder, ref marker, head)
             try dir.sync(ref folder)
         }
-        let end = time.now(clock)
+        let finished = time.now(clock)
         let values = [4]u64 {
             ((i + 1) * ROWS) as u64, time.as_nanos(sealed - start) as u64,
-            time.as_nanos(synced - sealed) as u64, time.as_nanos(end - start) as u64,
+            time.as_nanos(synced - sealed) as u64, time.as_nanos(finished - start) as u64,
         }
         for j in 0..values.len {
             let written = try binary.write_u64(mut reply, j * 8, values[j], binary.Endian.Little)
@@ -56,7 +58,7 @@ fn trial(folder: ref host.DirectoryAccess, file: mut host.FileAccess, input: ref
     if try io.read(ref input, mut reply) != 0 { fail TrialError.BadInput }
 }
 
-fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream, clock: time.Clock) -> TrialError!void {
+pub fn run(comptime V: usize, folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream, clock: time.Clock) -> TrialError!void where V >= CBJ1, V <= CBJ2 {
     mut mode = [1]u8 { 0 }
     mut received: usize = 0
     try io.read_exact(ref input, mut mode, mut received)
@@ -65,20 +67,20 @@ fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref hos
     let name = try path.parse(mut heap, "JOURNAL")
     mut file = try dir.create_new(ref folder, ref name)
     // Persist the file and its name before the first timed append.
-    let result = initialize(ref folder, mut file, ref input, ref output, clock, mode[0] == 1)
+    let result = initialize(V, ref folder, mut file, ref input, ref output, clock, mode[0] == 1)
     let closed = fs.close(move file)
     try result
     try closed
 }
 
-fn initialize(folder: ref host.DirectoryAccess, file: mut host.FileAccess, input: ref host.Stream, output: ref host.Stream, clock: time.Clock, replace: bool) -> TrialError!void {
+fn initialize(comptime V: usize, folder: ref host.DirectoryAccess, file: mut host.FileAccess, input: ref host.Stream, output: ref host.Stream, clock: time.Clock, replace: bool) -> TrialError!void where V >= CBJ1, V <= CBJ2 {
     try fs.sync(mut file)
     try dir.sync(ref folder)
-    try trial(ref folder, mut file, ref input, ref output, clock, replace)
+    try trial(V, ref folder, mut file, ref input, ref output, clock, replace)
 }
 
 fn main(system: host.Host) -> i32 {
     let clock = time.monotonic(system)
-    run(ref system.files, ref system.stdin, ref system.stdout, clock) catch { return 1 }
+    run(CBJ1, ref system.files, ref system.stdin, ref system.stdout, clock) catch { return 1 }
     return 0
 }
