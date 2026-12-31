@@ -34,3 +34,25 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn("numbers(65537)", sql)
         self.assertEqual(sql.count("toUInt64("), 1500)
         self.assertIn("AS c1499", sql)
+
+    def test_published_results(self):
+        import json
+        from pathlib import Path
+        from databases import ENGINES, render
+
+        path = Path(__file__).resolve().parents[1] / "docs/evidence/databases-72d7497.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(data["rows"], 65_537)
+        for engine in ENGINES:
+            if engine != "CrankBase":
+                self.assertEqual(data["sql"][engine], queries(engine, data["rows"]))
+            for stage, answer in (("checksum", expected(data["rows"])),
+                                  ("projection", projected(data["rows"], LAST))):
+                records = [s for s in data["samples"] if s["stage"] == stage and s["engine"] == engine]
+                self.assertEqual([s["round"] for s in records], list(range(7)))
+                result = answer if engine == "CrankBase" else sql_answer(answer, stage)
+                for sample in records:
+                    self.assertEqual(sample["stdout"].encode(), result)
+        report = render(data)
+        for value in ("521.218", "804.221", "2594.649", "464.068", "52.190", "508.372"):
+            self.assertIn(value, report)

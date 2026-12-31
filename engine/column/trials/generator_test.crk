@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-module masked
+module generator_test
+import masked.{generate}
 import "base:mem"
 import pax.{COLUMNS, PAGE_CELLS, PAGE_ROWS}
 
@@ -7,21 +8,6 @@ const POISON: u64 = 0xDEADBEEFCAFEBABE
 
 fn reference(row: usize, column: usize) -> u64 {
     return ((row * 17 + column * 31 + 7) as u64) % 1024
-}
-
-// The low ten bits are the reference value modulo 1024. Hoisting the
-// column contribution keeps its multiply out of the live-lane loop.
-pub fn generate(page: mut []u64, first: usize, live: usize) {
-    for column in 0..COLUMNS {
-        let start = column * PAGE_ROWS
-        let column_offset = int.wrapping_mul(column as u64, 31)
-        for lane in 0..live {
-            let row = int.wrapping_add(first as u64, lane as u64)
-            let row_offset = int.wrapping_mul(row, 17)
-            let value = int.wrapping_add(int.wrapping_add(row_offset, column_offset), 7)
-            page[start + lane] = value & 1023
-        }
-    }
 }
 
 test "masked generator matches generated formula at page and chunk edges" {

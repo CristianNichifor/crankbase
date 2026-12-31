@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 import "core:host"
-import generated.{RunError, generate, read_rows}
+import generated.{RunError, read_rows}
+import masked.{generate}
 import pax.{COLUMNS, PAGE_ROWS, PAGE_CELLS}
 import query.{ALL_COLUMNS, begin, consume}
 import report.{report}
