@@ -149,7 +149,7 @@ compiler reproducers to crank-lang and keep compiler fixes there.
 
 See [proposed profile interfaces and scale tests](architecture.md#interfaces-beyond-the-mvp) for the adapter, WAL and flush boundaries.
 
-1. **Column extensions.** Measure dictionary, RLE and bit packing separately
+1. **Column extensions.** Measure [dictionary, RLE and bit packing](codecs.md) separately
    on clustered, random, skewed and incompressible data. Include metadata,
    validation and decode cost. Retain plain fallback and reject malformed
    encodings. Require evidence before adding a layout to persisted segments.
