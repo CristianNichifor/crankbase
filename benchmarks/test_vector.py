@@ -89,7 +89,9 @@ class NativeVector(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     native = binding("vector", parser.parse_args().directory)
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

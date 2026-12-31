@@ -200,6 +200,8 @@ class NativeRowSession(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session", type=Path)
     parser.add_argument("writer", type=Path)
@@ -207,6 +209,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     session, writer, reader = (path.resolve() for path in
                                (args.session, args.writer, args.reader))
-    tests = unittest.main(argv=[__file__], exit=False)
+    tests = native_main(argv=[__file__], exit=False)
     if not tests.result.wasSuccessful():
         raise SystemExit(1)

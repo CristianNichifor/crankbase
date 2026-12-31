@@ -227,9 +227,11 @@ class Loader(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("loader", type=Path)
     parser.add_argument("reader", type=Path)
     args, test_args = parser.parse_known_args()
     loader, reader = args.loader.resolve(), args.reader.resolve()
-    unittest.main(argv=[__file__, *test_args])
+    native_main(argv=[__file__, *test_args])

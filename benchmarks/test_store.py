@@ -194,8 +194,10 @@ class Store(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
     args, test_args = parser.parse_known_args()
     program = args.program.resolve()
-    unittest.main(argv=[__file__, *test_args])
+    native_main(argv=[__file__, *test_args])

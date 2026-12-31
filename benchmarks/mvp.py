@@ -14,9 +14,14 @@ import sys
 import tempfile
 import time
 
-from reader_gate import pinned_reader
-from column import revision
-from oracle import COLUMNS, PERIOD, expected
+if __package__:
+    from .reader_gate import pinned_reader
+    from .column import revision
+    from .oracle import COLUMNS, PERIOD, expected
+else:
+    from reader_gate import pinned_reader
+    from column import revision
+    from oracle import COLUMNS, PERIOD, expected
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = {"smoke": 256, "chunk": 65_536}

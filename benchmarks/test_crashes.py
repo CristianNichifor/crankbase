@@ -101,10 +101,12 @@ class CrashRecovery(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("loader", type=Path)
     parser.add_argument("reader", type=Path)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     loader, reader, smoke = args.loader.resolve(), args.reader.resolve(), args.smoke
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

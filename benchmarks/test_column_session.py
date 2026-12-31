@@ -161,10 +161,12 @@ class ColumnSession(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("session", "loader", "reader", "selective"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
     session, loader, reader, selective = (p.resolve() for p in
                                          (args.session, args.loader, args.reader, args.selective))
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

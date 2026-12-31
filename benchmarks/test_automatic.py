@@ -185,9 +185,11 @@ class AutomaticWriter(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from unit_report import native_main
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("automatic", type=Path)
     parser.add_argument("reader", type=Path)
     args = parser.parse_args()
     automatic, reader = args.automatic.resolve(), args.reader.resolve()
-    unittest.main(argv=[__file__])
+    native_main(argv=[__file__])

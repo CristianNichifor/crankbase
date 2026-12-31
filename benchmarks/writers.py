@@ -13,12 +13,48 @@ import time
 
 from mvp import ROOT, host, revision
 from test_loader import request
-from test_row import frame, word
+from test_row import checksum, frame, word
 from test_store import expected, FULL
 
 WIDTH = 1500
 APPENDS = 4
 FRAMES = 128
+BINARIES = ("column", "loader", "reader", "automatic", "session", "hybrid", "hotreader", "seal")
+
+
+def check_hashes(actual, names):
+    if (not isinstance(actual, dict) or set(actual) != set(names) or
+            any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)
+                for value in actual.values())):
+        raise ValueError("unexpected file names or invalid SHA-256")
+
+
+def validate_context(data, binaries):
+    for name in ("engine", "compiler"):
+        rev = data.get(name)
+        if (not isinstance(rev, dict) or not isinstance(rev.get("commit"), str) or
+                not re.fullmatch("[0-9a-f]{40}", rev["commit"]) or type(rev.get("dirty")) is not bool):
+            raise ValueError(f"invalid {name} revision")
+    info = data.get("host")
+    fields = ("platform", "machine", "cpu", "filesystem", "python", "clang", "cache")
+    if (not isinstance(info, dict) or type(info.get("engine_threads")) is not int or
+            info["engine_threads"] != 1 or
+            any(not isinstance(info.get(k), str) or not info[k].strip() for k in fields)):
+        raise ValueError("invalid benchmark host")
+    check_hashes(data.get("binary_sha256"), binaries)
+
+
+def row_store(records):
+    """Reconstruct both committed files from the independent frame model."""
+    wal = b"".join(records)
+    body = struct.pack("<5Q", 0x314D4252, 1, len(wal), FRAMES, checksum(wal))
+    manifest = body + word(checksum(body))
+    return {"wal_bytes": len(wal), "wal_sha256": hashlib.sha256(wal).hexdigest(),
+            "manifest_bytes": len(manifest), "manifest_sha256": hashlib.sha256(manifest).hexdigest()}
+
+
+def writer_records():
+    return [frame(i, i, [(i, i * 5, False)]) for i in range(1, FRAMES + 1)]
 
 
 def invoke(binary, folder, data, answer=None):
@@ -77,7 +113,7 @@ def column(work, bins):
 
 
 def row(work, bins):
-    records = [frame(i, i, [(i, i * 5, False)]) for i in range(1, FRAMES + 1)]
+    records = writer_records()
     data = b"".join(word(len(f)) + f for f in records)
     stats = {}
     for name in ("session", "automatic"):
@@ -113,13 +149,13 @@ def hybrid(work, bins):
 
 
 def groups(replies, limit):
-    if len(replies) != FRAMES:
+    if not isinstance(replies, (tuple, list)) or len(replies) != FRAMES:
         raise ValueError("missing replies")
     at = count = 0
     while at < FRAMES:
         end = replies[at]
         if (type(end) is not int or not at < end <= min(at + limit, FRAMES)
-                or any(seq != end for seq in replies[at:end])):
+                or any(type(seq) is not int or seq != end for seq in replies[at:end])):
             raise ValueError("invalid group acknowledgement")
         count += 1
         at = end
@@ -127,21 +163,27 @@ def groups(replies, limit):
 
 
 def render(data):
+    validate_context(data, BINARIES)
     col, rows, tail = data["column"], data["row"], data["hybrid"]
+    names = {"MANIFEST"} | {f"{prefix}{i:016x}" for prefix in "sc" for i in range(1, APPENDS + 2)}
+    check_hashes(col.get("sha256"), names)
     samples = [col["loader"], col["column"], rows["session"], rows["automatic"], *tail]
     if any(type(s["elapsed_ns"]) is not int or s["elapsed_ns"] <= 0 for s in samples):
         raise ValueError("invalid writer timing")
     metadata = sum(72 + 32 * n for n in range(1, APPENDS + 1))
     segment = 80 + 256 * WIDTH * 8
     for name, count in (("column", 1), ("loader", sum(range(1, APPENDS + 1)))):
-        if col[name]["file_bytes_read"] != metadata + count * segment:
+        if type(col[name]["file_bytes_read"]) is not int or col[name]["file_bytes_read"] != metadata + count * segment:
             raise ValueError("Column file reads differ from the expected validation passes")
-    if rows["session"]["sha256"] != rows["automatic"]["sha256"]:
-        raise ValueError("Row stores differ")
+    store = row_store(writer_records())
+    expected_files = {"ROW.WAL": store["wal_sha256"], "ROW.MANIFEST": store["manifest_sha256"]}
+    if any(rows[name]["sha256"] != expected_files for name in ("session", "automatic")):
+        raise ValueError("Row WAL or manifest differs from the workload")
     if [t["rows"] for t in tail] != [1, 17, 255, 256]:
         raise ValueError("wrong Hybrid tail sizes")
     for i, t in enumerate(tail, 1):
-        if t["wal_bytes"] != i * 20 + t["rows"] * WIDTH * 8 or t["manifest_bytes"] != 64:
+        if (any(type(t[k]) is not int for k in ("rows", "wal_bytes", "manifest_bytes")) or
+                t["wal_bytes"] != i * 20 + t["rows"] * WIDTH * 8 or t["manifest_bytes"] != 64):
             raise ValueError("wrong Hybrid footprint")
     lines = ["## Bounded writers", "", "| Path | Elapsed ms | Work verified |", "| --- | ---: | --- |"]
     for name, label in (("loader", "Column · fresh processes"), ("column", "Column · one session")):
@@ -151,8 +193,9 @@ def render(data):
         lines.append(f"| {label} | {rows[name]['elapsed_ns']/1e6:.3f} | {FRAMES} frames in {count} commits |")
     lines.extend(["", "Column appends four individual wide rows after a full page. Separate builds count "
                   "regular-file bytes including manifests. Both paths produce identical files. Row sends "
-                  "the same pipelined requests and compares WAL and manifest bytes. Times include process "
-                  "startup and exit, one sample per path.", "",
+                  "128 pipelined frames and checks both committed files against the independent model. "
+                  "Each time covers one complete trial including process startup and exit. "
+                  "Group counts reflect this trial only.", "",
                   "### Hybrid · 1,500 columns", "", "| Committed rows | WAL bytes | Manifest bytes | Latest append ms |",
                   "| ---: | ---: | ---: | ---: |"])
     for t in tail:
@@ -168,8 +211,7 @@ if __name__ == "__main__":
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
-    binaries = {name: args.bin_dir.resolve() / name / "program" for name in
-                ("column", "loader", "reader", "automatic", "session", "hybrid", "hotreader", "seal")}
+    binaries = {name: args.bin_dir.resolve() / name / "program" for name in BINARIES}
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         result = {"engine": revision(ROOT), "compiler": revision(args.compiler), "host": host(root),
