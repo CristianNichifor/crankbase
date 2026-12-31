@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import "core:io"
+import crc32c.{checksum}
+import layout.{SEED, hash_from}
+
+// Each round reads fresh bytes into the same allocation. Both algorithms
+// use the identical input. Alternate first access and keep I/O outside
+// the clock intervals. Include table generation in every CRC charge.
+fn main(system: host.Host) -> i32 {
+    let clock = time.monotonic(system)
+    mut heap = system_allocator()
+    mut data = buffer.fill(mut heap, 32 * (20 + 1500 * 8), 0 as u8) catch return 1
+    for round in 0..8 {
+        mut received: usize = 0
+        io.read_exact(ref system.stdin, mut data, mut received) catch return 1
+        if round % 2 == 0 {
+            let start = time.now(clock)
+            let fnv = hash_from(SEED, data)
+            let mid = time.now(clock)
+            let crc = checksum(data)
+            let end = time.now(clock)
+            print(fnv)
+            print(crc)
+            print(time.as_nanos(mid - start))
+            print(time.as_nanos(end - mid))
+        } else {
+            let start = time.now(clock)
+            let crc = checksum(data)
+            let mid = time.now(clock)
+            let fnv = hash_from(SEED, data)
+            let end = time.now(clock)
+            print(fnv)
+            print(crc)
+            print(time.as_nanos(end - mid))
+            print(time.as_nanos(mid - start))
+        }
+    }
+    mut extra = [1]u8 { 0 }
+    let n = io.read(ref system.stdin, mut extra) catch return 1
+    if n != 0 { return 1 }
+    return 0
+}

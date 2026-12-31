@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module crc32c
+
+// Reflected Castagnoli polynomial. This differs from the IEEE polynomial
+// used by the Column index. Each row skips one additional zero byte.
+const WORDS: usize = 8 * 256
+
+fn advance(value: u32) -> u32 {
+    mut v = value
+    for bit in 0..8 {
+        if (v & 1) != 0 {
+            v = (v >> 1) ^ 0x82f63b78
+        } else {
+            v >>= 1
+        }
+    }
+    return v
+}
+
+// Generate the 8 KiB table once per group. Short headers use the direct
+// recurrence so checking a length never requires building the table.
+pub fn checksum(data: []u8) -> u32 {
+    mut crc: u32 = 0xffffffff
+    if data.len < 256 {
+        for byte in data { crc = advance(crc ^ byte as u32) }
+        return crc ^ 0xffffffff
+    }
+    mut table = [WORDS]u32 { repeat 0 }
+    for i in 0..256 { table[i] = advance(i as u32) }
+    for i in 256..WORDS {
+        let v = table[i - 256]
+        table[i] = (v >> 8) ^ table[(v & 255) as usize]
+    }
+    let end = data.len - data.len % 8
+    mut i: usize = 0
+    while i < end {
+        let a = (crc ^ data[i] as u32) & 255
+        let b = ((crc >> 8) ^ data[i + 1] as u32) & 255
+        let c = ((crc >> 16) ^ data[i + 2] as u32) & 255
+        let d = (crc >> 24) ^ data[i + 3] as u32
+        let low = table[1792 + a as usize] ^ table[1536 + b as usize] ^ table[1280 + c as usize] ^ table[1024 + d as usize]
+        let high = table[768 + data[i + 4] as usize] ^ table[512 + data[i + 5] as usize] ^ table[256 + data[i + 6] as usize] ^ table[data[i + 7] as usize]
+        crc = low ^ high
+        i += 8
+    }
+    for byte in data[end..] {
+        crc = (crc >> 8) ^ table[((crc ^ byte as u32) & 255) as usize]
+    }
+    return crc ^ 0xffffffff
+}
+
+test "Castagnoli check values" {
+    assert_equal(checksum(""), 0)
+    assert_equal(checksum("123456789"), 0xe3069283)
+    let zeros = [32]u8 { repeat 0 }
+    assert_equal(checksum(zeros), 0x8a9136aa)
+}
+
+test "sliced blocks match the byte recurrence at unaligned boundaries and all tails" {
+    mut data = [265]u8 { repeat 0 }
+    for i in 0..data.len { data[i] = (i % 256) as u8 }
+    for n in 255..264 {
+        let bytes = data[1..n + 1]
+        mut crc: u32 = 0xffffffff
+        for byte in bytes { crc = advance(crc ^ byte as u32) }
+        assert_equal(checksum(bytes), crc ^ 0xffffffff)
+    }
+}

@@ -29,7 +29,7 @@ def fixture():
         replies.extend(struct.pack("<QQ", sequence, high))
         samples.append(dict(due_ns=due, send_ns=due+100, submitted_ns=due+150, end_ns=due+500,
                             sequence=sequence, high=high, outq_bytes=100))
-    return dict(clients=2, waves=2, samples=samples, reply_sha256=sha256(replies).hexdigest(),
+    return dict(clients=2, waves=2, client_nodelay=[1, 1], samples=samples, reply_sha256=sha256(replies).hexdigest(),
                 busy=None, retry=struct.pack("<QQ", 3, 4).hex(),
                 memory_after=[1, 4], memory=[dict(rss_kib=i, peak_kib=i) for i in (100, 200)],
                 manifest=head.hex(), manifest_sha256=sha256(head).hexdigest(), wal_bytes=len(wal),

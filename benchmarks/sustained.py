@@ -4,6 +4,7 @@
 from contextlib import ExitStack
 import hashlib
 from pathlib import Path
+import socket
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
@@ -50,16 +51,20 @@ def probe(peer, version):
     return reply.hex()
 
 
-def trial(root, compiler, bins, count, rounds, *, stdout=None):
+def trial(root, compiler, bins, count, rounds, *, period=PERIOD, stdout=None, stderr=None):
     folder = root / "store"
     folder.mkdir(parents=True)
     children = []
     rows = count * rounds
     points = sample_points(rows)
-    with serve(compiler, bins["updates"], root, places=count, on_start=children.append, stdout=stdout) as (first, _), ExitStack() as stack:
+    with serve(compiler, bins["updates"], root, places=count, on_start=children.append,
+               stdout=stdout, stderr=stderr) as (first, _), ExitStack() as stack:
         peers = connections(first, stack, count)
+        nodelay = [peer.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) for peer in peers]
+        if nodelay != [1] * count:
+            raise ValueError("client TCP_NODELAY is disabled")
         masks = writer_masks(children[0].pid)
-        data = drive(peers, PERIOD, children[0].pid, rows=rows, drain=DRAIN, sample_at=set(points),
+        data = drive(peers, period, children[0].pid, rows=rows, drain=DRAIN, sample_at=set(points),
                      request=lambda i: packet(i % count, i // count + 1))
         busy = probe(first, rounds + 1) if rows == LIMIT else None
         retry = probe(first, rounds)
@@ -70,19 +75,22 @@ def trial(root, compiler, bins, count, rounds, *, stdout=None):
     wal = folder / "VERSIONS.WAL"
     with wal.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
-    data.update(cpu_masks=masks, clients=count, waves=rounds, busy=busy, retry=retry, memory_after=points,
-                manifest=head.hex(), manifest_sha256=digest(head), current_sha256=digest(current),
+    data.update(cpu_masks=masks, client_nodelay=nodelay, clients=count, waves=rounds, busy=busy, retry=retry,
+                memory_after=points, manifest=head.hex(), manifest_sha256=digest(head), current_sha256=digest(current),
                 wal_bytes=wal.stat().st_size, wal_sha256=actual)
-    data["metrics"] = metrics(data, count, rounds)
+    data["metrics"] = metrics(data, count, rounds, period=period)
     return data
 
 
-def metrics(data, count, rounds):
+def metrics(data, count, rounds, *, period=PERIOD):
     rows = count * rounds
     points = sample_points(rows)
     if data["clients"] != count or data["waves"] != rounds or data["memory_after"] != points:
         raise ValueError("changed request or memory schedule")
-    records, groups = verify_schedule(data, count, PERIOD, rows, len(points), DRAIN)
+    flags = data.get("client_nodelay")
+    if flags != [1] * count or any(type(v) is not int for v in flags):
+        raise ValueError("unexpected client TCP_NODELAY trace")
+    records, groups = verify_schedule(data, count, period, rows, len(points), DRAIN)
     samples = data["samples"]
     if (data["busy"] != (REPLY.pack(0, rows).hex() if rows == LIMIT else None)
             or data["retry"] != REPLY.pack(samples[-count]["sequence"], rows).hex()):
@@ -104,7 +112,7 @@ def metrics(data, count, rounds):
             or struct.unpack_from("<6Q", head) != (0x314D5643, 1, rows * FRAME_BYTES, WIDTH, rows, 64)
             or struct.unpack_from("<Q", head, 56)[0] != checksum(head[:56])):
         raise ValueError("invalid version manifest")
-    elapsed = max(rounds * PERIOD, max(s["end_ns"] for s in samples))
+    elapsed = max(rounds * period, max(s["end_ns"] for s in samples))
     result = summarize([data], groups, samples, elapsed, max_pending(samples))
     result.update(elapsed_ns=elapsed, inserts=count, updates=rows - count)
     return result

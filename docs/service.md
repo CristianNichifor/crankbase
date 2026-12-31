@@ -138,3 +138,43 @@ input admission. It does not cap physical writes or schedule individual
 device operations. The separate checkpoint comparison spaces launches by
 at least 40 ms and reports missed slots, overlap and completed work.
 Neither experiment retires live versions or switches foreground snapshots.
+
+## TCP cadence and journal trials
+
+The Linux chunk receipt adds 54 short trials. Clients keep TCP_NODELAY
+enabled. Two test executables wrap accept4, check the inherited default
+and read back the chosen setting on every accepted socket. A third arm
+runs the release writer. Compare the two wrapped builds at the same
+peer count and spacing to isolate the option. Each pair uses opposite
+orders. The protocol and release runtime remain unchanged.
+
+Inter-arrival spacing determines offered load. It does not impose a
+latency floor. The driver records the scheduled time, first successful
+send attempt and complete reply separately. It waits for readiness or the
+next deadline. The server asks for at most 30 seconds in its readiness
+loop. Neither loop sleeps for 10 ms after every request. A reply observed
+just after a subsequent send may also reflect driver scheduling.
+
+The isolated CBJ1 experiment creates a new JOURNAL and syncs its directory
+entry once before timing. A little-endian group holds a 24-byte header,
+1–64 assigned CBU1 records and a 16-byte footer. The header stores CBJ1,
+CRC32C over the next two u64 fields, first sequence and count. The footer
+stores END1, CRC32C over the header and records, and the final sequence.
+The read-only scanner checks sequence continuity, versions per key and a
+65,536-record ceiling. It reports incomplete trailing bytes and refuses
+invalid complete groups. It never repairs or truncates the file.
+
+The trial feeds sixteen groups of 32 records. Both modes seal and sync
+each group. One also replaces and syncs a 64-byte marker before replying.
+This marker is a timing control. The scanner deliberately ignores it.
+Each receipt checks the exact file hashes and recovery output against
+independently generated records. A separate paired trial compares the
+existing FNV-1a digest and portable CRC32C on the same payloads. SHA-256
+protects evidence integrity separately.
+
+The live CVM1 writer retains its manifest. The test writer cannot resume
+a journal. A complete group can survive a failed publication or a lost
+reply. A valid shorter file can also hide a lost tail. Before adoption,
+define retry outcomes, distinguish a torn suffix from loss of acknowledged
+data under the chosen failure model, verify checkpoint ancestry and
+rotation, and inject failures across write, sync, recovery and repair.
