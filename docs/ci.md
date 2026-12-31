@@ -98,6 +98,7 @@ with `python3 benchmarks/summary.py DIRECTORY` under their original contract.
 | `native.jsonl` | Each deferred ID must subsequently pass against a native build. Both vector builds run. Repeated methods count once. |
 | `checks.json` | Required Linux step outcomes and fault totals checked against the event sequences. Fault cases, Python methods and job steps are different units. |
 | `proof.json` | Selected profile and options, revisions, run attempt, byte sizes and SHA-256 for the expected files. |
+| `service.json` | [Scheduled TCP writes, burst saturation, checkpoint interference and process recovery](service.md). |
 | `resident.json` | Observed reply hashes for each projection path including warm-up. Row writes use pipes. A four-request send measures time to its final durable reply. Hybrid appends include process startup. |
 
 When comparing latency, first hold the checksum implementation fixed.

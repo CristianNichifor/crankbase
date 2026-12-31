@@ -17,7 +17,7 @@ from summary import load_json, require
 
 PEERS = "4c2ab07d8df92d5a29aba873db8167ba6960bb0c"
 CANDIDATE = "ebcd2340f1e16b7bc75ac06e21d9d0bd2b0a8a47"
-TEST_FILES = """native.jsonl units.json checks.json mvp.json loader/column-session.txt row-store/automatic.txt
+TEST_FILES = """row-store/tcp.txt hybrid/checkpoint-recovery.txt native.jsonl units.json checks.json mvp.json loader/column-session.txt row-store/automatic.txt
 hybrid/recovery.txt query/stages.csv indexer/recovery.txt loader/recovery.txt
 loader/ingest-recovery.txt row-store/recovery.txt row-store/schedule.json
 row-store/session-recovery.txt vector/host.txt vector/disassembly.txt vector/samples.csv
@@ -51,7 +51,7 @@ def required(meta):
     if meta["profile"] != "chunk":
         require(not options and meta["profile"] in ("full", "scale-sim"), "invalid generated profile")
         return files
-    files.update(summary.CHUNK_FILES, ["resident.json"])
+    files.update(summary.CHUNK_FILES, ["resident.json", "service.json"])
     if "databases" in options:
         files.add("databases.json")
     if "kernel_trials" in options:
@@ -121,6 +121,14 @@ def replay(root, meta):
         mode = "matrix" if "append_matrix" in meta["options"] else "smoke"
         require(receipt("appends.json")["profile"] == mode, "wrong append matrix")
     sections = [summary.render_directory(root, ci=True)]
+    if chunk:
+        import service
+        workload = receipt("service.json")
+        resident = receipt("resident.json")
+        for key in ("server", "loader", "hybrid"):
+            require(workload["binary_sha256"][key] == resident["binary_sha256"][key],
+                    f"{key} binary differs across trials")
+        sections.append(service.render(workload, meta["profile"]))
     if "databases" in meta["options"]:
         import databases
         data = receipt("databases.json")

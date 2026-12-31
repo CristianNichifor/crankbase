@@ -14,6 +14,10 @@ CHECKS = {
     "row_recovery": "Row recovery, grouped writes and pinned readers",
     "automatic": "Automatic Row grouping and recovery",
     "hybrid": "Hybrid wide-row log recovery and replay",
+    "row_tcp": "Row loopback inserts and retries",
+    "tcp_faults": "Row and Hybrid TCP recovery after acknowledgement",
+    "hybrid_tcp": "Hybrid loopback wide writes and replay",
+    "checkpoint": "Hybrid compact checkpoints, restore and interrupted replacement",
     "exports": "Freestanding entry points and object sizes",
     "pages": "Native page operations against seeded rows",
     "query": "Queries over prebuilt pages",
@@ -32,8 +36,8 @@ CHECKS = {
     "persist": "Persisted snapshot replay across a logical chunk",
 }
 
-# Capture only events targeted by each sweep. The persistent Row writer
-# records setup too, but injects faults only during its second group.
+# Capture only events targeted by each sweep. The Row session and TCP
+# server record setup too, but inject faults only during the second commit.
 TRACES = {
     "row_recovery": {
         "row-store/recovery.txt": (r"row first events=(DFDWFRDDWFWFRDD) cases=",
@@ -42,6 +46,10 @@ TRACES = {
             r"session groups=2 first_events=DFDWFRDDWFWFRDD second_events=(WFWFRDD) second_fault_cases=",),
     },
     "automatic": {"row-store/automatic.txt": (r"automatic events=(DWFWFRDD) cases=",)},
+    "tcp_faults": {"row-store/tcp.txt": (
+        r"tcp first_events=DFDWFRDDWFWFRDD second_events=(WFWFRDD) cases=",
+        r"hybrid-tcp first_events=DFDWFRDDWFWFRDD second_events=(WFWFRDD) cases=",)},
+    "checkpoint": {"hybrid/checkpoint-recovery.txt": (r"checkpoint prior=1 next=17 events=(DWFRDD) cases=",)},
     "hybrid": {"hybrid/recovery.txt": (r"hybrid first events=(DFDWFRDDWFWFRDD) cases=",
                                        r"hybrid second events=(DWFWFRDD) cases=")},
     "column_session": {"loader/column-session.txt": (r"column session events=(W+FD*W+FRDD+W+FRDD+) cases=",)},

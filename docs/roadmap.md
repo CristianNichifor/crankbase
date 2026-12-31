@@ -173,7 +173,7 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
    cycle. The [scorecard](ci.md#scorecard-and-regression-baseline)
    compares session acknowledgements with fresh-process writes.
    [Automatic grouping](row.md#automatic-group-commit) coalesces buffered
-   requests on one stream. P0 still needs separate queue and sync timings
+   requests on one stream. [Loopback inserts](service.md) coalesce ready peers and verify durable replies through controlled process crashes. P0 still needs separate queue and sync timings
    and a sustained workload beyond the fixed history limit.
    Keep the arena bounded, reject overflow before publication and never
    acknowledge a batch before its sync succeeds. Define checkpoint
@@ -186,8 +186,8 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
    concurrent queries against their original snapshot while measuring scan
    throughput, commit latency and compaction backlog together.
    CI measures the WAL footprint at 1, 17, 255 and 256 rows. Seal full 256-row pages within the
-   65,536-row chunk. Test a compact, versioned forced checkpoint at 1,
-   17 and 255 rows. Verify recovery across each switch, including pinned
+   65,536-row chunk. The [compact checkpoint](hybrid.md#compact-partial-checkpoints) covers 1,
+   17, 255 and 256 rows. It retains the full WAL. Next, implement atomic rotation. Verify recovery across each switch, including pinned
    readers and retries, before adopting any new disk format. Today's
    key/value WAL cannot represent a 1,500-column row.
 

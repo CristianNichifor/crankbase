@@ -269,6 +269,42 @@ jobs:
           clang -std=gnu11 -O1 "$out/main/module.c" benchmarks/faults.c \
             -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
           python3 benchmarks/test_hybrid_crashes.py "$out/faults" "$out/reader/program" | tee "$out/recovery.txt"
+      - name: Row · verify loopback insert replies
+        id: row_tcp
+        run: |
+          out="$RUNNER_TEMP/row-store"
+          reader="$out/reader-1MiB/program"
+          ../crank-lang/crank build engine/row/server.crk --target native --release --memory-limit 1MiB -o "$out/server"
+          python3 benchmarks/test_row_server.py ../crank-lang "$out/server/program" "$reader"
+          clang -std=gnu11 -O1 "$out/server/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/tcp-faults"
+      - name: Hybrid · verify loopback wide writes and replay
+        id: hybrid_tcp
+        run: |
+          out="$RUNNER_TEMP/hybrid"
+          ../crank-lang/crank build engine/hybrid/server.crk --target native --release --memory-limit 8MiB -o "$out/server"
+          python3 benchmarks/test_hybrid_server.py ../crank-lang "$out/server/program" "$out/reader/program"
+      - name: Row and Hybrid · interrupt durable TCP writes after a confirmed insert
+        id: tcp_faults
+        run: |
+          out="$RUNNER_TEMP/hybrid"
+          row="$RUNNER_TEMP/row-store"
+          clang -std=gnu11 -O1 "$out/server/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/tcp-faults"
+          python3 benchmarks/test_tcp_crashes.py ../crank-lang "$row/tcp-faults" "$row/reader-1MiB/program" \
+            "$out/tcp-faults" "$out/reader/program" | tee "$row/tcp.txt"
+      - name: Hybrid · verify compact checkpoints, restore and interrupted replacement
+        id: checkpoint
+        run: |
+          out="$RUNNER_TEMP/hybrid"
+          for entry in checkpoint restore; do
+            ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
+          done
+          python3 benchmarks/test_checkpoint.py "$out/main/program" "$out/checkpoint/program" "$out/restore/program"
+          clang -std=gnu11 -O1 "$out/checkpoint/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/checkpoint-faults"
+          python3 benchmarks/test_checkpoint_crashes.py "$out/main/program" "$out/checkpoint-faults" "$out/restore/program" \
+            | tee "$out/checkpoint-recovery.txt"
       - name: Check both vector builds and sample the hosted kernel
         id: simd
         run: bash benchmarks/vector.sh ../crank-lang "$RUNNER_TEMP/vector"
@@ -341,7 +377,9 @@ jobs:
             ${{ runner.temp }}/tail/conversions.csv
             ${{ runner.temp }}/loader/column-session.txt
             ${{ runner.temp }}/row-store/automatic.txt
+            ${{ runner.temp }}/row-store/tcp.txt
             ${{ runner.temp }}/hybrid/recovery.txt
+            ${{ runner.temp }}/hybrid/checkpoint-recovery.txt
             ${{ runner.temp }}/query/stages.csv
             ${{ runner.temp }}/indexer/recovery.txt
             ${{ runner.temp }}/loader/recovery.txt

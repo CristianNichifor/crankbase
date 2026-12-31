@@ -56,3 +56,32 @@ remain open. Reading both copies as independent rows would double-count
 the exported page. The [fault tests](../benchmarks/test_hybrid_crashes.py)
 exercise process interruption and I/O failures. Device power loss remains
 untested.
+
+## Compact partial checkpoints
+
+The [checkpoint program](../engine/hybrid/checkpoint.crk) takes an exclusive
+`HYBRID.CHECKPOINT.WRITER` marker, pins a nonempty published prefix, verifies
+it and transposes live values into an unpadded column-major file. It replaces
+`HYBRID.CHECKPOINT` atomically, syncs the directory and prints the row count.
+It can overlap appends because published WAL bytes remain immutable.
+
+The file contains little-endian u64 magic 0x31504348 and version 1, the
+64-byte source manifest, live u64 values at an eight-byte stride per row
+within each column, then FNV-1a over the preceding bytes. The column stride
+is eight times the live row count. The [restore program](../engine/hybrid/restore.crk)
+opens one version, checks the envelope, dimensions, length and checksum
+and emits the exact row-major payload. It can read a checkpoint without
+the source WAL. It does not reconstruct batch identities or install a
+replacement writer history.
+
+| Rows at width 1,500 | Live bytes | Checkpoint file |
+| ---: | ---: | ---: |
+| 1 | 12,000 | 12,088 |
+| 17 | 204,000 | 204,088 |
+| 255 | 3,060,000 | 3,060,088 |
+| 256 | 3,072,000 | 3,072,088 |
+
+The WAL and manifest remain authoritative and count toward total storage.
+Repeated full-prefix checkpointing rewrites prior values. The existing
+full-page seal and Column segment formats remain unchanged.
+See [loopback writes and interference tests](service.md).

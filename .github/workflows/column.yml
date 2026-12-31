@@ -189,6 +189,24 @@ jobs:
         run: |
           python3 benchmarks/resident.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \
             --receipt "$RUNNER_TEMP/resident.json" > /dev/null
+      - name: Build bounded TCP writers and checkpoint tools
+        if: env.PROFILE == 'chunk'
+        run: |
+          for pair in row/server:rowserver row/reader:rowreader hybrid/server:hybridserver hybrid/checkpoint:checkpoint hybrid/restore:restore; do
+            limit=8MiB
+            if [[ "$pair" == row/* ]]; then limit=1MiB; fi
+            ../crank-lang/crank build "engine/${pair%:*}.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/${pair#*:}"
+          done
+          for pair in rowserver:rowgate hybridserver:hybridgate checkpoint:checkgate; do
+            mkdir -p "$RUNNER_TEMP/${pair#*:}"
+            clang -std=gnu11 -O1 "$RUNNER_TEMP/${pair%:*}/module.c" benchmarks/crash_gate.c \
+              -Wl,--wrap=write -lm -o "$RUNNER_TEMP/${pair#*:}/program"
+          done
+      - name: Stress scheduled TCP inserts, saturation, foreground queries and restart
+        if: env.PROFILE == 'chunk'
+        run: |
+          python3 benchmarks/service.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \
+            --receipt "$RUNNER_TEMP/service.json" > /dev/null
       - name: Check out the isolated SIMD trial compiler
         if: inputs.kernel_trials
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -252,6 +270,7 @@ jobs:
             ${{ runner.temp }}/widths.json
             ${{ runner.temp }}/writers.json
             ${{ runner.temp }}/resident.json
+            ${{ runner.temp }}/service.json
             ${{ runner.temp }}/row-store/latency.json
             ${{ runner.temp }}/row-store/session.json
           if-no-files-found: error
