@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Experimental CBU1 service for up to 4,096 peers sharing 64 input slots.
+// Both reply words zero mean Busy due to slot exhaustion, more than
+// 15 ms assembling a frame, or the 15 ms cooldown after a slow commit.
+// Retry the same version on the same socket.
+import "core:host"
+import admission.{launch}
+
+fn main(system: host.Host) -> i32 {
+    return launch(15, move system)
+}

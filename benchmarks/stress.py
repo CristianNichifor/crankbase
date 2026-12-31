@@ -120,7 +120,7 @@ def drive(peers, period, pid, *, rows=None, request=None, sample_at=None, drain=
                 sample["submitted_ns"] = perf_counter_ns() - start
                 sample["outq_bytes"] = struct.unpack("i", ioctl(peer, TIOCOUTQ, bytes(4)))[0]
                 sending[i] += count
-    return dict(samples=samples, reply_sha256=digest(b"".join(replies)), memory=rss)
+    return dict(start_ns=start, samples=samples, reply_sha256=digest(b"".join(replies)), memory=rss)
 
 
 def overflow(peers):

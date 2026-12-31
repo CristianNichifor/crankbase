@@ -186,14 +186,60 @@ absence of a second, exact bytes and scanner output in both marker modes.
 After EIO a complete second group can remain visible in the page cache.
 These eight combinations are separate from the event-trace fault total.
 
-The live CVM1 writer retains its manifest. The test writer cannot resume
-a journal. A complete group can survive a failed publication or a lost
-reply. A valid shorter file can also hide a lost tail. Before adoption,
-define retry outcomes, distinguish a torn suffix from loss of acknowledged
-data under the chosen failure model, verify checkpoint ancestry and
-rotation, and inject failures across write, sync, recovery and repair.
+## Persistent CBJ2 writer
+
+The opt-in [CBJ2 service](../engine/hybrid/journal_server.crk) accepts CBU1
+updates from up to 64 peers. Use a dedicated empty store. Both writers take
+the same VERSIONS.WRITER lock and refuse the other format. There is no
+migration. After a crash, confirm the writer has exited before removing
+a stale lock. Keep offline tools out of the active store.
+
+On open, the writer validates and replays complete groups, rebuilds the
+latest values, then syncs the journal and directory. Each new group needs
+one journal sync before replies. An uncertain append closes the session.
+A complete group may survive a lost reply. Retry the identical latest
+version to recover its sequence. Torn or corrupt tails prevent startup.
+There is no automatic repair. Loss of an entire final group can leave a
+valid shorter file. An independent durable watermark, checkpoint ancestry
+and rotation remain open before replacing the default CVM1 path.
+
+The paired chunk trial uses fresh stores and 4,096 scheduled updates per
+run in CVM1, CBJ2, CBJ2, CVM1 order. Verify all 64 latest retries after
+restart and compare reconstructed file hashes. These short trials exclude
+restart and do not estimate sustained capacity.
+
+## Sustained write stalls
+
+A second 64-peer CVM1 run captures Linux monotonic timestamps around
+fsync and epoll_wait. The [wrapper](../benchmarks/stall_trace.c) reserves
+20 MiB of virtual trace space outside the tracked heap and adds system
+calls. Use the plain build for release measurements. Replay checks the
+event digest and startup sequence, then one WAL, one manifest and two
+directory syncs per published group.
+
+The receipt aligns each reply gap over 100 ms with full syscall durations,
+clipped sync overlap and process context switch deltas between observed
+samples. A long gap between epoll returns includes processing outside
+epoll. Zero wake gap can mean fewer than two returns. Switches alone
+cannot identify CPU steal. A scheduled request can wait in the client,
+socket buffers or server. Submitted means the final byte reached the
+local TCP stack.
+
+In the [earlier dev run](https://github.com/CristianNichifor/crankbase/actions/runs/53034932628),
+12,480 scheduled requests awaited replies immediately before the 405 ms
+gap ended. Of these, 9,536 had been submitted. The final wave brought
+outstanding requests to 10,082. Queues can persist across many reply
+gaps. This run lacked syscall instrumentation.
 
 ## Bounded peer admission
+
+The optional [pressure writer](../engine/hybrid/pressure.crk) returns
+Busy (0, 0) before staging when frame assembly exceeds 15 ms from first
+observed readiness. A publication longer than 15 ms triggers a 15 ms
+cooldown for new admissions. Retry the identical version after backoff.
+Staged requests still await publication. This policy includes delays
+between fragments, excludes unseen socket queue time and cannot interrupt
+a blocking sync. It gives no end-to-end latency guarantee.
 
 The optional [admission writer](../engine/hybrid/admission.crk) accepts up
 to 4,096 loopback peers. The standard writers retain their 64-peer limit.

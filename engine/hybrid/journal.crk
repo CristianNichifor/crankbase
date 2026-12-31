@@ -108,7 +108,7 @@ fn group_rows(comptime V: usize, header: []u8, first: u64) -> JournalError!usize
     return rows as usize
 }
 
-fn verify(comptime V: usize, frame: []u8, first: u64, rows: usize, versions: mut []u64) -> JournalError!void where V >= CBJ1, V <= CBJ2 {
+fn verify(comptime V: usize, frame: []u8, first: u64, rows: usize, versions: mut []u64, latest: mut []u8) -> JournalError!void where V >= CBJ1, V <= CBJ2 {
     let end = HEADER + rows * FRAME
     let high = try binary.read_u64(frame, frame.len - 8, binary.Endian.Little)
     if high != first + rows as u64 - 1 { fail JournalError.BadGroup }
@@ -124,6 +124,10 @@ fn verify(comptime V: usize, frame: []u8, first: u64, rows: usize, versions: mut
         let record = try update(frame[start..start + FRAME], first + i as u64)
         if record.version != versions[record.key] + 1 { fail JournalError.BadGroup }
         versions[record.key] = record.version
+        if latest.len != 0 {
+            let at = record.key * FRAME
+            for j in 0..FRAME { latest[at + j] = frame[start + j] }
+        }
     }
 }
 
@@ -131,13 +135,22 @@ fn verify(comptime V: usize, frame: []u8, first: u64, rows: usize, versions: mut
 // observed bytes only. No local checksum can prove a missing tail was never
 // acknowledged or that a complete group reached stable storage.
 pub fn scan(comptime V: usize, folder: ref host.DirectoryAccess) -> JournalError!Prefix where V >= CBJ1, V <= CBJ2 {
+    mut versions = [KEYS]u64 { repeat 0 }
+    mut empty = [1]u8 { 0 }
+    return try replay_journal(V, ref folder, mut versions, mut empty[0..0])
+}
+
+// A writer can rebuild the retry cache during validation. Never use partial
+// outputs after a failure or when the scanner reports an incomplete tail.
+pub fn replay_journal(comptime V: usize, folder: ref host.DirectoryAccess, versions: mut []u64, latest: mut []u8) -> JournalError!Prefix where V >= CBJ1, V <= CBJ2 {
+    if versions.len != KEYS or (latest.len != 0 and latest.len != KEYS * FRAME) { fail JournalError.BadGroup }
+    for i in 0..KEYS { versions[i] = 0 }
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "JOURNAL")
     mut file = try dir.open_read(ref folder, ref name)
     defer fs.discard(move file)
     let length = try fs.size(ref file)
     mut frame = try buffer.fill(mut heap, HEADER + GROUP * FRAME + footer_bytes(V), 0 as u8)
-    mut versions = [KEYS]u64 { repeat 0 }
     mut result = Prefix { groups: 0, rows: 0, valid_bytes: 0, trailing_bytes: length }
     while result.trailing_bytes >= HEADER as u64 {
         try fs.read_exact(mut file, mut frame[0..HEADER])
@@ -146,7 +159,7 @@ pub fn scan(comptime V: usize, folder: ref host.DirectoryAccess) -> JournalError
         let size = HEADER + rows * FRAME + footer_bytes(V)
         if result.trailing_bytes < size as u64 { break }
         try fs.read_exact(mut file, mut frame[HEADER..size])
-        try verify(V, frame[0..size], first, rows, mut versions)
+        try verify(V, frame[0..size], first, rows, mut versions, mut latest)
         result.groups += 1
         result.rows += rows
         result.valid_bytes += size as u64
@@ -179,7 +192,8 @@ test "both journal versions match independent first-update fixtures" {
     assert_equal(try binary.read_u32(frame, HEADER + FRAME + 4, binary.Endian.Little), 0x5c1cd14d)
     assert_equal(try group_rows(CBJ1, frame[0..HEADER], 1), 1)
     mut versions = [KEYS]u64 { repeat 0 }
-    try verify(CBJ1, frame[0..HEADER + FRAME + FOOTER], 1, 1, mut versions)
+    mut empty = [1]u8 { 0 }
+    try verify(CBJ1, frame[0..HEADER + FRAME + FOOTER], 1, 1, mut versions, mut empty[0..0])
     assert_equal(versions[0], 1)
 
     versions[0] = 0
@@ -187,6 +201,6 @@ test "both journal versions match independent first-update fixtures" {
     assert_equal(try binary.read_u32(frame, 4, binary.Endian.Little), 0xf940ea33)
     assert_equal(try binary.read_u64(frame, HEADER + FRAME + 4, binary.Endian.Little), 0xc6782ea6d18ada86)
     assert_equal(try group_rows(CBJ2, frame[0..HEADER], 1), 1)
-    try verify(CBJ2, frame, 1, 1, mut versions)
+    try verify(CBJ2, frame, 1, 1, mut versions, mut empty[0..0])
     assert_equal(versions[0], 1)
 }

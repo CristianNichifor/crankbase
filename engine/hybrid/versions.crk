@@ -34,6 +34,7 @@ type Commit { rows: usize, digest: u64 }
 
 pub type Versions {
     rows: usize
+    private journal: bool
     private committed: Commit
     private versions: [KEYS]u64
 }
@@ -144,7 +145,7 @@ fn validate(file: mut host.FileAccess, head: Commit, latest: mut []u8) -> Versio
     if latest.len != KEYS * FRAME { fail VersionError.BadBuffer }
     if try fs.size(ref file) < (head.rows * FRAME) as u64 { fail VersionError.BadHistory }
     mut heap = system_allocator()
-    mut state = Versions { rows: 0, committed: head, versions: [KEYS]u64 { repeat 0 } }
+    mut state = Versions { rows: 0, journal: false, committed: head, versions: [KEYS]u64 { repeat 0 } }
     mut frame = try buffer.fill(mut heap, FRAME, 0 as u8)
     mut digest = SEED
     for i in 0..head.rows {
@@ -159,6 +160,12 @@ fn validate(file: mut host.FileAccess, head: Commit, latest: mut []u8) -> Versio
 
 // Caller holds VERSIONS.WRITER from before reopening through last reply.
 pub fn reopen(folder: ref host.DirectoryAccess, latest: mut []u8) -> VersionError!Versions {
+    // Both writer formats acquire the same lock before checking the store.
+    mut heap = system_allocator()
+    let entries = try dir.entries(ref folder, mut heap)
+    for i in 0..dir.count(entries) {
+        if dir.name(entries, i) == "JOURNAL" { fail VersionError.BadHistory }
+    }
     let head = read_manifest(ref folder) catch |why| {
         if why != VersionError.NotFound { fail why }
         try extend(ref folder, 0, "")
@@ -168,6 +175,27 @@ pub fn reopen(folder: ref host.DirectoryAccess, latest: mut []u8) -> VersionErro
         return try replay(ref folder, empty, mut latest)
     }
     return try replay(ref folder, head, mut latest)
+}
+
+// The journal scanner has already checked each sequence and version.
+// Only the CVM1 writer needs a rolling digest in its publication state.
+pub fn from_journal(rows: usize, counters: [KEYS]u64) -> VersionError!Versions {
+    if rows > LIMIT { fail VersionError.BadHistory }
+    mut total: u64 = 0
+    for v in counters {
+        if v > rows as u64 { fail VersionError.BadHistory }
+        total += v
+    }
+    if total != rows as u64 { fail VersionError.BadHistory }
+    return Versions { rows, journal: true, committed: Commit { rows, digest: 0 }, versions: counters }
+}
+
+pub fn journal_high(state: ref Versions) -> usize { return state.committed.rows }
+
+// Called only after the entire sealed journal group is durable.
+pub fn mark_synced(state: mut Versions) -> VersionError!void {
+    if !state.journal { fail VersionError.BadHistory }
+    state.committed.rows = state.rows
 }
 
 // 0 rejects malformed or conflicting updates, LIMIT+1 signals capacity.
@@ -200,6 +228,7 @@ pub fn stage_update(state: mut Versions, latest: mut []u8, group: mut []u8, requ
 // On any failure discard the staged state and reopen before retrying.
 pub fn publish_updates(folder: ref host.DirectoryAccess, state: mut Versions, group: []u8) -> VersionError!void {
     let before = state.committed
+    if state.journal { fail VersionError.BadHistory }
     if state.rows == before.rows { return }
     let size = (state.rows - before.rows) * FRAME
     if size > GROUP * FRAME or size > group.len { fail VersionError.BadBuffer }

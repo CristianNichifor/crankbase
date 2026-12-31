@@ -15,6 +15,12 @@ proceed in parallel without delaying this milestone.
 
 [Read-only tenant routing and idle memory](service.md#tenant-routing-and-idle-memory)
 
+[Sustained stall diagnostics](service.md#sustained-write-stalls) and
+[experimental CBJ2 TCP recovery](service.md#persistent-cbj2-writer)
+now support paired trials. Next compare full-duration runs, measure
+Busy retries under sustained pressure and specify durable checkpoint
+ancestry before changing the default writer.
+
 ## What runs today
 
 The [Column guide](column.md) explains how to run the generated scan and

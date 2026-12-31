@@ -16,6 +16,8 @@ CHECKS = {
     "hybrid": "Hybrid wide-row log recovery and replay",
     "row_tcp": "Row loopback inserts and retries",
     "tcp_faults": "Row and Hybrid TCP recovery after acknowledgement",
+    "pressure": "Hybrid slow sync, delayed admission and Busy retry",
+    "journal_server": "Hybrid CBJ2 TCP durability and restart",
     "admission": "Hybrid admission, Busy retries and slot reuse",
     "tenants": "Tenant selection, checkpoint routing and snapshot pinning",
     "journal": "Experimental journal recovery, corruption and interruption",

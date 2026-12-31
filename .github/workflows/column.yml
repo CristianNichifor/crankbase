@@ -193,7 +193,7 @@ jobs:
         if: env.PROFILE == 'chunk'
         run: |
           for pair in row/server:rowserver row/reader:rowreader hybrid/server:hybridserver hybrid/checkpoint:checkpoint hybrid/restore:restore \
-                      hybrid/updates:updates hybrid/current:current hybrid/archive:archive \
+                      hybrid/journal_server:journal_server hybrid/updates:updates hybrid/current:current hybrid/archive:archive \
                       hybrid/tenants:tenants hybrid/journal64_trial:journal64_trial hybrid/recover64:recover64 \
                       hybrid/admission:admission hybrid/journal_trial:journal_trial hybrid/digest_trial:digest_trial hybrid/recover:recover \
                       hybrid/blocked:blocked hybrid/paced:paced column/sliced:sliced; do
@@ -201,6 +201,8 @@ jobs:
             if [[ "$pair" == row/* ]]; then limit=1MiB; fi
             ../crank-lang/crank build "engine/${pair%:*}.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/${pair#*:}"
           done
+          mkdir -p "$RUNNER_TEMP/stall"
+          clang -std=gnu11 -O3 "$RUNNER_TEMP/updates/module.c" benchmarks/stall_trace.c -Wl,--wrap=fsync -Wl,--wrap=epoll_wait -lm -o "$RUNNER_TEMP/stall/program"
           mkdir -p "$RUNNER_TEMP/policy"
           clang -std=gnu11 -O3 "$RUNNER_TEMP/admission/module.c" benchmarks/socket_policy.c \
             -Wl,--wrap=accept4 -lm -o "$RUNNER_TEMP/policy/program"
