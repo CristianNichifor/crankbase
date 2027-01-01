@@ -24,7 +24,9 @@ pub error FilterError {
 }
 
 type Scan { rows: usize, tag: usize, payload: []u64 }
-type Stats { low: u64, high: u64, runs: usize, previous: u64, matched: usize }
+pub type RangeStats { rows: usize, low: u64, high: u64, runs: usize, max_delta: u64, nondecreasing: bool }
+pub type RangeResult { matched: usize, stats: RangeStats }
+type Stats { low: u64, high: u64, runs: usize, previous: u64, matched: usize, max_delta: u64, nondecreasing: bool }
 
 fn checksum(words: []u64) -> u64 {
     mut state = SEED
@@ -60,6 +62,14 @@ fn record(row: usize, value: u64, nulls: []u8, lower: u64, upper: u64, staged: m
     if value < stats.low { stats.low = value }
     if value > stats.high { stats.high = value }
     if row == 0 or value != stats.previous { stats.runs += 1 }
+    if row != 0 {
+        if value < stats.previous {
+            stats.nondecreasing = false
+        } else {
+            let delta = value - stats.previous
+            if delta > stats.max_delta { stats.max_delta = delta }
+        }
+    }
     stats.previous = value
     if null_at(nulls, row) {
         if value != 0 { fail FilterError.BadNulls }
@@ -109,12 +119,12 @@ fn visit_runs(rows: usize, payload: []u64, nulls: []u8, lower: u64, upper: u64, 
 // Select matching non-NULL rows from a checksummed density block without
 // expanding its values. Four u64 words cover all 256 row positions.
 // Validation and selection stage privately so mask is untouched on error.
-pub fn select_range(encoded: []u64, nulls: []u8, lower: u64, upper: u64, mask: mut []u64) -> FilterError!usize {
+pub fn density_select_range_stats(encoded: []u64, nulls: []u8, lower: u64, upper: u64, mask: mut []u64) -> FilterError!RangeResult {
     let block = try scan_header(encoded, nulls, mask)
     let end = encoded.len - 1
     let tag = block.tag
     mut staged = [MASK_WORDS]u64 { repeat 0 }
-    mut stats = Stats { low: int.max_value(u64), high: 0, runs: 0, previous: 0, matched: 0 }
+    mut stats = Stats { low: int.max_value(u64), high: 0, runs: 0, previous: 0, matched: 0, max_delta: 0, nondecreasing: true }
 
     if tag == ZERO {
         if block.payload.len != 0 { fail FilterError.BadShape }
@@ -139,7 +149,15 @@ pub fn select_range(encoded: []u64, nulls: []u8, lower: u64, upper: u64, mask: m
     let expected = canonical_tag(block.rows, stats.low, stats.high, stats.runs) catch fail FilterError.BadEncoding
     if tag != expected { fail FilterError.BadEncoding }
     for i in 0..MASK_WORDS { mask[i] = staged[i] }
-    return stats.matched
+    return RangeResult {
+        matched: stats.matched,
+        stats: RangeStats { rows: block.rows, low: stats.low, high: stats.high, runs: stats.runs, max_delta: stats.max_delta, nondecreasing: stats.nondecreasing },
+    }
+}
+
+pub fn select_range(encoded: []u64, nulls: []u8, lower: u64, upper: u64, mask: mut []u64) -> FilterError!usize {
+    let result = try density_select_range_stats(encoded, nulls, lower, upper, mut mask)
+    return result.matched
 }
 
 fn expected_mask(values: []u64, nulls: []u8, lower: u64, upper: u64, mask: mut []u64) -> usize {

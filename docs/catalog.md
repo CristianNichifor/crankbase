@@ -134,3 +134,21 @@ Dictionary matching checks the entry and scans codes without expanding
 all strings. Validation still covers the full page. These bounds and
 integrity checks do not establish a speedup or a compression ratio on
 other workloads.
+
+## Optional monotone delta pages
+
+Use `pack` and a newline with the same input as `put` to publish
+CBTP0003. Variable blocks use the CBTP0002 rules. Each numeric block
+adds a mode byte after its null bitmap. Mode zero keeps the adaptive
+integer encoding. Mode one stores the [adjacent deltas](integer-scan.md)
+when all rows are present, values are nondecreasing and the complete
+delta block takes strictly fewer words. Equal neighbors are legal.
+A tie, any NULL or a decrease selects mode zero.
+
+Range evaluation checks the choice while scanning. For a density
+block, the reader tracks order and maximum adjacent difference.
+For a delta block it tracks extrema and run count to compute the
+canonical density size. A mismatched mode fails before returning any
+row mask. Other operations may reconstruct a bounded column. All
+versions retain whole-page verification and immutable retry semantics.
+Old readers require their original page versions.

@@ -10,7 +10,7 @@ import "core:path"
 import catalog.{MAX_CATALOG_BYTES, empty_catalog}
 import catalog_store.{read}
 import layout.{SEED}
-import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, Range, Selection, filter_page, match_page, pack_version, unpack, hash_from}
+import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, Range, Selection, filter_page, match_page, pack_version, pack_adaptive, unpack, hash_from}
 
 // Reserve five bytes for the command and one extra byte to detect overflow.
 const LIMIT: usize = MAX_RAW_BYTES + 5
@@ -41,9 +41,15 @@ fn publish(folder: ref host.DirectoryAccess, request: mut []u8, used_bytes: usiz
     if used == 0 { return 1 }
     let digest = hash_from(SEED, stored[0..used])
     let dictionary = request[0] == 'd'
+    let adaptive = used_bytes >= 5 and request[0..5] == "pack\n"
     mut start: usize = 4
-    if dictionary { start = 5 }
-    let size = pack_version(ref schema, digest, request[start..used_bytes], mut encoded, dictionary) catch { return 1 }
+    if dictionary or adaptive { start = 5 }
+    mut size: usize = 0
+    if adaptive {
+        size = pack_adaptive(ref schema, digest, request[start..used_bytes], mut encoded) catch { return 1 }
+    } else {
+        size = pack_version(ref schema, digest, request[start..used_bytes], mut encoded, dictionary) catch { return 1 }
+    }
     // A retry compares the complete deterministic encoding. Never repair
     // or overwrite an unreadable or conflicting page.
     let previous = read_page(ref folder, mut request)
@@ -84,7 +90,7 @@ fn main(system: host.Host) -> i32 {
     if used == capacity { return 1 }
     if filtering and (used != 30 or raw[0..6] != "range\n") { return 1 }
     mut page = buffer.fill(mut heap, MAX_PAGE_BYTES, 0 as u8) catch { return 1 }
-    if raw[0..4] == "put\n" or (used >= 5 and raw[0..5] == "dict\n") {
+    if raw[0..4] == "put\n" or (used >= 5 and raw[0..5] == "dict\n") or (used >= 5 and raw[0..5] == "pack\n") {
         return publish(ref system.files, mut raw[0..LIMIT], used, mut page)
     }
     let single = raw[0..4] == "col\n" and used == 12

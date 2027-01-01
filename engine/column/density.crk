@@ -46,6 +46,15 @@ pub fn canonical_tag(rows: usize, low: u64, high: u64, runs: usize) -> DensityEr
     return choice.tag
 }
 
+// Number of words, including the header and checksum, selected by the
+// canonical density encoder for these streamed statistics.
+pub fn canonical_size(rows: usize, low: u64, high: u64, runs: usize) -> DensityError!usize {
+    if rows == 0 or rows > PAGE_ROWS { fail DensityError.BadRows }
+    if low > high or runs == 0 or runs > rows or (low == high) != (runs == 1) { fail DensityError.BadEncoding }
+    let choice = choose_stats(rows, low, high, runs)
+    return choice.words + 2
+}
+
 fn choose_stats(rows: usize, low: u64, high: u64, runs: usize) -> Choice {
     if high == 0 { return Choice { tag: ZERO, words: 0, base: 0 } }
     mut best = Choice { tag: PLAIN, words: rows, base: 0 }
