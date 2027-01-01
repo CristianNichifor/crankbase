@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module winner_runs
+// CBW1 consists of consecutive key-sorted runs followed by their directory
+// and a fixed footer. Only the last (hot) run may have fewer than BUDGET
+// keys. Run LSN intervals describe input history, including folded updates.
+import "base:mem"
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import "core:sort"
+import layout.{SEED, hash_from}
+import winner.{Row, WinnerError, empty, validate, live, choose}
+
+pub const BUDGET: usize = 4096
+pub const MAX_RUNS: usize = 256
+pub const WIDTH: usize = 40
+const PAGE: usize = 128
+const PAGES: usize = BUDGET / PAGE
+const SLOTS: usize = MAX_RUNS * PAGES
+const PAGE_BYTES: usize = PAGE * WIDTH
+const DIRECTORY: usize = 64
+const FOOTER: usize = 72
+const MAGIC: u64 = 0x31574243
+const SCHEMA: u64 = 1
+
+pub error RunError {
+    include WinnerError,
+    include fs.Error,
+    include io.Error,
+    include io.ExactReadError,
+    include mem.Error,
+    include path.Error,
+    include binary.Error,
+    BadRun,
+}
+
+pub type Run {
+    offset: u64
+    count: usize
+    first: u64
+    last: u64
+    low: u64
+    high: u64
+    checksum: u64
+}
+
+pub type Stats { lsn: u64, live: u64, sealed: u64, hot: u64 }
+
+// Pair this metadata with the original open descriptor for its lifetime.
+// Page fences and checksums are derived only from checked run bytes.
+pub type Snapshot {
+    lsn: u64
+    live: u64
+    digest: u64
+    count: usize
+    runs: [MAX_RUNS]Run
+    fence: [SLOTS]u64
+    checks: [SLOTS]u64
+}
+
+pub fn initial() -> Snapshot {
+    let blank = Run { offset: 0, count: 0, first: 0, last: 0, low: 0, high: 0, checksum: 0 }
+    return Snapshot {
+        lsn: 0, live: 0, digest: SEED, count: 0,
+        runs: [MAX_RUNS]Run { repeat blank },
+        fence: [SLOTS]u64 { repeat 0 },
+        checks: [SLOTS]u64 { repeat 0 },
+    }
+}
+
+pub fn stats(snapshot: ref Snapshot) -> Stats {
+    if snapshot.count == 0 { return Stats { lsn: 0, live: 0, sealed: 0, hot: 0 } }
+    let sealed = snapshot.count - 1
+    return Stats { lsn: snapshot.lsn, live: snapshot.live, sealed: sealed as u64, hot: snapshot.runs[sealed].count as u64 }
+}
+
+fn word(data: []u8, index: usize) -> RunError!u64 {
+    return try binary.read_u64(data, index * 8, binary.Endian.Little)
+}
+
+pub fn words(values: []u64, data: mut []u8) -> RunError!void {
+    for i in 0..values.len {
+        let written = try binary.write_u64(mut data, 8 * i, values[i], binary.Endian.Little)
+    }
+}
+
+pub fn encode_row(row: Row, data: mut []u8) -> RunError!void {
+    let values = [5]u64 { row.key, row.lsn, row.version, row.value, row.state }
+    try words(values, mut data)
+}
+
+pub fn decode_row(data: []u8) -> RunError!Row {
+    return Row {
+        key: try word(data, 0), lsn: try word(data, 1), version: try word(data, 2),
+        value: try word(data, 3), state: try word(data, 4),
+    }
+}
+
+pub fn add_run(snapshot: mut Snapshot, run: Run, data: []u8) -> RunError!void {
+    if snapshot.count >= MAX_RUNS or run.count == 0 or run.count > BUDGET or data.len != run.count * WIDTH {
+        fail RunError.BadRun
+    }
+    let index = snapshot.count
+    for p in 0..(run.count + PAGE - 1) / PAGE {
+        let slot = index * PAGES + p
+        let start = p * PAGE * WIDTH
+        mut end = start + PAGE * WIDTH
+        if end > data.len { end = data.len }
+        snapshot.fence[slot] = try word(data[start..end], 0)
+        snapshot.checks[slot] = hash_from(SEED, data[start..end])
+    }
+    snapshot.runs[index] = run
+    snapshot.count += 1
+    snapshot.lsn = run.high
+}
+
+// At most one page read per overlapping run. A tombstone ends the search
+// just as a live value does, even if an older run still contains the key.
+pub fn lookup(file: mut host.FileAccess, snapshot: ref Snapshot, key: u64) -> RunError!Row {
+    mut index = snapshot.count
+    mut data = [PAGE_BYTES]u8 { repeat 0 }
+    while index > 0 {
+        index -= 1
+        let run = snapshot.runs[index]
+        if key < run.first or key > run.last { continue }
+        mut page: usize = 0
+        mut limit = (run.count + PAGE - 1) / PAGE
+        while page + 1 < limit {
+            let mid = page + (limit - page) / 2
+            if snapshot.fence[index * PAGES + mid] <= key { page = mid } else { limit = mid }
+        }
+        let start = page * PAGE
+        mut hi = run.count - start
+        if hi > PAGE { hi = PAGE }
+        let size = hi * WIDTH
+        try fs.read_exact_at(mut file, mut data[0..size], run.offset + (start * WIDTH) as u64)
+        if hash_from(SEED, data[0..size]) != snapshot.checks[index * PAGES + page] { fail RunError.BadRun }
+        mut lo: usize = 0
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let candidate = try word(data[mid * WIDTH..], 0)
+            if candidate == key { return try decode_row(data[mid * WIDTH..]) }
+            if candidate < key { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    return empty(key)
+}
+
+pub fn write_directory(file: mut host.FileAccess, snapshot: ref Snapshot) -> RunError!void {
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, MAX_RUNS * DIRECTORY + FOOTER, 0 as u8)
+    mut offset: u64 = 0
+    for i in 0..snapshot.count {
+        let run = snapshot.runs[i]
+        let fields = [8]u64 { run.offset, run.count as u64, run.first, run.last, run.low, run.high, SCHEMA, run.checksum }
+        try words(fields, mut data[i * DIRECTORY..])
+        offset += (run.count * WIDTH) as u64
+    }
+    let start = snapshot.count * DIRECTORY
+    let fields = [8]u64 { MAGIC, SCHEMA, BUDGET as u64, snapshot.count as u64, snapshot.lsn, snapshot.live, offset, snapshot.digest }
+    try words(fields, mut data[start..])
+    let checksum = hash_from(SEED, data[0..start + FOOTER - 8])
+    let end = try binary.write_u64(mut data, start + FOOTER - 8, checksum, binary.Endian.Little)
+    try fs.write(mut file, data[0..end])
+}
+
+pub fn open_file(folder: ref host.DirectoryAccess) -> RunError!host.FileAccess {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "WINNERS")
+    return try dir.open_read(ref folder, ref name)
+}
+
+pub fn update_live(count: u64, previous: Row, row: Row) -> u64 {
+    if live(previous) == live(row) { return count }
+    if live(previous) { return count - 1 }
+    return count + 1
+}
+
+// Every update for a key must fit before or at its final LSN. Sorting
+// these deadlines also catches two winners claiming the same mutation.
+type Deadline { lsn: u64, changes: u64 }
+impl sort.Ordered for Deadline {
+    fn less(self: ref Deadline, other: ref Deadline) -> bool { return self.lsn < other.lsn }
+}
+
+fn verify_run(file: mut host.FileAccess, snapshot: mut Snapshot, run: Run, data: []u8) -> RunError!void {
+    if hash_from(SEED, data) != run.checksum { fail RunError.BadRun }
+    mut last: u64 = 0
+    mut deadlines = [BUDGET]Deadline { repeat Deadline { lsn: 0, changes: 0 } }
+    for i in 0..run.count {
+        let row = try decode_row(data[i * WIDTH..])
+        if (i == 0 and row.key != run.first) or (i > 0 and row.key <= last) { fail RunError.BadRun }
+        last = row.key
+        if row.lsn < run.low or row.lsn > run.high { fail RunError.BadRun }
+        let previous = try lookup(mut file, ref snapshot, row.key)
+        let checked = try choose(previous, row, run.high)
+        deadlines[i] = Deadline { lsn: row.lsn, changes: checked.version - previous.version }
+        snapshot.live = update_live(snapshot.live, previous, checked)
+    }
+    sort.unstable(Deadline, mut deadlines[0..run.count])
+    mut mutations: u64 = 0
+    for i in 0..run.count {
+        let deadline = deadlines[i]
+        if i > 0 and deadline.lsn == deadlines[i - 1].lsn { fail RunError.BadRun }
+        if deadline.changes > deadline.lsn - run.low + 1 - mutations { fail RunError.BadRun }
+        mutations += deadline.changes
+    }
+    if last != run.last or mutations != run.high - run.low + 1 { fail RunError.BadRun }
+    try add_run(mut snapshot, run, data)
+}
+
+pub fn open_snapshot(file: mut host.FileAccess) -> RunError!Snapshot {
+    let size = try fs.size(ref file)
+    if size < FOOTER as u64 or size > (MAX_RUNS * (BUDGET * WIDTH + DIRECTORY) + FOOTER) as u64 { fail RunError.BadRun }
+    mut footer = [FOOTER]u8 { repeat 0 }
+    try fs.read_exact_at(mut file, mut footer, size - FOOTER as u64)
+    if try word(footer, 0) != MAGIC or try word(footer, 1) != SCHEMA or try word(footer, 2) != BUDGET as u64 { fail RunError.BadRun }
+    let count = try word(footer, 3)
+    let offset = try word(footer, 6)
+    if count > MAX_RUNS as u64 or offset > size or offset + count * DIRECTORY as u64 + FOOTER as u64 != size { fail RunError.BadRun }
+    mut memory = system_allocator()
+    mut directory = try buffer.fill(mut memory, MAX_RUNS * DIRECTORY, 0 as u8)
+    let length = count as usize * DIRECTORY
+    try fs.read_exact_at(mut file, mut directory[0..length], offset)
+    let checksum = hash_from(hash_from(SEED, directory[0..length]), footer[0..FOOTER - 8])
+    if checksum != try word(footer, 8) { fail RunError.BadRun }
+    mut snapshot = initial()
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, BUDGET * WIDTH, 0 as u8)
+    mut cursor: u64 = 0
+    for i in 0..count as usize {
+        let entry = directory[i * DIRECTORY..(i + 1) * DIRECTORY]
+        let rows = try word(entry, 1)
+        if rows == 0 or rows > BUDGET as u64 or (i + 1 < count as usize and rows != BUDGET as u64) { fail RunError.BadRun }
+        let run = Run {
+            offset: try word(entry, 0), count: rows as usize, first: try word(entry, 2), last: try word(entry, 3),
+            low: try word(entry, 4), high: try word(entry, 5), checksum: try word(entry, 7),
+        }
+        if try word(entry, 6) != SCHEMA or run.offset != cursor or snapshot.lsn == int.max_value(u64) or run.low != snapshot.lsn + 1 or run.high < run.low { fail RunError.BadRun }
+        let bytes = run.count * WIDTH
+        if cursor + bytes as u64 > offset { fail RunError.BadRun }
+        try fs.read_exact_at(mut file, mut data[0..bytes], cursor)
+        try verify_run(mut file, mut snapshot, run, data[0..bytes])
+        cursor += bytes as u64
+    }
+    snapshot.digest = try word(footer, 7)
+    if cursor != offset or snapshot.lsn != try word(footer, 4) or snapshot.live != try word(footer, 5) { fail RunError.BadRun }
+    if count == 0 and snapshot.digest != SEED { fail RunError.BadRun }
+    return snapshot
+}

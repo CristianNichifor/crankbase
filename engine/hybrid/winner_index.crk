@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// B builds from little-endian (key, LSN, version, value, state) u64 records.
+// Q opens WINNERS and answers u64 keys with records, state zero on misses.
+// Both emit (LSN, live keys, sealed run count, hot key count) first.
+import "core:binary"
+import "core:host"
+import "core:fs"
+import "core:io"
+import winner_build.{build}
+import winner_runs.{WIDTH, Stats, RunError, stats, words, encode_row, open_file, open_snapshot, lookup}
+
+fn report(output: ref host.Stream, summary: Stats) -> RunError!void {
+    let fields = [4]u64 { summary.lsn, summary.live, summary.sealed, summary.hot }
+    mut data = [32]u8 { repeat 0 }
+    try words(fields, mut data)
+    try io.write_stream(ref output, data)
+}
+
+fn query(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream) -> RunError!void {
+    mut file = try open_file(ref folder)
+    defer fs.discard(move file)
+    let snapshot = try open_snapshot(mut file)
+    try report(ref output, stats(ref snapshot))
+    mut request = [8]u8 { repeat 0 }
+    mut result = [WIDTH]u8 { repeat 0 }
+    while true {
+        let count = try io.read(ref input, mut request)
+        if count == 0 { return }
+        mut received: usize = 0
+        if count < request.len { try io.read_exact(ref input, mut request[count..], mut received) }
+        let key = try binary.read_u64(request, 0, binary.Endian.Little)
+        let row = try lookup(mut file, ref snapshot, key)
+        try encode_row(row, mut result)
+        try io.write_stream(ref output, result)
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut command = [1]u8 { 0 }
+    let n = io.read(ref system.stdin, mut command) catch { return 1 }
+    if n != 1 { return 1 }
+    if command[0] == 'B' {
+        let result = build(ref system.files, ref system.stdin) catch { return 1 }
+        report(ref system.stdout, result) catch { return 1 }
+        return 0
+    }
+    if command[0] == 'Q' {
+        query(ref system.files, ref system.stdin, ref system.stdout) catch { return 1 }
+        return 0
+    }
+    return 1
+}
