@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module winner_build
+// Offline replacement from a complete, consecutive stream. The temporary
+// file doubles as the cold index during ingestion. Failed builds leave the
+// published snapshot alone, except for failures syncing after rename.
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import layout.{hash_from, SEED}
+import winner.{Row, validate, empty}
+import winner_runs.{BUDGET, WIDTH, MAX_RUNS, Run, Snapshot, RunError, Stats, stats, encode_row, decode_row, initial, lookup, add_run, update_live, write_directory}
+
+fn locate(rows: []Row, key: u64) -> usize {
+    mut low: usize = 0
+    mut high = rows.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        if rows[mid].key < key { low = mid + 1 } else { high = mid }
+    }
+    return low
+}
+
+fn flush(file: mut host.FileAccess, snapshot: mut Snapshot, rows: []Row, high: u64, data: mut []u8) -> RunError!void {
+    for i in 0..rows.len { try encode_row(rows[i], mut data[i * WIDTH..]) }
+    let bytes = rows.len * WIDTH
+    let run = Run {
+        offset: (snapshot.count * BUDGET * WIDTH) as u64, count: rows.len,
+        first: rows[0].key, last: rows[rows.len - 1].key,
+        low: snapshot.lsn + 1, high, checksum: hash_from(SEED, data[0..bytes]),
+    }
+    try fs.write(mut file, data[0..bytes])
+    try add_run(mut snapshot, run, data[0..bytes])
+}
+
+fn consume(input: ref host.Stream, file: mut host.FileAccess, reader: mut host.FileAccess) -> RunError!Stats {
+    mut heap = system_allocator()
+    mut rows = try buffer.fill(mut heap, BUDGET, empty(0))
+    mut data = try buffer.fill(mut heap, BUDGET * WIDTH, 0 as u8)
+    mut snapshot = initial()
+    mut used: usize = 0
+    mut high: u64 = 0
+    mut record = [WIDTH]u8 { repeat 0 }
+    while true {
+        let count = try io.read(ref input, mut record)
+        if count == 0 { break }
+        mut filled: usize = 0
+        if count < WIDTH { try io.read_exact(ref input, mut record[count..], mut filled) }
+        let row = try decode_row(record)
+        try validate(row)
+        if high == int.max_value(u64) or row.lsn != high + 1 { fail RunError.BadRun }
+        mut at = locate(rows[0..used], row.key)
+        mut previous = empty(row.key)
+        if at < used and rows[at].key == row.key {
+            previous = rows[at]
+        } else {
+            if used == BUDGET {
+                if snapshot.count + 1 == MAX_RUNS { fail RunError.BadRun }
+                try flush(mut file, mut snapshot, rows, high, mut data)
+                used = 0
+                at = 0
+            }
+            previous = try lookup(mut reader, ref snapshot, row.key)
+            mut shift = used
+            while shift > at {
+                rows[shift] = rows[shift - 1]
+                shift -= 1
+            }
+            used += 1
+        }
+        if row.version != previous.version + 1 { fail RunError.BadRun }
+        snapshot.live = update_live(snapshot.live, previous, row)
+        snapshot.digest = hash_from(snapshot.digest, record)
+        rows[at] = row
+        high = row.lsn
+    }
+    if used > 0 { try flush(mut file, mut snapshot, rows[0..used], high, mut data) }
+    try write_directory(mut file, ref snapshot)
+    return stats(ref snapshot)
+}
+
+fn stage(folder: ref host.DirectoryAccess, name: ref path.Path, input: ref host.Stream, file: mut host.FileAccess) -> RunError!Stats {
+    mut reader = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move reader)
+    return try consume(ref input, mut file, mut reader)
+}
+
+pub fn build(folder: ref host.DirectoryAccess, input: ref host.Stream) -> RunError!Stats {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "WINNERS.STAGED")
+    let target = try path.parse(mut heap, "WINNERS")
+    // Exclusive create also serializes builders. A killed writer leaves its
+    // unpublished stage for operator cleanup. Readers only open WINNERS.
+    mut file = try dir.create_new(ref folder, ref name)
+    let result = stage(ref folder, ref name, ref input, mut file) catch |why| {
+        fs.discard(move file)
+        dir.delete_file(ref folder, ref name) catch fail why
+        fail why
+    }
+    try dir.publish_file(ref folder, ref name, ref target, move file, dir.Publication.FileOnly)
+    try dir.sync(ref folder)
+    return result
+}

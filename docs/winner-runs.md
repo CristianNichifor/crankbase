@@ -1,0 +1,64 @@
+# Immutable winner runs
+
+The experimental [winner index](../engine/hybrid/winner_index.crk)
+builds one offline snapshot from a complete mutation stream. It keeps
+4,096 distinct keys in memory during ingestion, including tombstones.
+An update to a resident key replaces its row. To admit another key
+when full, the builder writes the sorted winners to disk and reuses the
+same buffer. Earlier runs remain immutable. The last run persists the
+hot set, even when full. A snapshot holds at most 256 runs including
+that last run. An empty snapshot has no runs.
+
+## Native interface
+
+Use a dedicated directory on a Linux filesystem supporting file and
+directory sync. All integers are little-endian u64. Start the program
+with one command byte on stdin.
+
+* `B` reads records of (key, LSN, version, value, state) through EOF.
+  Global LSNs and per-key versions each start at one and increase by
+  one, including deletes and reinserts. Any u64 key is valid. State
+  1 means a value, 2 means NULL and 3 means a tombstone. NULL and
+  tombstone records require a zero value field.
+* `Q` opens and validates the whole snapshot before answering u64
+  keys through EOF. Each reply has the same five fields. A miss returns
+  the queried key followed by four zeros. A tombstone returns its
+  original version and LSN.
+
+Both commands first emit four words on stdout giving the final LSN,
+live key count, sealed run count and hot key count. NULL is live.
+Tombstones occupy space but do not count as live. Discard output on
+failure, including a partial query stream.
+
+The builder exclusively creates `WINNERS.STAGED`, syncs the completed
+file, renames it over `WINNERS` and syncs the directory. A sync
+error after rename can leave the new snapshot visible. After a crash,
+confirm the writer has stopped before removing a leftover stage.
+Readers keep the original open descriptor across replacement. Do not
+modify the file in place. Retain the source stream to rebuild the
+snapshot. This fixture has no online append, retry or SQL interface.
+
+## CBW1 layout
+
+| Region | Contents in order |
+| --- | --- |
+| Run bodies | One 40-byte winner per key per run, strictly increasing by key. Runs follow input order. |
+| Directory | One 64-byte entry per run giving byte offset, winner count, minimum and maximum keys, inclusive first and last input LSNs, schema 1 and checksum of the run bytes. |
+| Footer | 72 bytes giving magic 0x31574243, schema 1, budget 4096, total run count, final LSN, live keys, directory byte offset, input stream checksum and checksum of the directory followed by the first 64 footer bytes. |
+
+Checksums use FNV-1a 64. The raw input checksum can be compared with
+a separately retained history. Folded winners cannot reconstruct the
+intermediate values. Checksums detect accidental corruption and do
+not authenticate a snapshot or protect against rollback.
+
+On reopen, the reader rebuilds page fences and page checksums from
+verified run bytes. It checks sorted keys, run boundaries, winner
+LSNs, version changes across runs and live counts. A point lookup
+searches newest first, skipping disjoint ranges. Two binary searches
+select a page and then a row. Each overlapping run costs at most one
+128-row page read, with a checksum check before use. Highly overlapping
+key ranges increase both reopen and lookup work.
+
+The [native oracle](../benchmarks/test_winner_runs.py) compares the
+entire file and reopened results with a Python replay. Run it with
+`python3 benchmarks/test_winner_runs.py /path/to/winner_index/program`.
