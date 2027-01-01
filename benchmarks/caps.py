@@ -40,10 +40,13 @@ def split_turn(path, cap):
                 }""" % cap)
     replace_once(path, "let high = try Writer.publish(mut writer, ref folder)",
                  "if pending > 0 { highs[part] = try Writer.publish(mut writer, ref folder) }")
-    replace_once(path, "first, high, binary.Endian.Little", "first, highs[subgroup[at]], binary.Endian.Little")
+    # Bind the watermark once per accepted reply. All consumers, including
+    # generic writer methods, must type-check in this isolated build.
+    accepted = "if !replies[at].accepted { continue }"
+    replace_once(path, accepted, accepted + "\n                let high = highs[subgroup[at]]")
 
 
-def build(compiler, work):
+def build(compiler, work, *, check_only=False):
     result = {}
     for variant in ("cap8", "cap16", "deferred"):
         src = work / f"{variant}-src"
@@ -54,6 +57,10 @@ def build(compiler, work):
             replace_once(src / "transport.crk", "const EAGER: bool = true", "const EAGER: bool = false")
         else:
             split_turn(src / "transport.crk", LIMITS[variant])
+        if check_only:
+            subprocess.run([sys.executable, compiler / "crank", "check", src / "cvm1_updates.crk"],
+                           check=True, timeout=60)
+            continue
         out = work / variant
         subprocess.run([sys.executable, compiler / "crank", "build", src / "cvm1_updates.crk",
                         "--target", "native", "--release", "--memory-limit", "8MiB", "-o", out],

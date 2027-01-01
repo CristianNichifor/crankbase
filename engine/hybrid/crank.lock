@@ -5,9 +5,13 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:4054b3b31322825145aade78307929c68b35ee34092a3ed470bfbd3e661d6b61"
+tree = "sha256:5385469d5bcc290a545b579c89fe29d253442b3580bb99442df78a5457633575"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
+  ["catalog.crk", "sha256:4f5a2cfa5ee08c40261d0c3048f60c312ff630baf295f4982a7484a3012e9586"],
+  ["catalog_store.crk", "sha256:09b0138b718b48fb59e1f3353365a4b243f3aa14edc327fe80d1259f4ecc5e5e"],
+  ["catalog_tool.crk", "sha256:bd0a85789abc63a662715670370bf4eb3ecf8f54420002cea7121612c1e69201"],
+  ["catalog_values.crk", "sha256:336a1a9b3d5319c36dfae9ed03928b948e65d9ec14ccf4bc3c47159d1b4976b0"],
   ["crc_wide.crk", "sha256:d8deabe221fc34ff254baf5050b75129804a430e85e82cb0709ec533815d08f5"],
   ["density.crk", "sha256:875726c3c7f46dc13e1d221eb1570e90052fd96ba7b8b163eaa42f722ffdda8a"],
   ["dictionary.crk", "sha256:f8877b78539d38ed4afe9c534f7c1ed05c3d0e3fe0853d8f3046b2d867d907e7"],

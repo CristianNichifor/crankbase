@@ -31,6 +31,7 @@ CHECKS = {
     "exports": "Freestanding entry points and object sizes",
     "pages": "Native page operations against seeded rows",
     "query": "Queries over prebuilt pages",
+    "catalog": "Typed catalog revisions, recovery across replacement and nullable column validation",
     "snapshots": "Snapshot reopen and rejection of corrupt files",
     "index": "Selective reads, authorized SQL and interrupted index publication",
     "append": "Column append, retry and crash recovery",

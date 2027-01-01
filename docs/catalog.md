@@ -1,0 +1,66 @@
+# Typed catalog and value validation
+
+The [catalog tool](../engine/column/catalog_tool.crk) persists one table
+schema in a dedicated fixture directory. Each invocation opens a fresh
+process and consumes one request on stdin. The schema survives restarts.
+Value blocks are validated and discarded. The normal PAX, Hybrid and SQL
+paths still use the fixed unsigned schema. Online DDL, physical storage
+of typed rows, data migration and recovery of a schema together with its
+rows remain open.
+
+## Revision and failure semantics
+
+* Send `put` followed by a newline and a complete revision 1 to create
+  CATALOG. Send `add` followed by a newline and the full next revision
+  to append columns. Existing column names, IDs, order, types and
+  nullability must remain unchanged, as must table identity and name.
+  Gaps, wraparound, empty changes and a conflicting same revision fail.
+* Send `show` followed by a newline to read the exact checked snapshot.
+  The reader uses a single descriptor. The writer validates the current
+  file under CATALOG.LOCK. Only a missing CATALOG permits creation.
+* Publication requires directory sync support. The writer syncs a
+  sibling temporary file and renames it through Crank's replace_file,
+  then requires a successful directory sync before answering success.
+  An error after rename leaves an uncertain outcome. Reopen and retry
+  the exact command. An identical current revision forces a directory
+  sync without rewriting the file. The tool has no past-revision log.
+* A killed writer can leave CATALOG.LOCK behind. A supervisor must
+  establish that the writer is gone before removing its marker. Readers
+  may still open the last visible complete snapshot. The fault tests
+  simulate that intervention. Process death tests do not simulate loss
+  of device power.
+
+## Experimental bytes
+
+All integers are little endian. The [codec](../engine/column/catalog.crk)
+stores five ASCII bytes CBCAT, a u16 version of 1, a zero reserved byte,
+u64 revision, u64 table ID, table name and u8 column count. Each of the
+1 through 64 columns stores a u64 ID, u8 type (1 unsigned 64-bit, 2 UTF-8,
+3 bytes), u8 nullability (0 or 1) and name. Each name has a one-byte
+length and 1 through 63 UTF-8 bytes with no NUL. Compare names by bytes.
+Column IDs and names are unique within the table. IDs and revisions start
+above zero. A trailing u64 FNV-1a checksum covers the preceding bytes.
+This detects accidental changes and provides no authentication.
+
+A `values` command followed by a newline carries four u64 words for
+table ID, exact revision, column ID and row count. The column type and
+nullability come from the reopened schema. The [validator](../engine/column/catalog_values.crk)
+accepts a bitmap with a low bit first for the first row, one set bit per
+NULL and zero unused bits. The tool accepts 1 through 256 rows.
+
+* Unsigned values use one u64 per row with zero in a NULL slot.
+* Variable values use a u64 offset array of length rows + 1 and at most
+  65,535 payload bytes. Offsets start at zero, never decrease and end at
+  the payload length. A NULL consumes no bytes. An empty non-NULL value
+  has the same adjacent offsets and a clear bitmap bit. Validate each
+  UTF-8 value separately so a scalar cannot straddle two rows.
+
+## Reproduce the checks
+
+On Linux with the pinned compiler and Clang, run
+`python3 benchmarks/test_catalog.py ../crank-lang engine/column/catalog_tool.crk`.
+The [native harness](../benchmarks/test_catalog.py) assembles its own
+schema bytes, reopens them through the tool and exercises injected sync
+and rename errors and process death on both sides of rename. The engine
+test summary reports this group separately. Its fault cases are outside
+the trace-based fault total.

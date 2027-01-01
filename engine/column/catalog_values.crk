@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module catalog_values
+import "core:binary"
+import "core:utf8"
+import catalog.{Catalog, Column, ColumnType}
+
+pub const MAX_VALUE_BYTES: usize = 65535
+
+pub error ValuesError {
+    include binary.Error,
+    BadRows = "row count is outside the bounded value limit",
+    BadIdentity = "value payload does not match the reopened catalog identity",
+    UnknownColumn = "value payload references an unknown column",
+    BadNullBitmap = "null bitmap has the wrong length or nonzero padding",
+    NullNotAllowed = "null supplied for a non-nullable column",
+    BadShape = "typed value buffers have an invalid shape",
+    BadOffsets = "variable value offsets are malformed",
+    TooLarge = "variable value bytes exceed the limit",
+    BadUtf8 = "value is not well-formed UTF-8",
+    BadNullPayload = "null numeric slots must be zero",
+}
+
+// Payload framing for the native CLI: table_id, revision, column_id, and rows
+// as little-endian u64 words; null bitmap; rows+1 offsets for variable types;
+// then the value bytes. The column kind and nullability always come from the
+// reopened catalog, never from the payload. CLI payloads are capped at 256 rows.
+pub fn validate_payload(schema: ref Catalog, payload: []u8) -> ValuesError!void {
+    if payload.len < 32 { fail ValuesError.BadShape }
+    let table_id = try binary.read_u64(payload, 0, binary.Endian.Little)
+    let revision = try binary.read_u64(payload, 8, binary.Endian.Little)
+    let column_id = try binary.read_u64(payload, 16, binary.Endian.Little)
+    let rows_word = try binary.read_u64(payload, 24, binary.Endian.Little)
+    if table_id != schema.table_id or revision != schema.revision { fail ValuesError.BadIdentity }
+    if rows_word == 0 or rows_word > 256 { fail ValuesError.BadRows }
+    let rows = rows_word as usize
+    mut field = Column { id: 0, kind: ColumnType.U64, nullable: false, name: [64]u8 { repeat 0 }, name_len: 0 }
+    mut found = false
+    for i in 0..schema.column_count {
+        if schema.columns[i].id == column_id { field = schema.columns[i]; found = true; break }
+    }
+    if found == false { fail ValuesError.UnknownColumn }
+
+    let null_bytes = (rows + 7) / 8
+    if payload.len < 32 + null_bytes { fail ValuesError.BadShape }
+    let nulls = payload[32..32 + null_bytes]
+    mut at = 32 + null_bytes
+    mut offsets = [257]u64 { repeat 0 }
+    mut offset_count: usize = 0
+    if field.kind == ColumnType.Utf8 or field.kind == ColumnType.Bytes {
+        offset_count = rows + 1
+        if offset_count > (payload.len - at) / 8 { fail ValuesError.BadShape }
+        for i in 0..offset_count {
+            offsets[i] = try binary.read_u64(payload, at, binary.Endian.Little)
+            at += 8
+        }
+    }
+    try validate(field, rows, nulls, offsets[0..offset_count], payload[at..])
+}
+
+// Nulls are packed one bit per row, least-significant bit first. U64 data
+// contains one little-endian slot per row; null slots are zero. Utf8 and Bytes
+// use rows+1 offsets into data. Equal adjacent offsets denote either NULL or
+// a non-NULL empty value, distinguished by the null bitmap.
+pub fn validate(field: Column, rows: usize, nulls: []u8, offsets: []u64, data: []u8) -> ValuesError!void {
+    if rows == 0 or rows > 65536 { fail ValuesError.BadRows }
+    let bitmap_bytes = (rows + 7) / 8
+    if nulls.len != bitmap_bytes { fail ValuesError.BadNullBitmap }
+    let remainder = rows % 8
+    if remainder != 0 {
+        let allowed = ((1 as u8) << (remainder as u8)) - 1
+        if (nulls[bitmap_bytes - 1] & ~allowed) != 0 { fail ValuesError.BadNullBitmap }
+    }
+    for i in 0..rows {
+        if is_null(nulls, i) { if field.nullable == false { fail ValuesError.NullNotAllowed } }
+    }
+
+    match field.kind {
+        ColumnType.U64 {
+            if offsets.len != 0 or data.len != rows * 8 { fail ValuesError.BadShape }
+            for i in 0..rows {
+                if is_null(nulls, i) {
+                    let value = try binary.read_u64(data, i * 8, binary.Endian.Little)
+                    if value != 0 { fail ValuesError.BadNullPayload }
+                }
+            }
+        }
+        ColumnType.Utf8, ColumnType.Bytes {
+            if offsets.len != rows + 1 { fail ValuesError.BadShape }
+            if data.len > MAX_VALUE_BYTES { fail ValuesError.TooLarge }
+            if offsets[0] != 0 { fail ValuesError.BadOffsets }
+            for i in 0..rows {
+                let begin = offsets[i]
+                let end = offsets[i + 1]
+                if begin > end or end > data.len as u64 { fail ValuesError.BadOffsets }
+                if is_null(nulls, i) and begin != end { fail ValuesError.BadNullPayload }
+            }
+            if offsets[rows] != data.len as u64 { fail ValuesError.BadOffsets }
+            if field.kind == ColumnType.Utf8 {
+                for i in 0..rows {
+                    if is_null(nulls, i) == false {
+                        let begin = offsets[i] as usize
+                        let end = offsets[i + 1] as usize
+                        utf8.validate(data[begin..end]) catch fail ValuesError.BadUtf8
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn is_null(nulls: []u8, row: usize) -> bool {
+    return (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0
+}
+
+fn rejected(field: Column, rows: usize, nulls: []u8, offsets: []u64, data: []u8, expected: ValuesError) -> bool {
+    validate(field, rows, nulls, offsets, data) catch |why| { return why == expected }
+    return false
+}
+
+test "nullable u64 distinguishes null from zero and checks nullability" {
+    let nullable = Column { id: 1, kind: ColumnType.U64, nullable: true, name: [64]u8 { repeat 0 }, name_len: 1 }
+    let nulls = [1]u8 { 2 }
+    let values = [24]u8 { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255 }
+    let no_offsets = [0]u64 { }
+    try validate(nullable, 3, nulls, no_offsets, values)
+    let not_nullable = Column { id: 1, kind: ColumnType.U64, nullable: false, name: [64]u8 { repeat 0 }, name_len: 1 }
+    assert(rejected(not_nullable, 3, nulls, no_offsets, values, ValuesError.NullNotAllowed))
+    mut bad_null = values
+    bad_null[8] = 4
+    assert(rejected(nullable, 3, nulls, no_offsets, bad_null, ValuesError.BadNullPayload))
+}
+
+test "variable offsets preserve null versus empty and reject malformed shape" {
+    let field = Column { id: 2, kind: ColumnType.Bytes, nullable: true, name: [64]u8 { repeat 0 }, name_len: 1 }
+    let nulls = [1]u8 { 1 }
+    let offsets = [4]u64 { 0, 0, 0, 2 }
+    let data = [2]u8 { 0, 255 }
+    try validate(field, 3, nulls, offsets, data)
+    let bad = [4]u64 { 0, 0, 2, 1 }
+    assert(rejected(field, 3, nulls, bad, data, ValuesError.BadOffsets))
+    let end = [4]u64 { 0, 0, 0, 1 }
+    assert(rejected(field, 3, nulls, end, data, ValuesError.BadOffsets))
+    assert(rejected(field, 3, nulls, offsets[0..3], data, ValuesError.BadShape))
+}
+
+test "utf8 values accept valid scalar encodings and reject malformed bytes" {
+    let field = Column { id: 3, kind: ColumnType.Utf8, nullable: false, name: [64]u8 { repeat 0 }, name_len: 1 }
+    let nulls = [1]u8 { 0 }
+    let offsets = [3]u64 { 0, 3, 5 }
+    let good = [5]u8 { 0xe2, 0x82, 0xac, 'o', 'k' }
+    try validate(field, 2, nulls, offsets, good)
+    let bad = [5]u8 { 0xe0, 0x80, 0x80, 'o', 'k' }
+    assert(rejected(field, 2, nulls, offsets, bad, ValuesError.BadUtf8))
+}
+
+fn rejected_payload(schema: ref Catalog, payload: []u8, expected: ValuesError) -> bool {
+    validate_payload(schema, payload) catch |why| { return why == expected }
+    return false
+}
+
+test "payload validation uses reopened schema identity, type and nullability" {
+    mut columns = [64]Column { repeat Column { id: 0, kind: ColumnType.U64, nullable: false, name: [64]u8 { repeat 0 }, name_len: 0 } }
+    columns[0] = Column { id: 9, kind: ColumnType.Bytes, nullable: true, name: [64]u8 { repeat 0 }, name_len: 1 }
+    let schema = Catalog { table_id: 17, revision: 4, table_name: [64]u8 { repeat 0 }, table_name_len: 1, column_count: 1, columns }
+    mut payload = [59]u8 { repeat 0 }
+    try binary.write_u64(mut payload, 0, 17, binary.Endian.Little)
+    try binary.write_u64(mut payload, 8, 4, binary.Endian.Little)
+    try binary.write_u64(mut payload, 16, 9, binary.Endian.Little)
+    try binary.write_u64(mut payload, 24, 2, binary.Endian.Little)
+    payload[32] = 1
+    try binary.write_u64(mut payload, 33, 0, binary.Endian.Little)
+    try binary.write_u64(mut payload, 41, 0, binary.Endian.Little)
+    try binary.write_u64(mut payload, 49, 2, binary.Endian.Little)
+    payload[57] = 0xff
+    payload[58] = 0
+    try validate_payload(ref schema, payload)
+    payload[8] = 5
+    assert(rejected_payload(ref schema, payload, ValuesError.BadIdentity))
+    payload[8] = 4
+    payload[16] = 10
+    assert(rejected_payload(ref schema, payload, ValuesError.UnknownColumn))
+}

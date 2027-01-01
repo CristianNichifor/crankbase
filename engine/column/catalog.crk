@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module catalog
+import "core:binary"
+import "core:utf8"
+
+pub const MAX_COLUMNS: usize = 64
+pub const MAX_NAME_BYTES: usize = 63
+const MAGIC: [5]u8 = [5]u8 { 'C', 'B', 'C', 'A', 'T' }
+const VERSION: u16 = 1
+pub const MAX_CATALOG_BYTES: usize = 5 + 2 + 1 + 8 + 8 + 1 + MAX_NAME_BYTES + 1 + MAX_COLUMNS * (8 + 1 + 1 + 1 + MAX_NAME_BYTES) + 8
+const SEED: u64 = 14695981039346656037
+const PRIME: u64 = 1099511628211
+
+pub enum ColumnType { U64, Utf8, Bytes }
+impl Equal for ColumnType from fields
+
+pub type Column {
+    id: u64
+    kind: ColumnType
+    nullable: bool
+    name: [64]u8
+    name_len: usize
+}
+
+pub type Catalog {
+    table_id: u64
+    revision: u64
+    table_name: [64]u8
+    table_name_len: usize
+    column_count: usize
+    columns: [64]Column
+}
+
+pub error CatalogError {
+    include binary.Error,
+    InvalidLength = "invalid catalog length",
+    UnsupportedFormat = "unsupported catalog format",
+    InvalidIdentity = "invalid catalog identity",
+    InvalidName = "invalid catalog name",
+    InvalidColumn = "invalid catalog column",
+    DuplicateId = "duplicate catalog identifier",
+    DuplicateName = "duplicate catalog name",
+    ChecksumMismatch = "catalog checksum mismatch",
+    ShortOutput = "catalog output buffer is too small",
+}
+
+fn mix(h: u64, byte: u8) -> u64 {
+    return int.wrapping_mul(h ^ byte as u64, PRIME)
+}
+
+fn checksum(data: []u8) -> u64 {
+    mut h = SEED
+    for byte in data { h = mix(h, byte) }
+    return h
+}
+
+fn valid_name(bytes: []u8) -> bool {
+    if bytes.len == 0 { return false }
+    for byte in bytes { if byte == 0 { return false } }
+    utf8.validate(bytes) catch { return false }
+    return true
+}
+
+fn type_tag(kind: ColumnType) -> u8 {
+    match kind {
+        ColumnType.U64 { return 1 }
+        ColumnType.Utf8 { return 2 }
+        ColumnType.Bytes { return 3 }
+    }
+}
+
+fn parse_type(tag: u8) -> CatalogError!ColumnType {
+    if tag == 1 { return ColumnType.U64 }
+    if tag == 2 { return ColumnType.Utf8 }
+    if tag == 3 { return ColumnType.Bytes }
+    fail CatalogError.InvalidColumn
+}
+
+fn check(catalog: ref Catalog) -> CatalogError!void {
+    if catalog.table_id == 0 or catalog.revision == 0 { fail CatalogError.InvalidIdentity }
+    if catalog.column_count == 0 or catalog.column_count > MAX_COLUMNS { fail CatalogError.InvalidLength }
+    if catalog.table_name_len > MAX_NAME_BYTES or !valid_name(catalog.table_name[0..catalog.table_name_len]) {
+        fail CatalogError.InvalidName
+    }
+    for i in 0..catalog.column_count {
+        let col = catalog.columns[i]
+        if col.id == 0 { fail CatalogError.InvalidColumn }
+        if col.name_len > MAX_NAME_BYTES or !valid_name(col.name[0..col.name_len]) { fail CatalogError.InvalidName }
+        for j in 0..i {
+            if catalog.columns[j].id == col.id { fail CatalogError.DuplicateId }
+            if catalog.columns[j].name_len == col.name_len {
+                mut equal = true
+                for k in 0..col.name_len {
+                    if catalog.columns[j].name[k] != col.name[k] { equal = false }
+                }
+                if equal { fail CatalogError.DuplicateName }
+            }
+        }
+    }
+}
+
+fn put_u64(data: mut []u8, at: mut usize, value: u64) -> CatalogError!void {
+    let next = try binary.write_u64(mut data, at, value, binary.Endian.Little)
+    at = next
+}
+
+fn put_u16(data: mut []u8, at: mut usize, value: u16) -> CatalogError!void {
+    let next = try binary.write_u16(mut data, at, value, binary.Endian.Little)
+    at = next
+}
+
+pub fn encode(value: ref Catalog, data: mut []u8) -> CatalogError!usize {
+    try check(ref value)
+    if data.len < MAX_CATALOG_BYTES { fail CatalogError.ShortOutput }
+    mut at: usize = 0
+    for byte in MAGIC { data[at] = byte; at += 1 }
+    try put_u16(mut data, mut at, VERSION)
+    data[at] = 0; at += 1
+    try put_u64(mut data, mut at, value.revision)
+    try put_u64(mut data, mut at, value.table_id)
+    data[at] = value.table_name_len as u8; at += 1
+    for i in 0..value.table_name_len { data[at] = value.table_name[i]; at += 1 }
+    data[at] = value.column_count as u8; at += 1
+    for i in 0..value.column_count {
+        let col = value.columns[i]
+        try put_u64(mut data, mut at, col.id)
+        data[at] = type_tag(col.kind); at += 1
+        mut nullable_tag: u8 = 0
+        if col.nullable { nullable_tag = 1 }
+        data[at] = nullable_tag; at += 1
+        data[at] = col.name_len as u8; at += 1
+        for j in 0..col.name_len { data[at] = col.name[j]; at += 1 }
+    }
+    let sum = checksum(data[0..at])
+    try put_u64(mut data, mut at, sum)
+    return at
+}
+
+pub fn empty_catalog() -> Catalog {
+    return Catalog {
+        table_id: 0,
+        revision: 0,
+        table_name: [64]u8 { repeat 0 },
+        table_name_len: 0,
+        column_count: 0,
+        columns: [64]Column { repeat Column { id: 0, kind: ColumnType.U64, nullable: false, name: [64]u8 { repeat 0 }, name_len: 0 } },
+    }
+}
+
+pub fn decode(data: []u8, output: mut Catalog) -> CatalogError!void {
+    if data.len < 37 or data.len > MAX_CATALOG_BYTES { fail CatalogError.InvalidLength }
+    for i in 0..5 { if data[i] != MAGIC[i] { fail CatalogError.UnsupportedFormat } }
+    let version = try binary.read_u16(data, 5, binary.Endian.Little)
+    if version != VERSION or data[7] != 0 { fail CatalogError.UnsupportedFormat }
+    let expected = try binary.read_u64(data, data.len - 8, binary.Endian.Little)
+    if checksum(data[0..data.len - 8]) != expected { fail CatalogError.ChecksumMismatch }
+    mut parsed = empty_catalog()
+    parsed.revision = try binary.read_u64(data, 8, binary.Endian.Little)
+    parsed.table_id = try binary.read_u64(data, 16, binary.Endian.Little)
+    mut at: usize = 24
+    parsed.table_name_len = data[at] as usize; at += 1
+    if parsed.table_name_len > MAX_NAME_BYTES or at + parsed.table_name_len + 1 > data.len - 8 { fail CatalogError.InvalidLength }
+    for i in 0..parsed.table_name_len { parsed.table_name[i] = data[at]; at += 1 }
+    parsed.column_count = data[at] as usize; at += 1
+    if parsed.column_count == 0 or parsed.column_count > MAX_COLUMNS { fail CatalogError.InvalidLength }
+    for i in 0..parsed.column_count {
+        if at + 11 > data.len - 8 { fail CatalogError.InvalidLength }
+        let id = try binary.read_u64(data, at, binary.Endian.Little); at += 8
+        let kind = try parse_type(data[at]); at += 1
+        let nullable_tag = data[at]; at += 1
+        if nullable_tag > 1 { fail CatalogError.InvalidColumn }
+        let name_len = data[at] as usize; at += 1
+        if name_len > MAX_NAME_BYTES or at + name_len > data.len - 8 { fail CatalogError.InvalidLength }
+        mut name = [64]u8 { repeat 0 }
+        for j in 0..name_len { name[j] = data[at]; at += 1 }
+        parsed.columns[i] = Column { id: id, kind: kind, nullable: nullable_tag == 1, name: name, name_len: name_len }
+    }
+    if at != data.len - 8 { fail CatalogError.InvalidLength }
+    try check(ref parsed)
+    output = parsed
+}
+
+fn test_catalog() -> Catalog {
+    mut cols = [64]Column { repeat Column { id: 0, kind: ColumnType.U64, nullable: false, name: [64]u8 { repeat 0 }, name_len: 0 } }
+    mut first = [64]u8 { repeat 0 }
+    first[0] = 'i'; first[1] = 'd'
+    mut second = [64]u8 { repeat 0 }
+    second[0] = 'n'; second[1] = 'a'; second[2] = 'm'; second[3] = 'e'
+    cols[0] = Column { id: 11, kind: ColumnType.U64, nullable: false, name: first, name_len: 2 }
+    cols[1] = Column { id: 12, kind: ColumnType.Utf8, nullable: true, name: second, name_len: 4 }
+    mut table_name = [64]u8 { repeat 0 }
+    table_name[0] = 'd'; table_name[1] = 'o'; table_name[2] = 'c'; table_name[3] = 's'
+    return Catalog { table_id: 7, revision: 1, table_name: table_name, table_name_len: 4, column_count: 2, columns: cols }
+}
+
+test "catalog round trips with stable identities and nullable types" {
+    let source = test_catalog()
+    mut bytes = [MAX_CATALOG_BYTES]u8 { repeat 0 }
+    let used = try encode(ref source, mut bytes)
+    mut restored = test_catalog()
+    restored.table_id = 99
+    try decode(bytes[0..used], mut restored)
+    assert_equal(restored.table_id, source.table_id)
+    assert_equal(restored.revision, source.revision)
+    assert_equal(restored.column_count, 2)
+    assert_equal(restored.columns[0].id, 11)
+    assert_equal(restored.columns[1].kind, ColumnType.Utf8)
+    assert(restored.columns[1].nullable)
+    assert_equal(restored.table_name[0], 'd' as u8)
+}
+
+fn rejected(data: []u8, expected: CatalogError) -> bool {
+    mut decoded = test_catalog()
+    decode(data, mut decoded) catch |why| { return why == expected }
+    return false
+}
+
+test "catalog rejects corruption, noncanonical tails, and unsupported versions" {
+    let source = test_catalog()
+    mut bytes = [MAX_CATALOG_BYTES]u8 { repeat 0 }
+    let used = try encode(ref source, mut bytes)
+    bytes[10] ^= 1
+    assert(rejected(bytes[0..used], CatalogError.ChecksumMismatch))
+    let reset = try encode(ref source, mut bytes)
+    bytes[5] = 2
+    assert(rejected(bytes[0..reset], CatalogError.UnsupportedFormat))
+    let restored = try encode(ref source, mut bytes)
+    assert(rejected(bytes[0..restored - 1], CatalogError.ChecksumMismatch))
+    assert(rejected(bytes[0..restored + 1], CatalogError.ChecksumMismatch))
+}
