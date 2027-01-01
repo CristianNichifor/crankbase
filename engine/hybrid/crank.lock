@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:270ea6e97eb5565c4080aa58197ff53546bd7c866a34453d4f7c0df950aa36b9"
+tree = "sha256:c436f5245aded74505c73e2ffd02799978b655e9dd20189acc90464f69106f81"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["byte_shuffle.crk", "sha256:815e7d896c7310133223398fd67e76eb1ffb6f4affd14d8ee39abed9ba64ceeb"],
@@ -18,10 +18,10 @@ files = [
   ["crc_wide.crk", "sha256:d8deabe221fc34ff254baf5050b75129804a430e85e82cb0709ec533815d08f5"],
   ["decimal_float.crk", "sha256:2f26a74f326b53f92e26847b6224e8fa90eef7d6ef4df1486ccc63b2c3203989"],
   ["decimal_tool.crk", "sha256:ce2b6dda22495c3a964489027e65c66cc5f8fbc75da27ca06519c090d8123ac0"],
-  ["delta_pack.crk", "sha256:b21a835202ed76e4d4a9aa398726f73009ed59614e7b5fb90a70132ee4e966ee"],
+  ["delta_pack.crk", "sha256:3234fdb397bf2adf7fb18e2ee44547dd2a2094a6624b358e5d89f2ba35ba1662"],
   ["delta_tool.crk", "sha256:fd0d08f1bb37048fa00f39ffcf45014a337b443dcf7bf50315acd63f656a7b8c"],
   ["density.crk", "sha256:0cf76a88f939c80048475982fb929d077d28bb3085a68b2b8087037a99589f10"],
-  ["density_filter.crk", "sha256:f17e44f71f29585da3e748a9f8d42684a16fb46eaeea4c4cf63b2e381f0dd4cb"],
+  ["density_filter.crk", "sha256:937e71aaf8fd8e8042f67b9443e6bc589e620aa5988f6f5867135aebed8a19d3"],
   ["dictionary.crk", "sha256:f8877b78539d38ed4afe9c534f7c1ed05c3d0e3fe0853d8f3046b2d867d907e7"],
   ["encode.crk", "sha256:6ca526fc523a0adaec510ffde7a807af7d7b8558963bc104bf82f0032de01064"],
   ["freestanding.crk", "sha256:e34554f540b97b657a1e108f9769b97c1c1c571f17957684e5916423867a5797"],

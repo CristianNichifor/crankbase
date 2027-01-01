@@ -232,6 +232,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           path: crankbase
+          fetch-depth: 2
           ref: ${{ env.ENGINE_REV }}
           persist-credentials: false
       - name: Check out the matching Crank compiler
@@ -260,19 +261,27 @@ jobs:
       - name: Build and verify controls
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/integer-bin"
-          mkdir -p "$out"
-          ../crank-lang/crank build engine/column/delta_tool.crk --target native --release --memory-limit 1MiB -o "$out/delta_tool"
-          ../crank-lang/crank build engine/column/integer_scan.crk --target native --release -o "$out/scanner"
-          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out/scanner" benchmarks/integer_scan.c "$out/scanner/module.so" -Wl,-rpath,"$out/scanner" -o "$out/integer_scan"
-          "$out/integer_scan"
+          base=$(git rev-parse HEAD^1)
+          git worktree add --detach "$RUNNER_TEMP/parent" "$base"
+          for variant in head baseline; do
+            out="$RUNNER_TEMP/integer-bin"
+            src=engine/column
+            if [[ "$variant" = baseline ]]; then
+              out="$out/baseline"
+              src="$RUNNER_TEMP/parent/engine/column"
+            fi
+            mkdir -p "$out"
+            ../crank-lang/crank build "$src/integer_scan.crk" --target native --release -o "$out/scanner"
+            clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out/scanner" benchmarks/integer_scan.c "$out/scanner/module.so" -Wl,-rpath,"$out/scanner" -o "$out/integer_scan"
+            "$out/integer_scan"
+          done
       - name: Collect and independently replay results
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/integer-proof"
-          args=(--compiler "$COMPILER_REV" --engine "$ENGINE_REV" --receipt "$RUNNER_TEMP/integer-proof/integer.json")
-          python3 benchmarks/integer_receipt.py "${args[@]}" --collect "$RUNNER_TEMP/integer-bin"
-          python3 benchmarks/integer_receipt.py "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
+          args=(--baseline "$(git rev-parse HEAD^1)" --compiler "$COMPILER_REV" --engine "$ENGINE_REV" --receipt "$RUNNER_TEMP/integer-proof/integer.json")
+          python3 benchmarks/integer_pair.py "${args[@]}" --collect "$RUNNER_TEMP/integer-bin"
+          python3 benchmarks/integer_pair.py "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
       - name: Archive the integer control receipt
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
