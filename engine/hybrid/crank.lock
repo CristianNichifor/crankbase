@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:98d558300c9e1ca7bb05e26a59923b83e0d4d341e0e599bfc82b9d9f714cb3ef"
+tree = "sha256:c1c04854842f3b0a06fcb99840f98923bba7db41378b8a037bc1f9ca731fadf0"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["byte_shuffle.crk", "sha256:815e7d896c7310133223398fd67e76eb1ffb6f4affd14d8ee39abed9ba64ceeb"],
@@ -58,6 +58,8 @@ files = [
   ["selective.crk", "sha256:c3f86dd08e93cc6f114431a1d067a84625cc8d264bedda890d27c4b4faf00763"],
   ["server.crk", "sha256:e821d0471d80e0597c6b988cd818fdd6c9f18d925cd670f8a93d6a4b9f5b566d"],
   ["session.crk", "sha256:82ea41e60dbf492341aafef7508af7058f526b5bc88fed738a516024d7c48e5c"],
+  ["shared_dictionary.crk", "sha256:04b3acf29340daff045bb4216af62431916db10dfb2d167338fdbc62b32f249a"],
+  ["shared_dictionary_tool.crk", "sha256:3b36a2821743d93642f467ab842e1eb549cbfe81a2e4ecebec45ddf55d43cfc7"],
   ["sliced.crk", "sha256:1019f8067f05969d898fe9d92bb119ac627447185e275cf223741efef7289ed0"],
   ["sparse.crk", "sha256:320e84f9c09579ba92f3d31c686c323c27346f7e5ab0b183d4a12ef6f0433f21"],
   ["sparse_stream.crk", "sha256:2df8a2a97e4d10f1652a4716a3115c9f655d4c9b6b4952c4fd20e111e14d7cdc"],

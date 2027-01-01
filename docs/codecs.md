@@ -178,3 +178,22 @@ The independent native model checks encoded bytes and restored bits.
 4. Gate optional cold compression on the complete shuffle, frame, read,
    inverse and predicate cost. Keep the engine free of third-party runtime
    dependencies. Qualify any native adapter separately.
+
+## Sharing a supplied dictionary
+
+The [CSD1 prototype](../engine/column/shared_dictionary.crk) binds
+each page to table, column, generation and dictionary checksum.
+The caller supplies immutable bytes containing up to 256 unique
+entries. The encoder rejects a missing value so the caller can
+fall back to a page-local encoding. Each operation validates the
+dictionary and builds a bounded lookup table. Equality visits codes
+directly. A checksum detects accidental corruption and conveys no
+authority to use another tenant's dictionary.
+
+The native fixture alternates two 80-byte values in 256-row pages.
+A shared dictionary takes 168 bytes and each page adds 110 bytes,
+including identity, bitmap and checksum. A local dictionary with
+bitmap takes 232 bytes per page. Sharing loses for one page and wins
+for two in this fixture. A separate case with unused global entries
+favors local dictionaries. These are codec bytes only. No MANIFEST
+publication, dictionary file or reclamation policy is implemented.
