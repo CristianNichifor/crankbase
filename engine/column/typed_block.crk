@@ -174,7 +174,7 @@ fn decode_block(schema: ref Catalog, encoded: []u8, dest: mut []u8, measure: boo
 
 // Return a little-endian byte view for catalog_values.validate without a
 // temporary allocation or mutation of caller memory.
-fn values_to_bytes(values: [256]u64, rows: usize) -> [2048]u8 {
+fn values_to_bytes(values: []u64, rows: usize) -> [2048]u8 {
     mut output = [2048]u8 { repeat 0 }
     for i in 0..rows {
         for byte in 0..8 { output[i * 8 + byte] = ((values[i] >> ((byte * 8) as u64)) & 255) as u8 }

@@ -34,16 +34,29 @@ fn choose(values: []u64) -> Choice {
         if v > high { high = v }
         if v != values[i - 1] { runs += 1 }
     }
+    return choose_stats(values.len, low, high, runs)
+}
+
+// Only the statistics affect the encoder's cost and tie ordering. A
+// streaming visitor can enforce the same choice without expanding rows.
+pub fn canonical_tag(rows: usize, low: u64, high: u64, runs: usize) -> DensityError!usize {
+    if rows == 0 or rows > PAGE_ROWS { fail DensityError.BadRows }
+    if low > high or runs == 0 or runs > rows or (low == high) != (runs == 1) { fail DensityError.BadEncoding }
+    let choice = choose_stats(rows, low, high, runs)
+    return choice.tag
+}
+
+fn choose_stats(rows: usize, low: u64, high: u64, runs: usize) -> Choice {
     if high == 0 { return Choice { tag: ZERO, words: 0, base: 0 } }
-    mut best = Choice { tag: PLAIN, words: values.len, base: 0 }
-    if runs == 1 and values.len > 1 { return Choice { tag: CONSTANT, words: 1, base: low } }
+    mut best = Choice { tag: PLAIN, words: rows, base: 0 }
+    if runs == 1 and rows > 1 { return Choice { tag: CONSTANT, words: 1, base: low } }
     if runs * 2 < best.words { best = Choice { tag: RUNS, words: runs * 2, base: 0 } }
     let width = value_width(high)
-    let words = payload_words(values.len, width)
+    let words = payload_words(rows, width)
     if words < best.words { best = Choice { tag: width, words, base: 0 } }
     if low != 0 and high > low {
         let delta = value_width(high - low)
-        let cost = 1 + payload_words(values.len, delta)
+        let cost = 1 + payload_words(rows, delta)
         if cost < best.words { best = Choice { tag: FRAME + delta, words: cost, base: low } }
     }
     return best
