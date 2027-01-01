@@ -57,7 +57,9 @@ fn scan_header(encoded: []u64, nulls: []u8, mask: []u64) -> FilterError!Scan {
     return Scan { rows, tag, payload: encoded[1..end] }
 }
 
-fn record(row: usize, value: u64, nulls: []u8, lower: u64, upper: u64, staged: mut []u64, stats: mut Stats) -> FilterError!void {
+// Consecutive copies of a value change no extrema or run boundaries.
+// Their adjacent deltas are zero, so a run needs just its first row here.
+fn observe(row: usize, value: u64, stats: mut Stats) {
     // Physical zero placeholders for NULL participate in the density choice.
     if value < stats.low { stats.low = value }
     if value > stats.high { stats.high = value }
@@ -71,6 +73,10 @@ fn record(row: usize, value: u64, nulls: []u8, lower: u64, upper: u64, staged: m
         }
     }
     stats.previous = value
+}
+
+fn record(row: usize, value: u64, nulls: []u8, lower: u64, upper: u64, staged: mut []u64, stats: mut Stats) -> FilterError!void {
+    observe(row, value, mut stats)
     if null_at(nulls, row) {
         if value != 0 { fail FilterError.BadNulls }
         return
@@ -97,7 +103,39 @@ fn visit_bits(rows: usize, payload: []u64, base: u64, width: usize, nulls: []u8,
     if base != 0 and base != stats.low { fail FilterError.BadEncoding }
 }
 
-fn visit_runs(rows: usize, payload: []u64, nulls: []u8, lower: u64, upper: u64, staged: mut []u64, stats: mut Stats) -> FilterError!void {
+fn visit_span(start: usize, end: usize, value: u64, missing: []u64, lower: u64, upper: u64, staged: mut []u64, stats: mut Stats) -> FilterError!void {
+    observe(start, value, mut stats)
+    let selected = lower <= value and value <= upper
+    for word in start / 64..(end + 63) / 64 {
+        let base = word * 64
+        mut bits = int.max_value(u64)
+        if start > base { bits &= ~width_mask(start - base) }
+        if end - base < 64 { bits &= width_mask(end - base) }
+        if value != 0 and bits & missing[word] != 0 { fail FilterError.BadNulls }
+        if selected {
+            let hits = bits & ~missing[word]
+            staged[word] |= hits
+            stats.matched += int.count_ones(hits) as usize
+        }
+    }
+}
+
+fn visit_runs(block: Scan, nulls: []u8, lower: u64, upper: u64, staged: mut []u64, stats: mut Stats) -> FilterError!void {
+    let rows = block.rows
+    let payload = block.payload
+    // scan_header has checked the exact byte count and last-byte padding.
+    mut missing = [MASK_WORDS]u64 { repeat 0 }
+    for i in 0..nulls.len {
+        if nulls[i] != 0 { missing[i / 8] |= (nulls[i] as u64) << ((i % 8 * 8) as u64) }
+    }
+    if block.tag == ZERO {
+        if payload.len != 0 { fail FilterError.BadShape }
+        return try visit_span(0, rows, 0, missing, lower, upper, mut staged, mut stats)
+    }
+    if block.tag == CONSTANT {
+        if payload.len != 1 or payload[0] == 0 { fail FilterError.BadShape }
+        return try visit_span(0, rows, payload[0], missing, lower, upper, mut staged, mut stats)
+    }
     if payload.len == 0 or payload.len >= rows or payload.len % 2 != 0 { fail FilterError.BadShape }
     mut remaining = rows
     mut offset: usize = 0
@@ -108,7 +146,7 @@ fn visit_runs(rows: usize, payload: []u64, nulls: []u8, lower: u64, upper: u64, 
         if count == 0 or count > remaining as u64 { fail FilterError.BadEncoding }
         if i > 0 and value == stats.previous { fail FilterError.BadEncoding }
         let end = offset + count as usize
-        for row in offset..end { try record(row, value, nulls, lower, upper, mut staged, mut stats) }
+        try visit_span(offset, end, value, missing, lower, upper, mut staged, mut stats)
         remaining -= count as usize
         offset = end
         i += 2
@@ -121,22 +159,15 @@ fn visit_runs(rows: usize, payload: []u64, nulls: []u8, lower: u64, upper: u64, 
 // Validation and selection stage privately so mask is untouched on error.
 pub fn density_select_range_stats(encoded: []u64, nulls: []u8, lower: u64, upper: u64, mask: mut []u64) -> FilterError!RangeResult {
     let block = try scan_header(encoded, nulls, mask)
-    let end = encoded.len - 1
     let tag = block.tag
     mut staged = [MASK_WORDS]u64 { repeat 0 }
     mut stats = Stats { low: int.max_value(u64), high: 0, runs: 0, previous: 0, matched: 0, max_delta: 0, nondecreasing: true }
 
-    if tag == ZERO {
-        if block.payload.len != 0 { fail FilterError.BadShape }
-        for row in 0..block.rows { try record(row, 0, nulls, lower, upper, mut staged, mut stats) }
-    } else if tag == CONSTANT {
-        if block.payload.len != 1 or block.payload[0] == 0 { fail FilterError.BadShape }
-        for row in 0..block.rows { try record(row, block.payload[0], nulls, lower, upper, mut staged, mut stats) }
+    if tag == ZERO or tag == CONSTANT or tag == RUNS {
+        try visit_runs(block, nulls, lower, upper, mut staged, mut stats)
     } else if tag == PLAIN {
         if block.payload.len != block.rows { fail FilterError.BadShape }
         for row in 0..block.rows { try record(row, block.payload[row], nulls, lower, upper, mut staged, mut stats) }
-    } else if tag == RUNS {
-        try visit_runs(block.rows, block.payload, nulls, lower, upper, mut staged, mut stats)
     } else if tag > FRAME and tag <= FRAME + 63 {
         if block.payload.len < 2 or block.payload[0] == 0 { fail FilterError.BadShape }
         try visit_bits(block.rows, block.payload[1..], block.payload[0], tag - FRAME, nulls, lower, upper, mut staged, mut stats)
@@ -304,4 +335,90 @@ test "frame base must be an observed minimum and never overflow" {
     frame[3] = changed
     assert(selection_rejected(frame, nulls, 0, high, mut mask, FilterError.BadEncoding))
     assert(mask == before)
+}
+
+test "zero and constant spans respect 63, 64 and 65 live rows" {
+    let high = int.max_value(u64)
+    let zeros = [65]u64 { repeat 0 }
+    let constants = [65]u64 { repeat high }
+    let clear = [9]u8 { repeat 0 }
+    for rows in 63..66 {
+        let bytes = (rows + 7) / 8
+        mut nulls = [9]u8 { repeat 0 }
+        nulls[0] = 1
+        nulls[bytes - 1] = (1 as u8) << (((rows - 1) % 8) as u8)
+        assert(check_case(zeros[0..rows], nulls[0..bytes], 0, 0))
+        assert(check_case(constants[0..rows], clear[0..bytes], high, high))
+        mut encoded = [67]u64 { repeat 0 }
+        let count = try cb_density_encode(zeros[0..rows], mut encoded)
+        mut mask = [4]u64 { repeat 99 }
+        let zero = try density_select_range_stats(encoded[0..count], nulls[0..bytes], 0, 0, mut mask)
+        assert_equal(zero.matched, rows - 2)
+        assert_equal(zero.stats.rows, rows)
+        assert(zero.stats.low == 0 and zero.stats.high == 0 and zero.stats.runs == 1)
+        assert(zero.stats.nondecreasing and zero.stats.max_delta == 0)
+        let size = try cb_density_encode(constants[0..rows], mut encoded)
+        let result = try density_select_range_stats(encoded[0..size], clear[0..bytes], 0, 0, mut mask)
+        assert_equal(result.matched, 0)
+        assert(mask == [4]u64 { repeat 0 })
+        assert(result.stats.low == high and result.stats.high == high and result.stats.runs == 1)
+        assert(result.stats.nondecreasing and result.stats.max_delta == 0)
+        assert(selection_rejected(encoded[0..size], nulls[0..bytes], 0, 0, mut mask, FilterError.BadNulls))
+        assert(mask == [4]u64 { repeat 0 })
+    }
+}
+
+test "run starts at 63, 64 and 65 preserve null exclusion, extrema and deltas" {
+    let high = int.max_value(u64)
+    mut values = [256]u64 { repeat 0 }
+    values[63] = high
+    for i in 65..256 { values[i] = 7 }
+    mut nulls = [32]u8 { repeat 0 }
+    nulls[0] = 1
+    nulls[7] = 64
+    nulls[8] = 1
+    mut encoded = [258]u64 { repeat 0 }
+    let count = try cb_density_encode(values, mut encoded)
+    assert_equal(encoded[0] & 255, 66)
+    mut mask = [4]u64 { repeat 99 }
+    let result = try density_select_range_stats(encoded[0..count], nulls, 0, 7, mut mask)
+    assert_equal(result.matched, 252)
+    assert(mask == [4]u64 { 0x3ffffffffffffffe, high - 1, high, high })
+    assert(result.stats.rows == 256 and result.stats.low == 0 and result.stats.high == high)
+    assert(result.stats.runs == 4 and result.stats.max_delta == high and !result.stats.nondecreasing)
+    let before = mask
+    nulls[7] |= 128
+    assert(selection_rejected(encoded[0..count], nulls, 0, 7, mut mask, FilterError.BadNulls))
+    assert(mask == before)
+
+    values[63] = high - 2
+    values[64] = high - 1
+    for i in 65..256 { values[i] = high }
+    let size = try cb_density_encode(values, mut encoded)
+    assert_equal(encoded[0] & 255, 66)
+    let ordered = try density_select_range_stats(encoded[0..size], [32]u8 { repeat 0 }, high - 2, high, mut mask)
+    assert_equal(ordered.matched, 193)
+    assert(mask == [4]u64 { 0x8000000000000000, high, high, high })
+    assert(ordered.stats.runs == 4 and ordered.stats.nondecreasing and ordered.stats.max_delta == high - 2)
+}
+
+test "invalid tail padding or late run counts never publish staged bits" {
+    mut mask = [4]u64 { repeat 99 }
+    let before = mask
+    mut zeros = [2]u64 { 16640, 0 }
+    let seal = checksum(zeros[0..1])
+    zeros[1] = seal
+    mut nulls = [9]u8 { repeat 0 }
+    nulls[8] = 2
+    assert(selection_rejected(zeros, nulls, 0, 0, mut mask, FilterError.BadNulls))
+    assert(mask == before)
+    nulls[8] = 0
+    mut block = [6]u64 { 16706, 63, 0, 2, int.max_value(u64), 0 }
+    for count in [4]u64 { 0, 1, 3, int.max_value(u64) } {
+        block[3] = count
+        let changed = checksum(block[0..5])
+        block[5] = changed
+        assert(selection_rejected(block, nulls, 0, 0, mut mask, FilterError.BadEncoding))
+        assert(mask == before)
+    }
 }
