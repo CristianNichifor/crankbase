@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module pgwire
+import "core:binary"
+
+// The experimental Column endpoint serves a fixed read-only fixture.
+// All lengths include their four-byte length field, excluding the tag.
+pub error WireError { BadFrame, Full }
+
+pub fn put16(out: mut []u8, at: usize, value: u16) -> WireError!usize {
+    return binary.write_u16(mut out, at, value, binary.Endian.Big) catch { fail WireError.Full }
+}
+
+pub fn put32(out: mut []u8, at: usize, value: u32) -> WireError!usize {
+    return binary.write_u32(mut out, at, value, binary.Endian.Big) catch { fail WireError.Full }
+}
+
+pub fn copy_bytes(out: mut []u8, at: usize, data: []u8) -> WireError!usize {
+    if at > out.len or data.len > out.len - at { fail WireError.Full }
+    for i in 0..data.len { out[at + i] = data[i] }
+    return at + data.len
+}
+
+pub fn message(out: mut []u8, at: usize, kind: u8, body: []u8) -> WireError!usize {
+    if at >= out.len or body.len > 4294967291 { fail WireError.Full }
+    out[at] = kind
+    let pos = try put32(mut out, at + 1, body.len as u32 + 4)
+    return try copy_bytes(mut out, pos, body)
+}
+
+pub fn ready(out: mut []u8, at: usize) -> WireError!usize {
+    return try message(mut out, at, 'Z', "I")
+}
+
+// Callers supply fixed messages only. Do not echo SQL or the startup fields.
+pub fn notice(out: mut []u8, at: usize, code: []u8, detail: []u8) -> WireError!usize {
+    if code.len != 5 { fail WireError.BadFrame }
+    mut body = [192]u8 { repeat 0 }
+    mut pos = try copy_bytes(mut body, 0, "SERROR\x00C")
+    pos = try copy_bytes(mut body, pos, code)
+    pos = try copy_bytes(mut body, pos, "\x00M")
+    pos = try copy_bytes(mut body, pos, detail)
+    pos = try put16(mut body, pos, 0)
+    return try message(mut out, at, 'E', body[0..pos])
+}
+
+pub fn describe(out: mut []u8, at: usize, name: []u8, oid: u32, format: u16) -> WireError!usize {
+    if oid != 20 or format > 1 { fail WireError.BadFrame }
+    mut body = [96]u8 { repeat 0 }
+    mut pos = try put16(mut body, 0, 1)
+    pos = try copy_bytes(mut body, pos, name)
+    // NUL, zero table OID and zero attribute number.
+    pos += 7
+    pos = try put32(mut body, pos, oid)
+    pos = try put16(mut body, pos, 8)
+    pos = try put32(mut body, pos, 4294967295)
+    pos = try put16(mut body, pos, format)
+    return try message(mut out, at, 'T', body[0..pos])
+}
+
+fn nul(data: []u8, offset: usize) -> WireError!usize {
+    mut pos = offset
+    while pos < data.len {
+        if data[pos] == 0 { return pos }
+        pos += 1
+    }
+    fail WireError.BadFrame
+}
+
+// Startup names never select a path or confer privileges. Allow only the
+// fixture identity and a small set of non-semantic client parameters.
+fn parameters(data: []u8) -> bool {
+    mut user = false
+    mut database = false
+    mut pos: usize = 0
+    while pos < data.len {
+        let end = nul(data, pos) catch return false
+        if end == pos { return user and end + 1 == data.len }
+        let key = data[pos..end]
+        let last = nul(data, end + 1) catch return false
+        let value = data[end + 1..last]
+        if key == "user" {
+            if user or value != "crankbase" { return false }
+            user = true
+        } else if key == "database" {
+            if database or value != "crankbase" { return false }
+            database = true
+        } else if key == "client_encoding" {
+            if value != "UTF8" and value != "UTF-8" { return false }
+        } else if key != "application_name" {
+            return false
+        }
+        pos = last + 1
+    }
+    return false
+}
+
+pub fn startup(out: mut []u8, data: []u8) -> WireError!usize {
+    let code = binary.read_u32(data, 0, binary.Endian.Big) catch { fail WireError.BadFrame }
+    // A one-byte decline leaves the peer in startup state.
+    if data.len == 4 and (code == 80877103 or code == 80877104) {
+        return try copy_bytes(mut out, 0, "N")
+    }
+    if code != 196608 or !parameters(data[4..]) { fail WireError.BadFrame }
+    mut pos = try message(mut out, 0, 'R', "\x00\x00\x00\x00")
+    pos = try message(mut out, pos, 'S', "client_encoding\x00UTF8\x00")
+    pos = try message(mut out, pos, 'S', "server_encoding\x00UTF8\x00")
+    pos = try message(mut out, pos, 'S', "standard_conforming_strings\x00on\x00")
+    pos = try message(mut out, pos, 'S', "integer_datetimes\x00on\x00")
+    return try ready(mut out, pos)
+}
+
+test "pg startup accepts the fixed identity with one terminator" {
+    assert(parameters("user\x00crankbase\x00\x00"))
+    assert(!parameters("user\x00crankbase\x00"))
+    assert(!parameters("user\x00crankbase\x00\x00\x00"))
+    assert(!parameters("user\x00crankbase\x00user\x00crankbase\x00\x00"))
+    assert(!parameters("user\x00crankbase\x00database\x00other\x00\x00"))
+    assert(!parameters("user\x00crankbase\x00options\x00role=admin\x00\x00"))
+}
+
+test "pg backend frame lengths exclude only the tag" {
+    mut buf = [64]u8 { repeat 0 }
+    let end = try ready(mut buf, 0)
+    assert_equal(buf[0..end], "Z\x00\x00\x00\x05I")
+    let next = try describe(mut buf, end, "c1", 20, 0)
+    assert_equal(next - end, 28)
+    assert_equal(buf[end..end + 5], "T\x00\x00\x00\x1b")
+}
