@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Loopback benchmark only. Pin the same two columns as the resident
+// projection control without changing the general pg_server fixture.
+import "core:host"
+import pg_server.{launch}
+
+fn main(system: host.Host) -> i32 {
+    return launch(1, move system)
+}

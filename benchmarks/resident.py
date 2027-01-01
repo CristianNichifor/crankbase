@@ -16,6 +16,8 @@ import sys
 import tempfile
 from time import perf_counter_ns
 
+import latency
+import pg_latency
 from mvp import COLUMNS, PROFILES, ROOT, host, projected, revision
 from row import workload
 from session import read_u64, stop_session, verify_store
@@ -23,7 +25,7 @@ from test_row import word
 from trials import replace_once
 from writers import FRAMES, groups, row_store, validate_context
 
-BINARIES = ("server", "loader", "selective", "automatic", "hybrid", "control")
+BINARIES = ("server", "loader", "selective", "automatic", "hybrid", "control", "pg_latency")
 REPEATS = 36
 REQUEST = struct.pack("<H", COLUMNS - 1)
 
@@ -259,6 +261,10 @@ def render(data, *, require_hashes=False):
               "Hybrid includes startup, revalidation, sync and exit per 1,500-column row. "
               "Write percentiles exclude the first send or append. No writes use TCP. "
               "With 31 or 36 samples p99 is the maximum. These short trials do not measure sustained load.", ""]
+    hashes = data["binary_sha256"]
+    if list(hashes.values()).count(hashes["pg_latency"]) != 1:
+        raise ValueError("pgwire and control binaries must differ")
+    lines.append(pg_latency.render(data.get("pgwire"), data["profile"]))
     return "\n".join(lines)
 
 
@@ -270,7 +276,8 @@ if __name__ == "__main__":
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
     binaries = {name: args.bin_dir.resolve() / name / "program" for name in BINARIES if name != "control"}
-    cpu = min(os.sched_getaffinity(0))
+    plan = latency.placement()
+    cpu = min(plan["available"])
     os.sched_setaffinity(0, {cpu})
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -281,6 +288,8 @@ if __name__ == "__main__":
                   "projections": projections(base, args.compiler, binaries, args.profile),
                   "wide": wide_trial(base, binaries["hybrid"]),
                   "writes": [write_trial(base, binaries["automatic"], n) for n in (1, 4)]}
+        os.sched_setaffinity(0, set(plan["available"]))
+        result["pgwire"] = pg_latency.collect(serve, args.compiler, binaries["pg_latency"], base, args.profile, plan)
     report = render(result, require_hashes=True)
     args.receipt.write_text(json.dumps(result, indent=2) + "\n")
     print(report)
