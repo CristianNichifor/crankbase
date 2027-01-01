@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module pg_groups
+import "core:bytes"
+import "core:format_digits"
+import "col:pgwire"
+import "col:sql"
+import grouped.{Groups, GroupError, grouped_count, grouped_sum}
+import layout.{HEADER_BYTES}
+import transport.{WIDTH, REQUEST}
+import versions.{KEYS}
+
+fn field(body: mut []u8, at: usize, name: []u8) -> pgwire.WireError!usize {
+    mut pos = try pgwire.copy_bytes(mut body, at, name)
+    // Name terminator, anonymous relation and attribute.
+    pos = try pgwire.copy_bytes(mut body, pos, "\x00\x00\x00\x00\x00\x00\x00")
+    pos = try pgwire.put32(mut body, pos, 20)
+    pos = try pgwire.put16(mut body, pos, 8)
+    pos = try pgwire.put32(mut body, pos, int.max_value(u32))
+    return try pgwire.put16(mut body, pos, 0)
+}
+
+fn description(out: mut []u8, column: usize, sum: bool) -> pgwire.WireError!usize {
+    mut name = [21]u8 { repeat 0 }
+    name[0] = 'c'
+    let digits = format_digits.decimal_u64(mut name, 1, column as u64) catch fail pgwire.WireError.Full
+    mut body = [80]u8 { repeat 0 }
+    mut pos = try pgwire.put16(mut body, 0, 2)
+    pos = try field(mut body, pos, name[0..1 + digits])
+    if sum {
+        pos = try field(mut body, pos, "sum")
+    } else {
+        pos = try field(mut body, pos, "count")
+    }
+    return try pgwire.message(mut out, 0, 'T', body[0..pos])
+}
+
+fn number(body: mut []u8, at: usize, value: u64) -> pgwire.WireError!usize {
+    let digits = format_digits.decimal_u64(mut body, at + 4, value) catch fail pgwire.WireError.Full
+    let pos = try pgwire.put32(mut body, at, digits as u32)
+    return pos + digits
+}
+
+fn problem(out: mut []u8, code: []u8, detail: []u8) -> pgwire.WireError!usize {
+    let end = try pgwire.notice(mut out, 0, code, detail)
+    return try pgwire.ready(mut out, end)
+}
+
+fn run(latest: []u8, high: u64, plan: sql.GroupedPlan) -> GroupError!Groups {
+    if plan.kind == sql.Kind.Count { return try grouped_count(latest, high, plan.group_column) }
+    return try grouped_sum(latest, high, plan.group_column, plan.value_column)
+}
+
+pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) -> pgwire.WireError!usize {
+    if plan.kind == sql.Kind.Project { fail pgwire.WireError.BadFrame }
+    let result = run(latest, high, plan) catch |why| {
+        if why == GroupError.Denied { return try problem(mut out, "42501", "access denied") }
+        if why == GroupError.Overflow { return try problem(mut out, "22003", "aggregate overflow") }
+        fail pgwire.WireError.BadFrame
+    }
+    // Both fields are signed BIGINT. A later invalid group must suppress
+    // even the description and rows for earlier valid groups.
+    let sum = plan.kind == sql.Kind.Sum
+    for i in 0..result.len {
+        let item = result.items[i]
+        if item.key > 9223372036854775807 or item.total > 9223372036854775807 {
+            return try problem(mut out, "22003", "out of BIGINT range")
+        }
+    }
+    mut pos = try description(mut out, plan.group_column, sum)
+    for i in 0..result.len {
+        let item = result.items[i]
+        mut value = item.count
+        if sum { value = item.total }
+        mut body = [50]u8 { repeat 0 }
+        mut at = try pgwire.put16(mut body, 0, 2)
+        at = try number(mut body, at, item.key)
+        at = try number(mut body, at, value)
+        pos = try pgwire.message(mut out, pos, 'D', body[0..at])
+    }
+    mut command = [28]u8 { repeat 0 }
+    let at = try pgwire.copy_bytes(mut command, 0, "SELECT ")
+    let digits = format_digits.decimal_u64(mut command, at, result.len as u64) catch fail pgwire.WireError.Full
+    pos = try pgwire.message(mut out, pos, 'C', command[0..at + digits + 1])
+    return try pgwire.ready(mut out, pos)
+}
+
+fn winner(image: mut []u8, slot: usize, key: u64, value: u64) {
+    let at = slot * REQUEST
+    bytes.write_le(u32, mut image, at, 0x31554243)
+    bytes.write_le(u16, mut image, at + 4, WIDTH as u16)
+    bytes.write_le(u32, mut image, at + 8, 1)
+    bytes.write_le(u64, mut image, at + 12, slot as u64 + 1)
+    bytes.write_le(u64, mut image, at + HEADER_BYTES, slot as u64)
+    bytes.write_le(u64, mut image, at + HEADER_BYTES + 8, 1)
+    bytes.write_le(u64, mut image, at + HEADER_BYTES + 16, key)
+    bytes.write_le(u64, mut image, at + HEADER_BYTES + 1499 * 8, value)
+}
+
+test "text BIGINT description, grouped rows, completion and idle status" {
+    mut heap = system_allocator()
+    mut image = try buffer.fill(mut heap, KEYS * REQUEST, 0 as u8)
+    mut out = [512]u8 { repeat 0 }
+    let sum = try sql.parse_grouped("select c2,sum(c1499) from data group by c2")
+    let empty = try respond(image, 0, sum, mut out)
+    assert_equal(out[0..9], "T\x00\x00\x00\x31\x00\x02c2")
+    let metadata = [19]u8 { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 8, 255, 255, 255, 255, 0, 0 }
+    assert_equal(out[9..28], metadata[0..19])
+    assert_equal(out[28..31], "sum")
+    assert_equal(out[31..50], out[9..28])
+    assert_equal(out[50..empty], "C\x00\x00\x00\x0dSELECT 0\x00Z\x00\x00\x00\x05I")
+    winner(mut image, 0, 9, 3)
+    winner(mut image, 1, 9, 7)
+    let end = try respond(image, 2, sum, mut out)
+    assert_equal(out[50..68], "D\x00\x00\x00\x11\x00\x02\x00\x00\x00\x019\x00\x00\x00\x0210")
+    assert_equal(out[68..end], "C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I")
+    let count = try sql.parse_grouped("select c2,count(*) from data group by c2")
+    let done = try respond(image, 2, count, mut out)
+    assert_equal(out[28..33], "count")
+    assert_equal(out[52..69], "D\x00\x00\x00\x10\x00\x02\x00\x00\x00\x019\x00\x00\x00\x012")
+    assert_equal(done, 89)
+}
+
+fn fails(image: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8, expected: pgwire.WireError) -> bool {
+    let n = respond(image, high, plan, mut out) catch |why| { return why == expected }
+    return false
+}
+
+test "denial and overflow return only error and ready, while corrupt images fail" {
+    mut heap = system_allocator()
+    mut image = try buffer.fill(mut heap, KEYS * REQUEST, 0 as u8)
+    mut out = [512]u8 { repeat 0 }
+    let denied = try sql.parse_grouped("select c2,sum(c3) from data group by c2")
+    let n = try respond(image, 0, denied, mut out)
+    assert_equal(out[0], 'E')
+    assert_equal(out[13..18], "42501")
+    assert_equal(out[n - 6..n], "Z\x00\x00\x00\x05I")
+    let sum = try sql.parse_grouped("select c2,sum(c1499) from data group by c2")
+    assert(fails(image, 1, sum, mut out, pgwire.WireError.BadFrame))
+    assert(fails(image, 0, sum, mut out[0..16], pgwire.WireError.Full))
+    winner(mut image, 0, 0, 1)
+    winner(mut image, 1, 1, 9223372036854775808)
+    let end = try respond(image, 2, sum, mut out)
+    assert_equal(out[0], 'E')
+    assert_equal(out[13..18], "22003")
+    assert_equal(out[end - 6..end], "Z\x00\x00\x00\x05I")
+    winner(mut image, 1, 9223372036854775808, 1)
+    let count = try sql.parse_grouped("select c2,count(*) from data group by c2")
+    assert_equal(try respond(image, 2, count, mut out), end)
+    assert_equal(out[13..18], "22003")
+    winner(mut image, 1, 0, int.max_value(u64))
+    let overflow = try respond(image, 2, sum, mut out)
+    assert_equal(out[13..18], "22003")
+    assert_equal(out[overflow - 6..overflow], "Z\x00\x00\x00\x05I")
+}

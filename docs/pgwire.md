@@ -1,5 +1,8 @@
 # Read-only pgwire experiment
 
+For durable writes and grouped reads of current Hybrid versions, see the
+[separate live fixture](hybrid-sql.md#live-simple-query-over-pgwire).
+
 The native `engine/column/pg_server.crk` executable runs the
 [Crank SQL subset](sql.md) over an indexed Column snapshot pinned at
 startup. The [Linux fixture](../benchmarks/test_pgwire.py) exercises a

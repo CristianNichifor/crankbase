@@ -430,6 +430,9 @@ jobs:
           python3 benchmarks/test_live_concurrency.py ../crank-lang "$out"
           python3 benchmarks/test_live_groups.py ../crank-lang "$out"
           python3 benchmarks/test_group_publication.py ../crank-lang "$out"
+          python3 benchmarks/test_pg_current.py ../crank-lang "$out"
+          PATH="/usr/lib/postgresql/16/bin:$PATH" PYTHONPATH="$RUNNER_TEMP/driver-python" timeout 90s \
+            python3 benchmarks/test_pg_publication.py ../crank-lang "$out"
           python3 benchmarks/test_index_snapshot.py ../crank-lang "$out"
           python3 benchmarks/test_indexed_current.py ../crank-lang "$out"
           python3 benchmarks/test_indexed_server.py ../crank-lang "$out"

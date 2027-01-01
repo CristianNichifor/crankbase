@@ -80,7 +80,7 @@ int __wrap_fsync(int fd) {
     struct stat status;
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fstat(fd, &status) != 0) abort();
-    if ((flags & O_APPEND) && S_ISREG(status.st_mode) && status.st_size > 0) gate('S');
+    if ((flags & O_APPEND) && S_ISREG(status.st_mode) && status.st_size > 0 && gate('S') == 'E') return -1;
     if (trace_segment && status.st_dev == segment.st_dev && status.st_ino == segment.st_ino) {
         static unsigned number;
         // The small fixture has at most six barriers, plus one cleanup
