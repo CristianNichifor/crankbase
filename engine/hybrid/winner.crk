@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module winner
+import "col:query_context"
+
+pub const VALUE: u64 = 1
+pub const NULL_VALUE: u64 = 2
+pub const DELETED: u64 = 3
+
+pub type Row { key: u64, lsn: u64, version: u64, value: u64, state: u64 }
+impl Equal for Row from fields
+pub error WinnerError { include query_context.PolicyError, Invalid, Conflict }
+
+pub fn empty(key: u64) -> Row {
+    return Row { key, lsn: 0, version: 0, value: 0, state: 0 }
+}
+
+pub fn validate(row: Row) -> WinnerError!void {
+    if row.version == 0 or row.version > row.lsn { fail WinnerError.Invalid }
+    if row.state < VALUE or row.state > DELETED { fail WinnerError.Invalid }
+    if row.state != VALUE and row.value != 0 { fail WinnerError.Invalid }
+}
+
+pub fn live(row: Row) -> bool {
+    return row.state == VALUE or row.state == NULL_VALUE
+}
+
+// Fold candidates for one key into an initially empty accumulator at a
+// fixed committed prefix. A deleted winner must survive the entire fold.
+pub fn choose(current: Row, candidate: Row, high: u64) -> WinnerError!Row {
+    try validate(candidate)
+    if current.key != candidate.key or current.lsn > high { fail WinnerError.Invalid }
+    if current != empty(current.key) { try validate(current) }
+    if candidate.lsn > high or current == candidate { return current }
+    if candidate.lsn > current.lsn {
+        if candidate.version <= current.version { fail WinnerError.Conflict }
+        return candidate
+    }
+    if candidate.lsn == current.lsn or candidate.version >= current.version { fail WinnerError.Conflict }
+    return current
+}
+
+pub enum Filter { All, AtLeast, IsNull }
+impl Equal for Filter from fields
+
+pub type Read {
+    high: u64
+    point: bool
+    key: u64
+    filter: Filter
+    minimum: u64
+}
+
+// The projected columns are c0, c1 and nullable c2. Grouped reads use
+// COUNT(*) by c2 and do not require permission to project key/version.
+pub fn authorize(grant: ref query_context.QueryContext, binding: query_context.Binding, grouped: bool) -> WinnerError!void {
+    let columns = [3]usize { 0, 1, 2 }
+    if grouped { try query_context.check_read(ref grant, binding, columns[2..]) }
+    else { try query_context.check_read(ref grant, binding, columns) }
+}
+
+fn matches(row: Row, plan: Read) -> bool {
+    if !live(row) { return false }
+    if plan.filter == Filter.IsNull { return row.state == NULL_VALUE }
+    if plan.filter == Filter.AtLeast { return row.state == VALUE and row.value >= plan.minimum }
+    return true
+}
+
+// Each run is sorted by (key, LSN). Input can contain multiple versions
+// per key. A prefix requires the caller to retain its supporting history.
+// Discard output on error. Key is the stable policy ordinal, as on writes.
+pub fn select_rows(cold: []Row, hot: []Row, plan: Read, grant: ref query_context.QueryContext, binding: query_context.Binding, out: mut []Row) -> WinnerError!usize {
+    try authorize(ref grant, binding, false)
+    mut cursor = start()
+    mut count: usize = 0
+    while true {
+        let row = try next_row(cold, hot, plan, ref grant, binding, mut cursor)
+        if !live(row) { break }
+        if count == out.len { fail WinnerError.Invalid }
+        out[count] = row
+        count += 1
+    }
+    return count
+}
+
+fn before(a: Row, b: Row) -> bool {
+    return a.key < b.key or (a.key == b.key and a.lsn < b.lsn)
+}
+
+type Cursor { cold_at: usize, hot_at: usize, previous: Row }
+
+fn start() -> Cursor {
+    return Cursor { cold_at: 0, hot_at: 0, previous: empty(0) }
+}
+
+fn next_row(cold: []Row, hot: []Row, plan: Read, grant: ref query_context.QueryContext, binding: query_context.Binding, cursor: mut Cursor) -> WinnerError!Row {
+    mut current = empty(0)
+    while cursor.cold_at < cold.len or cursor.hot_at < hot.len {
+        let i = cursor.cold_at
+        let j = cursor.hot_at
+        mut row = empty(0)
+        if j == hot.len or (i < cold.len and before(cold[i], hot[j])) {
+            row = cold[i]
+            cursor.cold_at += 1
+        } else {
+            row = hot[j]
+            cursor.hot_at += 1
+        }
+        if before(row, cursor.previous) { fail WinnerError.Invalid }
+        cursor.previous = row
+        if row.key != current.key { current = empty(row.key) }
+        current = try choose(current, row, plan.high)
+        if cursor.cold_at < cold.len and cold[cursor.cold_at].key == row.key { continue }
+        if cursor.hot_at < hot.len and hot[cursor.hot_at].key == row.key { continue }
+        if plan.point and row.key != plan.key { continue }
+        if !query_context.visible(ref grant, binding, row.key) { continue }
+        if matches(current, plan) { return current }
+    }
+    return empty(0)
+}
+
+pub type Group { state: u64, value: u64, count: u64 }
+
+// Keep intermediate rows private so a c2-only grant never exposes c0/c1.
+pub fn grouped_counts(cold: []Row, hot: []Row, plan: Read, grant: ref query_context.QueryContext, binding: query_context.Binding, groups: mut []Group) -> WinnerError!usize {
+    try authorize(ref grant, binding, true)
+    if plan.point { fail WinnerError.Invalid }
+    mut cursor = start()
+    mut used: usize = 0
+    while true {
+        let row = try next_row(cold, hot, plan, ref grant, binding, mut cursor)
+        if !live(row) { break }
+        mut at: usize = 0
+        while at < used and (groups[at].state != row.state or groups[at].value != row.value) { at += 1 }
+        if at == used {
+            if used == groups.len { fail WinnerError.Invalid }
+            groups[at] = Group { state: row.state, value: row.value, count: 0 }
+            used += 1
+        }
+        groups[at].count += 1
+    }
+    return used
+}
