@@ -20,6 +20,47 @@ writes. Later appends require a new process to become visible.
 See [extended queries and driver checks](pg-extended.md) for parameters,
 statement lifetime, Sync recovery and client configuration.
 
+## Try a temporary database on Linux
+
+Run this from the CrankBase root with Python 3.14 in the compiler's build
+environment, LLVM 22 and `psql` 16 on PATH. The launcher checks the sibling
+`../crank-lang` checkout against [the pinned revision](../tools/crank-revision).
+Use `--compiler PATH` for another clean checkout at that revision. It never
+switches branches or downloads tools.
+
+```sh
+python3 tools/pg_demo.py
+```
+
+At the prompt, try the following queries. Exit with `\q` or Ctrl-D.
+
+```sql
+SELECT COUNT(*) FROM data;
+SELECT c1 FROM data WHERE c0 >= 254;
+SELECT SUM(c1) FROM data WHERE c0 >= 255;
+```
+
+Expect 257 rows, values 1,778, 1,785 and 1,792, and a sum of 3,577.
+Column `c0` runs from 0 to 256, `c1` is seven times `c0`, and `c2` is
+8,192 minus `c0`. Access to `c3` is denied. Use LIMIT for projections
+over 256 rows. Avoid catalog commands such as `\dt`. This is a real
+`psql` session, so only enter trusted local commands.
+
+For scripts, pass a single SELECT. The command prints just the result
+rows to stdout and returns a nonzero exit code on query failure.
+
+```sh
+python3 tools/pg_demo.py --query 'SELECT COUNT(*) FROM data;'
+```
+
+Each run builds a native loader and server, creates a temporary indexed
+store and starts one listener on an OS-selected 127.0.0.1 port with one
+client slot. It starts `psql -X -n` without startup files or history.
+Exiting the client stops the server and removes the store and builds.
+The 30-second idle timeout applies even at the prompt. Start the command
+again for a fresh fixture. The [Linux CLI check](../tools/check_pg_demo.py)
+runs both modes against real `psql` on pinned builds.
+
 ## Reproduce the client check
 
 Use the pinned Crank compiler in a sibling checkout, Python in its build
