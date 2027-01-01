@@ -8,6 +8,8 @@ from hashlib import sha256
 from itertools import accumulate, chain
 import struct
 
+import realistic_model as model
+from realistic_sparse import cells
 from density import candidates
 from realistic_model import COLUMNS, PAGES, ROWS_PER_PAGE, SEED, Xoshiro256StarStar
 from test_decimal_float import bits_of, encode_words, float_of, write_words
@@ -113,8 +115,36 @@ def _count(dest, key, before, after):
     row["savings_bytes"] += before - after
 
 
-@lru_cache(maxsize=1)
-def _oracle():
+DIAGNOSTIC = struct.Struct("<3Q32s6Q32s6Q")
+RESULT = struct.Struct("<32s3Q")
+STAGES = ("decode_ns", "plain_filter_ns", "plain_aggregate_ns", "plain_validate_ns",
+          "decoded_filter_ns", "decoded_aggregate_ns", "decoded_validate_ns")
+
+
+def _query(page, column, values, digest, noisy):
+    if column >= 900:
+        if noisy or column < 1200:
+            category = b"cat00" if noisy else b"category-00"
+            hits = [v == category for v in values]
+        else:
+            hits = [v is not None and v.endswith(b"0") for v in values]
+    elif column < 100 or (noisy and column % 2):
+        hits = [v % 2 == 0 for v in values]
+    else:
+        cutoff = 64 if noisy else 700 if column >= 500 else 5 if column % 2 else 500
+        hits = [float_of(v) >= cutoff for v in values]
+    rows = [i for i, hit in enumerate(hits) if hit]
+    mask = sum(1 << i for i in rows).to_bytes(32, "little")
+    return mask, len(rows), sum(page * ROWS_PER_PAGE + i for i in rows), digest
+
+
+@lru_cache(maxsize=2)
+def _fixture(fixture):
+    if fixture not in ("business", "noisy"):
+        raise ValueError("unknown fixture")
+    noisy = fixture == "noisy"
+    raw_blocks = iter(model.blocks()) if noisy else None
+    scans, selected = [], sha256()
     rng = Xoshiro256StarStar()
     expected = []
     raw_hash, encoded_hash, query = sha256(), sha256(), sha256()
@@ -122,9 +152,19 @@ def _oracle():
     codecs, families = {}, {}
     for page in range(PAGES):
         for column in range(COLUMNS):
-            family, values = _values(rng, page, column)
+            kind = column
+            if noisy:
+                block = next(raw_blocks)
+                if column < 900:
+                    values = list(struct.unpack_from("<256Q", block, 32))
+                    kind = 500 if column >= 100 and column % 2 == 0 else 0
+                    family = "float" if kind else "integer"
+                else:
+                    family, values = "sparse", cells(block)
+            else:
+                family, values = _values(rng, page, column)
             if column < 900:
-                raw, body, codec, digest, logical = _numeric(column, values)
+                raw, body, codec, digest, logical = _numeric(kind, values)
             else:
                 nulls += values.count(None)
                 raw, body, codec, digest, logical = _strings(values)
@@ -134,18 +174,26 @@ def _oracle():
             encoded_hash.update(body)
             query.update(WORD.pack(digest))
             expected.append((body, digest))
+            result = _query(page, column, values, digest, noisy)
+            selected.update(RESULT.pack(*result))
+            scans.append((codec, result))
             logical_bytes += logical
             raw_bytes += len(raw)
             encoded_bytes += len(body)
             _count(codecs, codec, len(raw), len(body))
             _count(families, family, len(raw), len(body))
 
-    return expected, dict(seed=SEED, pages=PAGES, rows=PAGES * ROWS_PER_PAGE,
-                          rows_per_page=ROWS_PER_PAGE, columns=COLUMNS, blocks=len(expected),
-                          nulls=nulls, logical_bytes=logical_bytes, raw_bytes=raw_bytes,
-                          encoded_bytes=encoded_bytes, savings_bytes=raw_bytes - encoded_bytes,
-                          codecs=codecs, families=families, input_sha256=raw_hash.hexdigest(),
-                          encoded_sha256=encoded_hash.hexdigest(), query_sha256=query.hexdigest())
+    stats = dict(seed=SEED, pages=PAGES, rows=PAGES * ROWS_PER_PAGE,
+                 rows_per_page=ROWS_PER_PAGE, columns=COLUMNS, blocks=len(expected),
+                 nulls=nulls, logical_bytes=logical_bytes, raw_bytes=raw_bytes,
+                 encoded_bytes=encoded_bytes, savings_bytes=raw_bytes - encoded_bytes,
+                 codecs=codecs, families=families, input_sha256=raw_hash.hexdigest(),
+                 encoded_sha256=encoded_hash.hexdigest(), query_sha256=query.hexdigest())
+    return expected, stats, scans, selected.hexdigest()
+
+
+def _oracle():
+    return _fixture("business")[:2]
 
 
 def summary():
@@ -177,3 +225,61 @@ def verify_stream(raw, timed=True):
         raise ValueError("missing scan timings")
     return dict(blocks=len(expected), plain_ns=plain_ns, decoded_ns=decoded_ns,
                 query_sha256=stats["query_sha256"])
+
+
+def diagnostic_summary(fixture):
+    _, stats, scans, selected = _fixture(fixture)
+    return dict(blocks=len(scans), input_sha256=stats["input_sha256"],
+                encoded_sha256=stats["encoded_sha256"], query_sha256=selected,
+                matches=sum(result[1] for _, result in scans),
+                row_id_sum=sum(result[2] for _, result in scans),
+                codecs={codec: row["blocks"] for codec, row in stats["codecs"].items()})
+
+
+def stage_totals(fixture, samples, timed=True):
+    """Reconstruct all codec assignments and sums from page-major durations."""
+    _, stats, scans, _ = _fixture(fixture)
+    totals = {codec: dict.fromkeys(STAGES, 0) for codec in stats["codecs"]}
+    if not isinstance(samples, list) or len(samples) != len(scans):
+        raise ValueError("bad diagnostic sample count")
+    for (codec, _), row in zip(scans, samples, strict=True):
+        if (not isinstance(row, list) or len(row) != len(STAGES) or
+                any(type(n) is not int or not 0 <= n < 2**64 for n in row)):
+            raise ValueError("bad diagnostic stage durations")
+        group = totals[codec]
+        for stage, ns in zip(STAGES, row, strict=True):
+            group[stage] += ns
+    for group in totals.values():
+        if (timed and not all(group.values())) or (not timed and any(group.values())):
+            raise ValueError("wrong diagnostic timing mode")
+        group["plain_query_ns"] = group["plain_filter_ns"] + group["plain_aggregate_ns"]
+        group["decoded_query_ns"] = (group["decode_ns"] + group["decoded_filter_ns"]
+                                     + group["decoded_aggregate_ns"])
+    totals["all"] = {k: sum(row[k] for row in totals.values()) for k in next(iter(totals.values()))}
+    return totals
+
+
+def verify_diagnostic(raw, fixture, order):
+    """Check exact encoded bytes, lane order, masks, aggregates and full digests."""
+    if type(order) is not int or order not in (0, 1, 2):
+        raise ValueError("unknown scan order")
+    expected, _, scans, selected = _fixture(fixture)
+    cursor, samples = 0, []
+    for i, ((body, _), (_, result)) in enumerate(zip(expected, scans, strict=True)):
+        if len(raw) - cursor < DIAGNOSTIC.size:
+            raise ValueError(f"short diagnostic at block {i}")
+        fields = DIAGNOSTIC.unpack_from(raw, cursor)
+        cursor += DIAGNOSTIC.size
+        size, first, decode = fields[:3]
+        if first != (i // COLUMNS + i % COLUMNS + order // 2) % 2:
+            raise ValueError(f"wrong lane order at block {i}")
+        if size != len(body) or raw[cursor:cursor + size] != body:
+            raise ValueError(f"wrong diagnostic body at block {i}")
+        cursor += size
+        if fields[3:7] != result or fields[10:14] != result:
+            raise ValueError(f"wrong diagnostic query at block {i}")
+        samples.append([decode, *fields[7:10], *fields[14:17]])
+    if cursor != len(raw):
+        raise ValueError("unexpected trailing data")
+    totals = stage_totals(fixture, samples, timed=order != 0)
+    return dict(order=order, query_sha256=selected, samples=samples, totals=totals)

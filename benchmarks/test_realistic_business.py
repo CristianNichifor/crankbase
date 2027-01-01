@@ -64,3 +64,83 @@ class BusinessReceipt(unittest.TestCase):
             oracle.verify_stream(raw)
         with self.assertRaises(ValueError):
             oracle.verify_stream(raw + b"\0", timed=False)
+
+    @staticmethod
+    def diagnostic_wire(fixture, order):
+        expected, _, scans, _ = oracle._fixture(fixture)
+        sample = (2, 3, 100) if order else (0, 0, 0)
+        wire = bytearray()
+        for i, ((body, _), (_, result)) in enumerate(zip(expected, scans, strict=True)):
+            first = (i // 1500 + i % 1500 + order // 2) % 2
+            wire.extend(oracle.DIAGNOSTIC.pack(len(body), first, 5 if order else 0,
+                                               *result, *sample, *result, *sample))
+            wire.extend(body)
+        return wire
+
+    def test_diagnostic_wire(self):
+        for fixture, matches, digest in (
+                ("business", 566068, "65e005de96b461bc1451aa680119b03566369909b2d73dd48f639be9ada80d56"),
+                ("noisy", 486338, "ca630080c7942a950ac95e05ef27bc66d0c5e7385a0af3cb8d9231e5e69705b8")):
+            wire = self.diagnostic_wire(fixture, 0)
+            trial = oracle.verify_diagnostic(wire, fixture, 0)
+            self.assertEqual(trial["query_sha256"], digest)
+            self.assertEqual(oracle.diagnostic_summary(fixture)["matches"], matches)
+            for pos in (0, 8, 16, 24, 56, 64, 72, 80, 104, 136, 144, 152, 160, 184, len(wire) - 1):
+                wire[pos] ^= 1
+                with self.subTest(fixture=fixture, pos=pos), self.assertRaises(ValueError):
+                    oracle.verify_diagnostic(wire, fixture, 0)
+                wire[pos] ^= 1
+            for bad in (wire[:183], wire[:-1], wire + b"x"):
+                with self.assertRaises(ValueError):
+                    oracle.verify_diagnostic(bad, fixture, 0)
+            for order in (1, 2):
+                with self.assertRaises(ValueError):
+                    oracle.verify_diagnostic(wire, fixture, order)
+
+    def test_diagnostic_collect_and_replay(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with self.assertRaises(ValueError):
+            business.render(self.record, "a"*40, "b"*40, require_diagnostics=True)
+        modes = []
+
+        def run(command, input, timeout):
+            Path(command[-2]).write_text("2561")
+            mode, = input
+            modes.append(mode)
+            if mode < 3:
+                return b"".join(oracle.FRAME.pack(len(body), digest, digest, 1, 2) + body
+                                for body, digest in oracle._oracle()[0])
+            return self.diagnostic_wire("business" if mode < 6 else "noisy", mode % 3)
+
+        with TemporaryDirectory() as work, patch.object(business.subprocess, "check_output", run):
+            program = Path(work) / "program"
+            program.write_bytes(b"test")
+            program.with_name("module.c").write_text("#define UNI_MEMORY_LIMIT 1048576ULL\n")
+            self.record = business.collect(program, "a"*40, "b"*40)
+        self.assertEqual(modes, [1, 2, 2, 1, 4, 5, 5, 4, 7, 8, 8, 7])
+        self.assertIn("Paired query diagnostics", self.render())
+        diagnostics = self.record["diagnostics"]
+        for fixture in ("business", "noisy"):
+            m = diagnostics[fixture]["metrics"]
+            self.assertFalse(m["meets_peak_2_5_mib"])
+            for name, count in m["data"]["codecs"].items():
+                row = m["median_ns"][name]
+                self.assertEqual(row["plain_query_ns"], count * 5)
+                self.assertEqual(row["decoded_query_ns"], count * 10)
+                self.assertEqual(row["decoded_over_plain_speed"], 0.5)
+                self.assertFalse(row["meets_query_parity"])
+        item = diagnostics["business"]
+        trial = item["trials"][0]
+        for entry, field, value in ((diagnostics, "noisy", item),
+                                    (item["metrics"]["median_ns"]["all"], "decode_ns", 1),
+                                    (item["metrics"]["data"], "matches", 0),
+                                    (trial, "order", 2), (trial, "query_sha256", "0"*64),
+                                    (trial, "peak_rss_kib", True), (trial, "samples", [])):
+            with self.subTest(field=field), patch.dict(entry, {field: value}), self.assertRaises(ValueError):
+                self.render()
+        for value in (True, -1, 2**64, 1.1, 6):
+            trial["samples"][0][0] = value
+            with self.assertRaises(ValueError):
+                self.render()

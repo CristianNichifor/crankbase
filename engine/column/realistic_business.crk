@@ -8,14 +8,15 @@ import "core:random"
 import business_data.{numeric, strings}
 import business_numeric.{encode_numeric, decode_numeric}
 import business_strings.{encode_strings, decode_strings}
+import catalog_values.{MAX_VALUE_BYTES}
 import front_strings.{MAX_DATA_BYTES, MAX_ENCODED_BYTES}
 import layout.{mix}
 import pax.{COLUMNS, PAGE_ROWS}
-import realistic.{ProfileError, PAGES, NUMERIC_COLUMNS, NULL_BYTES, SEED}
+import realistic.{ProfileError, PAGES, NUMERIC_COLUMNS, NULL_BYTES, SEED, numeric_values, sparse_values}
 
 const BASIS: u64 = 14695981039346656037
 
-type Trial { clock: time.Clock, epoch: time.Instant, mode: u8 }
+type Trial { clock: time.Clock, epoch: time.Instant, mode: u8, diagnostic: bool, noisy: bool }
 
 fn start(trial: Trial) -> time.Instant {
     if trial.mode == 0 { return trial.epoch }
@@ -54,46 +55,167 @@ fn emit(output: ref host.Stream, encoded: []u8, digests: []u64, times: []u64) ->
     try io.write_stream(ref output, encoded)
 }
 
+// A diagnostic lane emits the exact match bitmap followed by COUNT,
+// SUM(global row id), full-value checksum and three stage durations.
+// Noisy integers and floats use the integer and XOR/density candidates
+// respectively, without assuming the business fixture's decimal scales.
+type Scan {
+    mask: [NULL_BYTES]u8
+    count: u64
+    total: u64
+    digest: u64
+    filter_ns: u64
+    aggregate_ns: u64
+    validate_ns: u64
+}
+
+fn aggregate(trial: Trial, page: usize, scan: mut Scan) -> void {
+    let before = start(trial)
+    for i in 0..PAGE_ROWS {
+        if scan.mask[i / 8] & ((1 as u8) << ((i % 8) as u8)) != 0 {
+            scan.count += 1
+            scan.total += (page * PAGE_ROWS + i) as u64
+        }
+    }
+    scan.aggregate_ns = elapsed(trial, before)
+}
+
+fn scan_numbers(trial: Trial, page: usize, column: usize, values: []u64, scan: mut Scan) -> void {
+    let integer = column < 100 or (trial.noisy and column % 2 == 1)
+    mut cutoff = 64.0
+    if !trial.noisy {
+        cutoff = 500.0
+        if column < 500 and column % 2 == 1 { cutoff = 5.0 }
+        if column >= 500 { cutoff = 700.0 }
+    }
+    let before = start(trial)
+    for i in 0..PAGE_ROWS {
+        mut hit = false
+        if integer { hit = values[i] % 2 == 0 }
+        else { hit = f64_from_bits(values[i]) >= cutoff }
+        if hit { scan.mask[i / 8] |= (1 as u8) << ((i % 8) as u8) }
+    }
+    scan.filter_ns = elapsed(trial, before)
+    aggregate(trial, page, mut scan)
+    let check = start(trial)
+    scan.digest = digest_numbers(values)
+    scan.validate_ns = elapsed(trial, check)
+}
+
+fn scan_strings(trial: Trial, page: usize, column: usize, bitmap: []u8, offsets: []u64, data: []u8, scan: mut Scan) -> void {
+    let before = start(trial)
+    for i in 0..PAGE_ROWS {
+        let bit = (1 as u8) << ((i % 8) as u8)
+        if bitmap[i / 8] & bit != 0 { continue }
+        let value = data[offsets[i] as usize..offsets[i + 1] as usize]
+        mut hit = false
+        if trial.noisy { hit = value == "cat00" }
+        else if column < 1200 { hit = value == "category-00" }
+        else { hit = value.len > 0 and value[value.len - 1] == '0' }
+        if hit { scan.mask[i / 8] |= bit }
+    }
+    scan.filter_ns = elapsed(trial, before)
+    aggregate(trial, page, mut scan)
+    let check = start(trial)
+    scan.digest = digest_strings(bitmap, offsets, data)
+    scan.validate_ns = elapsed(trial, check)
+}
+
+fn emit_scan(output: ref host.Stream, encoded: []u8, first: usize, decode_ns: u64, scans: []Scan) -> ProfileError!void {
+    if scans[0].mask != scans[1].mask or scans[0].count != scans[1].count or scans[0].total != scans[1].total or scans[0].digest != scans[1].digest {
+        fail ProfileError.InvalidProfile
+    }
+    mut header = [184]u8 { repeat 0 }
+    bytes.write_le(u64, mut header, 0, encoded.len as u64)
+    bytes.write_le(u64, mut header, 8, first as u64)
+    bytes.write_le(u64, mut header, 16, decode_ns)
+    for i in 0..2 {
+        let at = 24 + i * 80
+        for j in 0..NULL_BYTES { header[at + j] = scans[i].mask[j] }
+        let fields = [6]u64 { scans[i].count, scans[i].total, scans[i].digest, scans[i].filter_ns, scans[i].aggregate_ns, scans[i].validate_ns }
+        for j in 0..6 { bytes.write_le(u64, mut header, at + NULL_BYTES + j * 8, fields[j]) }
+    }
+    try io.write_stream(ref output, header)
+    try io.write_stream(ref output, encoded)
+}
+
 fn write_numbers(output: ref host.Stream, trial: Trial, rng: mut random.Random, page: usize, column: usize) -> ProfileError!void {
     mut values = [PAGE_ROWS]u64 { repeat 0 }
     mut decoded = [PAGE_ROWS]u64 { repeat 0 }
     mut encoded = [1 + PAGE_ROWS * 8]u8 { repeat 0 }
-    try numeric(mut rng, page, column, mut values)
-    let size = encode_numeric(column, values, mut encoded) catch fail ProfileError.InvalidProfile
+    mut kind = column
+    if trial.noisy {
+        try numeric_values(mut rng, page, column, mut values)
+        kind = 0
+        if column >= 100 and column % 2 == 0 { kind = 500 }
+    } else {
+        try numeric(mut rng, page, column, mut values)
+    }
+    let size = encode_numeric(kind, values, mut encoded) catch fail ProfileError.InvalidProfile
+    let first = (page + column + (trial.mode as usize) / 2) % 2
+    let blank = Scan { mask: [NULL_BYTES]u8 { repeat 0 }, count: 0, total: 0, digest: 0, filter_ns: 0, aggregate_ns: 0, validate_ns: 0 }
+    mut scans = [2]Scan { blank, blank }
     mut digests = [2]u64 { repeat 0 }
     mut times = [2]u64 { repeat 0 }
     for pass in 0..2 {
-        let lane = (page + column + pass + (trial.mode as usize) / 2) % 2
+        let lane = (first + pass) % 2
         let before = start(trial)
         if lane == 0 {
+            if trial.diagnostic {
+                scan_numbers(trial, page, column, values, mut scans[0])
+                continue
+            }
             digests[0] = digest_numbers(values)
         } else {
             decode_numeric(encoded[0..size], mut decoded) catch fail ProfileError.InvalidProfile
+            if trial.diagnostic {
+                times[1] = elapsed(trial, before)
+                scan_numbers(trial, page, column, decoded, mut scans[1])
+                continue
+            }
             digests[1] = digest_numbers(decoded)
         }
         times[lane] = elapsed(trial, before)
     }
     if values != decoded { fail ProfileError.InvalidProfile }
+    if trial.diagnostic { return try emit_scan(ref output, encoded[0..size], first, times[1], scans) }
     try emit(ref output, encoded[0..size], digests, times)
 }
 
 fn write_strings(output: ref host.Stream, trial: Trial, rng: mut random.Random, page: usize, column: usize, data: mut []u8, encoded: mut []u8, decoded: mut []u8) -> ProfileError!void {
     mut bitmap = [NULL_BYTES]u8 { repeat 0 }
     mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
-    let used = try strings(mut rng, page, column, mut data, mut bitmap, mut offsets)
+    mut used: usize = 0
+    if trial.noisy {
+        used = try sparse_values(mut rng, mut data, mut bitmap, mut offsets)
+    } else {
+        used = try strings(mut rng, page, column, mut data, mut bitmap, mut offsets)
+    }
     let size = encode_strings(offsets, data[0..used], bitmap, mut encoded) catch fail ProfileError.InvalidProfile
     mut restored = [NULL_BYTES]u8 { repeat 0 }
     mut starts = [PAGE_ROWS + 1]u64 { repeat 0 }
     mut count: usize = 0
+    let first = (page + column + (trial.mode as usize) / 2) % 2
+    let blank = Scan { mask: [NULL_BYTES]u8 { repeat 0 }, count: 0, total: 0, digest: 0, filter_ns: 0, aggregate_ns: 0, validate_ns: 0 }
+    mut scans = [2]Scan { blank, blank }
     mut digests = [2]u64 { repeat 0 }
     mut times = [2]u64 { repeat 0 }
     for pass in 0..2 {
-        let lane = (page + column + pass + (trial.mode as usize) / 2) % 2
+        let lane = (first + pass) % 2
         let before = start(trial)
         if lane == 0 {
+            if trial.diagnostic {
+                scan_strings(trial, page, column, bitmap, offsets, data[0..used], mut scans[0])
+                continue
+            }
             digests[0] = digest_strings(bitmap, offsets, data[0..used])
         } else {
             count = decode_strings(encoded[0..size], mut restored, mut starts, mut decoded) catch fail ProfileError.InvalidProfile
+            if trial.diagnostic {
+                times[1] = elapsed(trial, before)
+                scan_strings(trial, page, column, restored, starts, decoded[0..count], mut scans[1])
+                continue
+            }
             digests[1] = digest_strings(restored, starts, decoded[0..count])
         }
         times[lane] = elapsed(trial, before)
@@ -101,23 +223,29 @@ fn write_strings(output: ref host.Stream, trial: Trial, rng: mut random.Random, 
     if count != used or bitmap != restored or offsets != starts or data[0..used] != decoded[0..count] {
         fail ProfileError.InvalidProfile
     }
+    if trial.diagnostic { return try emit_scan(ref output, encoded[0..size], first, times[1], scans) }
     try emit(ref output, encoded[0..size], digests, times)
 }
 
 fn main(system: host.Host) -> i32 {
     mut request = [1]u8 { 0 }
     let n = io.read(ref system.stdin, mut request) catch { return 1 }
-    if n != 1 or request[0] > 2 { return 1 }
-    let mode = request[0]
+    if n != 1 or request[0] > 8 { return 1 }
+    // Each group supports untimed, timed and reversed timed order.
+    let mode = request[0] % 3
+    let diagnostic = request[0] >= 3
+    let noisy = request[0] >= 6
     let extra = io.read(ref system.stdin, mut request) catch { return 1 }
     if extra != 0 { return 1 }
     mut heap = system_allocator()
-    mut data = buffer.fill(mut heap, MAX_DATA_BYTES, 0 as u8) catch { return 1 }
+    mut capacity = MAX_DATA_BYTES
+    if noisy { capacity = MAX_VALUE_BYTES }
+    mut data = buffer.fill(mut heap, capacity, 0 as u8) catch { return 1 }
     mut encoded = buffer.fill(mut heap, MAX_ENCODED_BYTES, 0 as u8) catch { return 1 }
     mut decoded = buffer.fill(mut heap, MAX_DATA_BYTES, 0 as u8) catch { return 1 }
     mut rng = random.from_seed(SEED)
     let clock = time.monotonic(system)
-    let trial = Trial { clock, epoch: time.now(clock), mode }
+    let trial = Trial { clock, epoch: time.now(clock), mode, diagnostic, noisy }
     for page in 0..PAGES {
         for column in 0..COLUMNS {
             if column < NUMERIC_COLUMNS {

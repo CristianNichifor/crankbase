@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:960e1fb6465a1ea753dd1c06e7655d646caa3ae5df71c09b6cdb6b018c501598"
+tree = "sha256:b8a9c2c86e2c6243ea9f4166be5014a111186c7f612bda4dc62eb8fff0d9e75c"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["business_data.crk", "sha256:acee47bd6a0a262dc53defa5b4a0d5922943f4ce1d79d590b1b1778dedafe411"],
@@ -55,7 +55,7 @@ files = [
   ["query_context.crk", "sha256:8fae72f40e8101cec0a177f0450f5b15ee8437b7b03961ce6b1341e30d0b8ab1"],
   ["reader.crk", "sha256:9844918b39294ad05b618e4f5c17f22b635631bd817abb19e371c611d733d50b"],
   ["realistic.crk", "sha256:685d809c98f546bd5e46033aecd798568524b04714a544cb9957954579db1428"],
-  ["realistic_business.crk", "sha256:9580ad14317d17012086bd5a25e7aa07acb7db8190468a00be30817a1a73e8e5"],
+  ["realistic_business.crk", "sha256:96339dca0ac274127040effb1bbb512fb64b66fa5efb1f00aa894d2dd5700a3b"],
   ["realistic_choice.crk", "sha256:23d180c169e4a29dbd3df9ea487717dd411c18676ee0ae2514157cc323c2fef9"],
   ["realistic_compact.crk", "sha256:99ab56ad25510569e81b0d6ae7f1185d4a8ea32e7907c5445f20f5e71e63d8c1"],
   ["realistic_packed.crk", "sha256:c3c6fd5428289378df83856bf939a2abb061a02756f1e7e8213f07c98bee27bd"],

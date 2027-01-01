@@ -548,7 +548,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/realistic-business-proof"
           proof="$RUNNER_TEMP/realistic-business-proof/realistic-business.json"
           python3 benchmarks/column.py --profile realistic-business --compiler ../crank-lang > "$proof"
-          python3 benchmarks/realistic_business.py --receipt "$proof" --engine "$ENGINE_REV" --compiler "$COMPILER_REV" >> "$GITHUB_STEP_SUMMARY"
+          python3 benchmarks/realistic_business.py --require-diagnostics --receipt "$proof" --engine "$ENGINE_REV" --compiler "$COMPILER_REV" >> "$GITHUB_STEP_SUMMARY"
       - name: Archive the realistic-business control receipt
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
