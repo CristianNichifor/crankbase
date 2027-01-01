@@ -270,6 +270,9 @@ jobs:
           psql --version
           ../crank-lang/crank build engine/column/pg_server.crk --target native --release --memory-limit 4MiB -o "$RUNNER_TEMP/pg_server"
           python3 benchmarks/test_pgwire.py ../crank-lang "$RUNNER_TEMP/loader/program" "$RUNNER_TEMP/pg_server/program"
+          if [[ "$COMPILER_REV" == "$(cat tools/crank-revision)" ]]; then
+            python3 tools/check_pg_demo.py ../crank-lang
+          fi
           python3 -m pip install --only-binary=:all: --no-deps --require-hashes --target "$RUNNER_TEMP/driver-python" \
             -r benchmarks/pgx/requirements.txt
           go version
