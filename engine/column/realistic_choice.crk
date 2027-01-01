@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// The fixture schema identifies float columns. Their existing zero null
+// mode and u64 byte count precede a selector (raw 0, XOR 1, density 2).
+// Strings share a mode byte: bit 6 front, bit 7 dictionary, neither direct.
+import "core:bytes"
+import "core:host"
+import "core:io"
+import "core:random"
+import catalog.{ColumnType}
+import catalog_values.{MAX_VALUE_BYTES, validate}
+import density.{cb_density_encode, cb_density_decode}
+import front_strings.{encode_front, decode_front}
+import pax.{COLUMNS, PAGE_ROWS}
+import realistic.{ProfileError, PAGES, METADATA_COLUMNS, NUMERIC_COLUMNS, NULL_BYTES, SEED, field, numeric_values, sparse_values, write_numeric}
+import sparse_dictionary.{MAX_DATA_BYTES, MAX_ENCODED_BYTES, encode, decode}
+import xor_float.{encode_xor, decode_xor}
+
+fn write_float(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize) -> ProfileError!void {
+    mut values = [PAGE_ROWS]u64 { repeat 0 }
+    try numeric_values(mut rng, page, column, mut values)
+    mut encoded = [1 + PAGE_ROWS * 8]u8 { repeat 0 }
+    mut size = encode_xor(values, mut encoded) catch fail ProfileError.InvalidProfile
+    mut packed = [PAGE_ROWS + 2]u64 { repeat 0 }
+    let words = cb_density_encode(values, mut packed) catch fail ProfileError.InvalidProfile
+    mut restored = [PAGE_ROWS]u64 { repeat 0 }
+    if 1 + words * 8 < size {
+        size = 1 + words * 8
+        encoded[0] = 2
+        for i in 0..words { bytes.write_le(u64, mut encoded, 1 + i * 8, packed[i]) }
+        for i in 0..words { packed[i] = bytes.read_le(u64, encoded, 1 + i * 8) }
+        cb_density_decode(packed[0..words], mut restored) catch fail ProfileError.InvalidProfile
+    } else {
+        decode_xor(encoded[0..size], mut restored) catch fail ProfileError.InvalidProfile
+    }
+    if values != restored { fail ProfileError.InvalidProfile }
+    mut header = [9]u8 { repeat 0 }
+    bytes.write_le(u64, mut header, 1, size as u64)
+    try io.write_stream(ref output, header)
+    try io.write_stream(ref output, encoded[0..size])
+}
+
+fn checked_write(output: ref host.Stream, column: usize, nulls: []u8, offsets: []u64, data: []u8, encoded: []u8, restored: mut []u8) -> ProfileError!void {
+    mut bitmap = [NULL_BYTES]u8 { repeat 0 }
+    mut starts = [PAGE_ROWS + 1]u64 { repeat 0 }
+    mut used: usize = 0
+    if (encoded[0] & 64) != 0 {
+        used = decode_front(encoded, mut bitmap, mut starts, mut restored) catch fail ProfileError.InvalidProfile
+    } else {
+        used = decode(encoded, mut bitmap, mut starts, mut restored) catch fail ProfileError.InvalidProfile
+    }
+    if bitmap[0..] != nulls or starts[0..] != offsets or restored[0..used] != data {
+        fail ProfileError.InvalidProfile
+    }
+    let descriptor = field(column, ColumnType.Utf8, true)
+    validate(descriptor, PAGE_ROWS, bitmap, starts, restored[0..used]) catch fail ProfileError.InvalidProfile
+    try io.write_stream(ref output, encoded)
+}
+
+fn write_strings(output: ref host.Stream, rng: mut random.Random, column: usize, data: mut []u8, sparse: mut []u8, front: mut []u8, restored: mut []u8) -> ProfileError!void {
+    mut nulls = [NULL_BYTES]u8 { repeat 0 }
+    mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+    let used = try sparse_values(mut rng, mut data, mut nulls, mut offsets)
+    let size = encode(offsets, data[0..used], nulls, mut sparse) catch fail ProfileError.InvalidProfile
+    let other = encode_front(offsets, data[0..used], nulls, mut front) catch fail ProfileError.InvalidProfile
+    if other < size {
+        try checked_write(ref output, column, nulls, offsets, data[0..used], front[0..other], mut restored)
+    } else {
+        try checked_write(ref output, column, nulls, offsets, data[0..used], sparse[0..size], mut restored)
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut data = buffer.fill(mut heap, MAX_VALUE_BYTES, 0 as u8) catch { return 1 }
+    mut sparse = buffer.fill(mut heap, MAX_ENCODED_BYTES, 0 as u8) catch { return 1 }
+    mut front = buffer.fill(mut heap, MAX_ENCODED_BYTES, 0 as u8) catch { return 1 }
+    mut restored = buffer.fill(mut heap, MAX_DATA_BYTES, 0 as u8) catch { return 1 }
+    mut rng = random.from_seed(SEED)
+    for page in 0..PAGES {
+        for column in 0..COLUMNS {
+            if column >= NUMERIC_COLUMNS {
+                write_strings(ref system.stdout, mut rng, column, mut data, mut sparse, mut front, mut restored) catch { return 1 }
+            } else if column >= METADATA_COLUMNS and column % 2 == 0 {
+                write_float(ref system.stdout, mut rng, page, column) catch { return 1 }
+            } else {
+                write_numeric(ref system.stdout, mut rng, page, column, true, true) catch { return 1 }
+            }
+        }
+    }
+    return 0
+}

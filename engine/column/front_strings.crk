@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module front_strings
+import null_mode.{encode_mode, decode_mode}
+import pax.{PAGE_ROWS}
+
+// Rows are external. The compact null header is followed by u8 full
+// lengths for present rows. Bit 6 of the mode adds one u8 common-prefix
+// length per present row after the first. Remaining bytes are suffixes
+// in row order. NULL skips the predictor, an empty value resets it.
+pub const MAX_DATA_BYTES: usize = PAGE_ROWS * 128
+pub const MAX_ENCODED_BYTES: usize = 33 + PAGE_ROWS + MAX_DATA_BYTES
+pub error FrontError { BadShape, BadBlock, ShortOutput }
+
+fn missing(nulls: []u8, row: usize) -> bool {
+    return (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0
+}
+
+fn common(a: []u8, b: []u8) -> usize {
+    mut n: usize = 0
+    while n < a.len and n < b.len and a[n] == b[n] { n += 1 }
+    return n
+}
+
+fn copy(dest: mut []u8, at: usize, source: []u8) -> usize {
+    for i in 0..source.len { dest[at + i] = source[i] }
+    return at + source.len
+}
+
+pub fn encode_front(offsets: []u64, data: []u8, nulls: []u8, dest: mut []u8) -> FrontError!usize {
+    if offsets.len < 2 or offsets.len > PAGE_ROWS + 1 or data.len > MAX_DATA_BYTES { fail FrontError.BadShape }
+    let rows = offsets.len - 1
+    if offsets[0] != 0 or offsets[rows] != data.len as u64 { fail FrontError.BadShape }
+    mut mode = [33]u8 { repeat 0 }
+    let header = encode_mode(nulls, rows, mut mode) catch fail FrontError.BadShape
+    mut lengths = [PAGE_ROWS]u8 { repeat 0 }
+    mut prefixes = [PAGE_ROWS]u8 { repeat 0 }
+    mut count: usize = 0
+    mut saved: usize = 0
+    mut prior: usize = 0
+    for row in 0..rows {
+        let start = offsets[row]
+        let end = offsets[row + 1]
+        if end < start or end > data.len as u64 or end - start > 128 { fail FrontError.BadShape }
+        if missing(nulls, row) {
+            if start != end { fail FrontError.BadShape }
+            continue
+        }
+        let left = start as usize
+        let n = common(data[prior..left], data[left..end as usize])
+        prior = left
+        lengths[count] = (end - start) as u8
+        prefixes[count] = n as u8
+        saved += n
+        count += 1
+    }
+    let coded = count > 1 and saved > count - 1
+    mut size = header + count + data.len
+    if coded {
+        size = size - saved + count - 1
+        mode[0] |= 64
+    }
+    if dest.len < size { fail FrontError.ShortOutput }
+    copy(mut dest, 0, mode[0..header])
+    mut at = copy(mut dest, header, lengths[0..count])
+    if !coded { return copy(mut dest, at, data) }
+    at = copy(mut dest, at, prefixes[1..count])
+    mut pos: usize = 0
+    for i in 0..count {
+        let end = pos + lengths[i] as usize
+        at = copy(mut dest, at, data[pos + prefixes[i] as usize..end])
+        pos = end
+    }
+    return at
+}
+
+pub fn decode_front(encoded: []u8, nulls: mut []u8, offsets: mut []u64, data: mut []u8) -> FrontError!usize {
+    if offsets.len < 2 or offsets.len > PAGE_ROWS + 1 { fail FrontError.BadShape }
+    let rows = offsets.len - 1
+    if nulls.len != (rows + 7) / 8 { fail FrontError.BadShape }
+    if encoded.len == 0 or encoded.len > MAX_ENCODED_BYTES { fail FrontError.BadBlock }
+    mut mode = [33]u8 { repeat 0 }
+    mut bitmap = [32]u8 { repeat 0 }
+    mode[0] = encoded[0] & 191
+    mut at: usize = 1
+    if mode[0] == 2 {
+        if encoded.len < 1 + nulls.len { fail FrontError.BadBlock }
+        at = copy(mut mode, 1, encoded[1..1 + nulls.len])
+    }
+    decode_mode(mode[0..at], rows, mut bitmap[0..nulls.len]) catch fail FrontError.BadBlock
+    mut count: usize = 0
+    for row in 0..rows { if !missing(bitmap, row) { count += 1 } }
+    if count > encoded.len - at { fail FrontError.BadBlock }
+    let lengths = encoded[at..at + count]
+    at += count
+    let coded = (encoded[0] & 64) != 0
+    mut prefixes = [PAGE_ROWS]u8 { repeat 0 }
+    if coded {
+        if count < 2 or count - 1 > encoded.len - at { fail FrontError.BadBlock }
+        for i in 1..count { prefixes[i] = encoded[at]; at += 1 }
+    }
+
+    // Validate the entire block before publishing caller-visible output.
+    // The rolling value retains its prefix when the suffix is overwritten.
+    let payload = at
+    mut prior = [128]u8 { repeat 0 }
+    mut previous: usize = 0
+    mut saved: usize = 0
+    mut expanded: usize = 0
+    for i in 0..count {
+        let length = lengths[i] as usize
+        let n = prefixes[i] as usize
+        if length > 128 or n > length or n > previous { fail FrontError.BadBlock }
+        if length - n > encoded.len - at { fail FrontError.BadBlock }
+        let suffix = encoded[at..at + (length - n)]
+        let extra = common(prior[n..previous], suffix)
+        if coded and extra != 0 { fail FrontError.BadBlock }
+        saved += n + extra
+        copy(mut prior, n, suffix)
+        previous = length
+        expanded += length
+        at += suffix.len
+    }
+    if at != encoded.len or coded != (count > 1 and saved > count - 1) { fail FrontError.BadBlock }
+    if data.len < expanded { fail FrontError.ShortOutput }
+
+    copy(mut nulls, 0, bitmap[0..(rows + 7) / 8])
+    offsets[0] = 0
+    mut pos: usize = 0
+    mut index: usize = 0
+    at = payload
+    previous = 0
+    for row in 0..rows {
+        if !missing(bitmap, row) {
+            let n = prefixes[index] as usize
+            let length = lengths[index] as usize
+            for j in 0..n { data[pos + j] = data[pos - previous + j] }
+            pos = copy(mut data, pos + n, encoded[at..at + (length - n)])
+            at += length - n
+            previous = length
+            index += 1
+        }
+        offsets[row + 1] = pos as u64
+    }
+    return pos
+}
+
+fn refused(block: []u8, expected: FrontError) -> bool {
+    mut bitmap = [1]u8 { 77 }
+    mut offsets = [3]u64 { repeat 77 }
+    mut raw = [5]u8 { repeat 77 }
+    decode_front(block, mut bitmap, mut offsets, mut raw) catch |why| {
+        return why == expected and bitmap[0] == 77 and offsets == [3]u64 { repeat 77 } and raw == [5]u8 { repeat 77 }
+    }
+    return false
+}
+
+test "front coding validates canonical prefixes and capacity before publishing" {
+    let offsets = [3]u64 { 0, 3, 6 }
+    mut block = [7]u8 { repeat 0 }
+    assert_equal(try encode_front(offsets, "abcabc", [1]u8 { 0 }, mut block), 7)
+    assert_equal(block[0], 64)
+    assert(refused(block, FrontError.ShortOutput))
+    assert(refused(block[0..6], FrontError.BadBlock))
+    assert(refused([8]u8 { 64, 3, 3, 2, 97, 98, 99, 99 }, FrontError.BadBlock))
+}

@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:7d8ab0048c3ec2f25c01cf7cf45bcec93d2b79188c2bd10dbf5e93d7deebb20d"
+tree = "sha256:a95e23bf91a93582b44038d2d7838547919479bcce8ac7d2e252865c57c42102"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["byte_shuffle.crk", "sha256:815e7d896c7310133223398fd67e76eb1ffb6f4affd14d8ee39abed9ba64ceeb"],
@@ -25,6 +25,8 @@ files = [
   ["dictionary.crk", "sha256:f8877b78539d38ed4afe9c534f7c1ed05c3d0e3fe0853d8f3046b2d867d907e7"],
   ["encode.crk", "sha256:6ca526fc523a0adaec510ffde7a807af7d7b8558963bc104bf82f0032de01064"],
   ["freestanding.crk", "sha256:e34554f540b97b657a1e108f9769b97c1c1c571f17957684e5916423867a5797"],
+  ["front_strings.crk", "sha256:071c0fa1714b41dfc0eec87eac7fe9d8c49983e056198c66b2bbb173dbebab61"],
+  ["front_strings_tool.crk", "sha256:2625c9210cfe1eb91cb3753c14f3dc3ee42fda13eebae1be10111bc0691693a7"],
   ["generated.crk", "sha256:2bec49c9d8d30aaa6e8fe9eb84e0441641666726773241177e493de71035d09d"],
   ["indexer.crk", "sha256:ef84300eb3e3eeec5ec4b41c7ece4cdccb4b80a40f947b8a17e5852476e04b49"],
   ["ingest.crk", "sha256:27df57c16231f44511d4e3b4dcb0bf6bf0239c9bf3e0f9b40d84ab79d0c6bb5a"],
@@ -49,7 +51,8 @@ files = [
   ["query.crk", "sha256:f274e49f5edde6916c969e2fe75b33c7d90001060ede40882a91f7d641a8b0e0"],
   ["query_context.crk", "sha256:8fae72f40e8101cec0a177f0450f5b15ee8437b7b03961ce6b1341e30d0b8ab1"],
   ["reader.crk", "sha256:9844918b39294ad05b618e4f5c17f22b635631bd817abb19e371c611d733d50b"],
-  ["realistic.crk", "sha256:69154d8fcdccbb2cb8c225beec920d80fd17e6ca0837d83817f55880da28deb0"],
+  ["realistic.crk", "sha256:685d809c98f546bd5e46033aecd798568524b04714a544cb9957954579db1428"],
+  ["realistic_choice.crk", "sha256:23d180c169e4a29dbd3df9ea487717dd411c18676ee0ae2514157cc323c2fef9"],
   ["realistic_compact.crk", "sha256:99ab56ad25510569e81b0d6ae7f1185d4a8ea32e7907c5445f20f5e71e63d8c1"],
   ["realistic_packed.crk", "sha256:c3c6fd5428289378df83856bf939a2abb061a02756f1e7e8213f07c98bee27bd"],
   ["realistic_sparse.crk", "sha256:b967308daaefbda4813c4036cd43562402ec24dd7a9379f1788892a51b5fc129"],
@@ -85,5 +88,7 @@ files = [
   ["typed_page.crk", "sha256:19eebb72037a628049233d5a84e12861e3be5dbd16fbd52f3550832ba78e0e7d"],
   ["typed_text.crk", "sha256:8c64b3f2069b05bb60a94db46a3685789e3491ab700239f002f5f2f1ab19b027"],
   ["vector.crk", "sha256:34587c10ee8e345424c43e85685b8f66ba8a0bd0abfae8f47a8be0fa00e0180b"],
+  ["xor_float.crk", "sha256:fbc41a09a12163a81df2db0a6e6770d8c25beb285f0372398de267898c98fc97"],
+  ["xor_float_tool.crk", "sha256:5cc20ce39f720933f7cceec58761d75f8ed220fb4fe1083a8cbd305a4ba1f18e"],
   ["zones.crk", "sha256:ac027b380202b6488e54825095fd7c94252ade82003670d6cd8a5dbbe8b68993"],
 ]
