@@ -62,3 +62,45 @@ def render(result):
     lines += ["", "Scheduled work includes driver delay. Submitted work can still be in TCP buffers. "
               "Both counts end at the client reply and neither measures the server queue directly."]
     return lines
+
+
+def coverage(run, trace, barriers):
+    """Distinguish time with scheduled arrivals from the final reply drain."""
+    start = run["start_ns"]
+    last_due = start + max(s["due_ns"] for s in run["samples"])
+    last_reply = start + max(s["end_ns"] for s in run["samples"])
+    begin, end = trace["start_ns"], trace["end_ns"]
+    require(start <= last_due <= last_reply and begin < end, "invalid export coverage timeline")
+    active = max(0, min(end, last_due) - max(begin, start))
+    # Count file syncs wholly inside the arrival window. A sync that straddles
+    # either boundary gets no credit, even when its overlap is substantial.
+    covered = sum(start <= row["start_ns"] and row["start_ns"] + row["elapsed_ns"] <= last_due
+                  for row in barriers)
+    phases = {}
+    for row in barriers[-3:]:
+        a, b = row["start_ns"], row["start_ns"] + row["elapsed_ns"]
+        if a < start:
+            label = "Before first wave" if b <= start else "Crossed first wave"
+        elif b <= last_due:
+            label = "During arrivals"
+        elif a < last_due:
+            label = "Crossed last wave"
+        elif a >= last_reply:
+            label = "After last reply"
+        else:
+            label = "During drain" if b <= last_reply else "Crossed last reply"
+        phases[row["file"]] = label
+    return dict(arrivals_ns=active, export_ns=end-begin, covered=covered, total=len(barriers),
+                phases=phases, after_last_reply_ns=max(0, end-max(begin, last_reply)))
+
+
+def render_coverage(value):
+    ratio = 100 * value["arrivals_ns"] / value["export_ns"]
+    lines = ["", f"Scheduled arrivals overlapped {ratio:.2f}% of exporter lifetime. "
+             f"{value['covered']} of {value['total']} file syncs ran entirely between the first and last waves. "
+             f"Exporter time after the last reply was {value['after_last_reply_ns']/1e6:,.3f} ms.", "",
+             "| Segment sync | Index sync | Manifest sync |", "| --- | --- | --- |",
+             "| " + " | ".join(value["phases"][key] for key in ("segment", "index", "manifest")) + " |"]
+    if value["covered"] < value["total"]:
+        lines += ["", "**Partial coverage.** The client percentiles cannot qualify all file syncs under ongoing arrivals."]
+    return lines

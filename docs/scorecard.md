@@ -1,6 +1,27 @@
 # CrankBase benchmark scorecard
 
-These hosted Linux observations use [CrankBase ebc1010](https://github.com/CristianNichifor/crankbase/commit/ebc10107241b6e08cedda9fe470b621a707c6708)
+## Export interference on shared Linux runners
+
+These [matched trials](service.md#export-barrier-progress) offered
+65,536 writes at 6,400/s across 64 sockets. Each instrumented writer ran
+on a fresh store with the same first journal within its run. Pacing
+limits PAX payload to 96 MiB/s. Columns show scheduled client p99 in ms.
+A dash indicates a policy absent from that run.
+
+| Hosted trial | Writer only | Unpaced | Paced | +1 MiB sync | +2 MiB | +4 MiB | +8 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [17456cf](https://github.com/CristianNichifor/crankbase/actions/runs/53091934124) | 12.078 | 1,495.070 | 1,485.121 | — | — | 31.586 | 13.710 |
+| [e7ffccb](https://github.com/CristianNichifor/crankbase/actions/runs/53094201761) | 5.836 | 1,494.567 | 1,522.190 | 5.196 | 5.406 | 5.946 | 6.280 |
+
+On e7ffccb the final manifest file sync started after the final reply
+in all four periodic trials. Segment syncs fell inside the scheduled
+window. The observed percentiles cannot qualify the entire publication
+path. The 4 MiB policy also missed both targets on 17456cf. Keep these
+modes experimental. See [coverage definitions](ci.md#coverage-of-export-barriers).
+
+## Earlier kernel measurements
+
+The following hosted Linux observations use [CrankBase ebc1010](https://github.com/CristianNichifor/crankbase/commit/ebc10107241b6e08cedda9fe470b621a707c6708)
 and [Crank 6057e13](https://github.com/CristianNichifor/crank-lang/commit/6057e1315eb661cef838f783994c6f9b3f2bf5d3).
 The [CI guide](ci.md) explains how to rerun each workload.
 

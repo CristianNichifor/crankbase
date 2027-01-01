@@ -276,3 +276,17 @@ sealed views, latest retries, terminal capacity refusal and cleanup down
 to one active journal after 127 exports. These are reduced recovery checks,
 counted as one additional native method. They provide no timing or
 full-size rollover qualification.
+
+### Coverage of export barriers
+
+The report compares monotonic client timestamps with the exporter trace.
+An export file sync is covered only when it starts no earlier than the
+first scheduled wave and returns by the last scheduled wave. The table
+identifies the final segment, index and manifest sync separately. The
+drain interval starts at the last scheduled arrival and ends when the
+driver receives the last ACK. The exporter can continue beyond both.
+
+A p99 target can be met over the offered schedule despite incomplete
+coverage. Require the coverage table alongside the latency table when
+judging interference. Full file coverage alone does not establish that
+the worker keeps up with a sustained stream of new generations.
