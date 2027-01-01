@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Native oracle adapter. Discard partial writer output on any failure.
+import "core:host"
+import "core:binary"
+import "core:io"
+import sparse.{begin, page_size, seal_page, read_page, finish, verify_block, put_block, HEADER, PAGE, ENTRY}
+
+fn main(system: host.Host) -> i32 {
+    mut request = [32]u8 { repeat 0 }
+    mut received: usize = 0
+    io.read_exact(ref system.stdin, mut request, mut received) catch { return 1 }
+    let mode = binary.read_u32(request, 0, binary.Endian.Little) catch { return 1 }
+    let width = binary.read_u32(request, 4, binary.Endian.Little) catch { return 1 }
+    let count = binary.read_u32(request, 8, binary.Endian.Little) catch { return 1 }
+    let target = binary.read_u32(request, 12, binary.Endian.Little) catch { return 1 }
+    let extent = binary.read_u64(request, 16, binary.Endian.Little) catch { return 1 }
+    let root = binary.read_u64(request, 24, binary.Endian.Little) catch { return 1 }
+    if mode > 2 or (mode == 0 and (root != 0 or target != 0)) { return 1 }
+    mut state = begin(width, count, extent, target) catch { return 1 }
+    mut page = [PAGE]u8 { repeat 0 }
+    while !state.done {
+        let size = page_size(state) catch { return 1 }
+        if mode == 0 {
+            io.read_exact(ref system.stdin, mut page[HEADER..size - 8], mut received) catch { return 1 }
+            state = seal_page(state, mut page[0..size]) catch { return 1 }
+            io.write_stream(ref system.stdout, page[0..size]) catch { return 1 }
+        } else {
+            io.read_exact(ref system.stdin, mut page[0..size], mut received) catch { return 1 }
+            state = read_page(state, page[0..size]) catch { return 1 }
+        }
+    }
+    mut result = [ENTRY]u8 { repeat 0 }
+    if mode != 0 {
+        let found = finish(state, root) catch { return 1 }
+        if mode == 2 {
+            let n = found.length as usize
+            if n == 0 or n > PAGE { return 1 }
+            io.read_exact(ref system.stdin, mut page[0..n], mut received) catch { return 1 }
+            verify_block(found, page[0..n]) catch { return 1 }
+        }
+        put_block(mut result, found) catch { return 1 }
+    }
+    let extra = io.read(ref system.stdin, mut page[0..1]) catch { return 1 }
+    if extra != 0 { return 1 }
+    if mode != 0 { io.write_stream(ref system.stdout, result) catch { return 1 } }
+    return 0
+}

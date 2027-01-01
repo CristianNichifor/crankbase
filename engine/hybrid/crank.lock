@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:7425bba1d0d4b04fd482a2aab3e346edc4751c59d640472d10d69de6d36c3c75"
+tree = "sha256:c45199aa14f04fba9d328a807e663821d9e104702cf85142c447117450d7a423"
 files = [
   ["bitpack.crk", "sha256:09f2efdfca8479411b4e747c88412c558c9275ff706c069f792c1ea4886c8d80"],
   ["crc_wide.crk", "sha256:d8deabe221fc34ff254baf5050b75129804a430e85e82cb0709ec533815d08f5"],
@@ -32,6 +32,8 @@ files = [
   ["server.crk", "sha256:e821d0471d80e0597c6b988cd818fdd6c9f18d925cd670f8a93d6a4b9f5b566d"],
   ["session.crk", "sha256:82ea41e60dbf492341aafef7508af7058f526b5bc88fed738a516024d7c48e5c"],
   ["sliced.crk", "sha256:1019f8067f05969d898fe9d92bb119ac627447185e275cf223741efef7289ed0"],
+  ["sparse.crk", "sha256:320e84f9c09579ba92f3d31c686c323c27346f7e5ab0b183d4a12ef6f0433f21"],
+  ["sparse_stream.crk", "sha256:2df8a2a97e4d10f1652a4716a3115c9f655d4c9b6b4952c4fd20e111e14d7cdc"],
   ["store.crk", "sha256:b4f5a727584a293bdcedcfa8bb7caf5db9fc7763fc1b209ba8ad081155f99515"],
   ["stripes.crk", "sha256:237f2a1d8e29b9666cc2a5db4a5b21bd61e34d82d0b5f07989fa13c77be95416"],
   ["tail.crk", "sha256:dc290b3bd75e5a52d83dcfc34d54a0c2883e6f6b3e55da4268ff84cff71abb72"],

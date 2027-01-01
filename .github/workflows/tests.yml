@@ -203,9 +203,12 @@ jobs:
           out="$RUNNER_TEMP/reader"
           ../crank-lang/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out"
           python3 benchmarks/test_store.py "$out/program"
-      - name: Verify indexed projections and corruption boundaries
+      - name: Verify sparse directories, indexed projections and corruption boundaries
         id: index
         run: |
+          ../crank-lang/crank build engine/column/sparse_stream.crk --target native --release \
+            --memory-limit 16KiB -o "$RUNNER_TEMP/sparse"
+          python3 benchmarks/test_sparse.py "$RUNNER_TEMP/sparse/program" >> "$GITHUB_STEP_SUMMARY"
           for entry in indexer selective; do
             ../crank-lang/crank build "engine/column/$entry.crk" --target native --release --memory-limit 4MiB -o "$RUNNER_TEMP/$entry"
           done
