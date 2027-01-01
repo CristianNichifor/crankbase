@@ -48,3 +48,48 @@ live value of each key. The suite also rejects corrupt catalog metadata
 and checks that a damaged later segment cannot leak partial results.
 Each native method appears in the test receipt. This reduced-size check
 measures correctness only. It provides no sustained-load latency result.
+
+## Current state queries
+
+The separate [query server](../engine/hybrid/query_server.crk) accepts
+CBU1 writes and [bounded SELECT](sql.md) on the same trusted loopback
+endpoint. Use it only with an isolated fixture directory. The fixed
+identity can write full rows on keys 0 through 3 and read those keys
+through c0, c1, c2 and c1499. It cannot request the unrestricted CBL1
+image. The returned high watermark covers the whole store, including
+activity outside this grant. This fixture provides no tenant isolation.
+
+Each query evaluates after the writer publishes the readiness batch.
+The reply includes the durable high watermark. A query may see writes
+processed in the same turn. The writer has already selected one winner
+per key in its 64-slot cache. Recovery reconstructs that image from
+sealed generations and the active journal. Predicates see only those
+winners. Projection follows ascending key order. LIMIT counts output
+rows. There is no client-selected historical snapshot, SQL mutation,
+transaction-local state or tombstone support here. The pgwire history
+reader above keeps its existing visibility rules.
+
+With the query fixture listening on a granted port, run the standard
+library client from the repository root.
+
+```sh
+python3 clients/current_sql.py "$PORT" 'SELECT c1 FROM data WHERE c0 = 1'
+```
+
+CQL1 uses the same fixed 12,020-byte frame length as CBU1. Pack the
+20-byte little-endian header as `<4sHHIQ` with magic CQL1, width 1500,
+zero flags, SQL byte length and zero sequence. Append the SQL bytes
+(up to 4,096 for the binder) and zero-fill the remaining body. Replies
+begin with three little-endian u64 words for value count, high watermark
+and status, followed by that many u64 values. Status 0 means success,
+1 means NULL for an empty SUM, 2 means invalid SQL, 3 means access
+denied and 4 means arithmetic overflow. Only status 0 carries values.
+The client renders a NULL result as `[null]` and an empty result as `[]`.
+
+The [seeded oracle](../benchmarks/test_current_oracle.py) tracks the
+last version and original acknowledgement for every key in a Python
+map. It compares current results after every update, after each export
+and on restart with the corresponding journal removed. One key remains
+unchanged across all three eight-row generations. These shortened
+cutovers test visibility and retry semantics. They provide no timing
+or full-size endurance evidence.
