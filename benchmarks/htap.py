@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 from time import perf_counter_ns, sleep
 
+import htap_resources as resources
 import test_pg_current as wire
 
 
@@ -85,16 +86,22 @@ def service(args):
     rows = fixture(args.profile)
     if args.engine != "crankbase":
         import htap_peers
-        with htap_peers.serve(args.engine, rows) as connect:
-            yield connect, htap_peers.metadata(args.engine)
+        metadata = htap_peers.metadata(args.engine)
+        footprint = resources.Footprint(args.engine, metadata["version"])
+        with htap_peers.serve(args.engine, rows, footprint) as connect:
+            yield connect, metadata, footprint.values
         return
 
     from resident import serve
+    footprint = resources.Footprint(args.engine, args.revision)
     with TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "store").mkdir()
-        with serve(args.compiler, args.program.resolve(), root, places=8) as (peer, _):
+        processes = []
+        with serve(args.compiler, args.program.resolve(), root, places=8,
+                   on_start=processes.append) as (peer, _):
             seed = Native(peer)
+            footprint.empty(root / 'store', processes[0].pid)
             for key, version, group in rows:
                 seed.execute(f"INSERT INTO data (c0,c1,c2) VALUES ({key},{version},{group})",
                              "INSERT 0 1")
@@ -104,7 +111,9 @@ def service(args):
                 with socket.create_connection(peer.getpeername(), timeout=30) as session:
                     yield Native(session)
 
-            yield connect, CB_METADATA
+            footprint.snapshot("before")
+            yield connect, CB_METADATA, footprint.values
+            footprint.snapshot("after")
 
 
 def grouped(session):
@@ -116,7 +125,7 @@ def grouped(session):
     return sorted(result)
 
 
-def measure(profile, connect):
+def measure(profile, connect, backend_peaks=None):
     plan = workload(profile)
     samples = {name: [] for name in ("write", "verify_write", "verify_read", "analytical")}
     epoch = []
@@ -140,9 +149,17 @@ def measure(profile, connect):
     def verify_after_ack(reader, key):
         return grouped(reader), reader.read(key)
 
+    @contextmanager
+    def workload_session(name):
+        with connect() as db:
+            yield db
+            if backend_peaks is not None:
+                backend_peaks[name] = resources.peak_kib(db.conn.info.backend_pid)
+
     def stream(name):
         verify = name == "verify_write"
-        with connect() as session, (connect() if verify else nullcontext()) as reader:
+        check = workload_session("verify_read") if verify else nullcontext()
+        with workload_session(name) as session, check as reader:
             ready.wait()
             if name == "analytical":
                 for i in range(plan["analytical_reads"]):
@@ -291,6 +308,8 @@ def replay(receipt):
     require(same(receipt["workload"], workload(profile)), "workload mismatch")
     result = summarize(profile, receipt["samples"], receipt["final_groups"])
     require(same(receipt["summary"], result), "summary mismatch")
+    if "resources" in receipt:
+        resources.validate(receipt, result)
     return result
 
 
@@ -312,12 +331,15 @@ def main():
         parser.error("collection requires --engine --profile --output --revision --compiler-sha")
     if args.engine == "crankbase" and not (args.program and args.compiler):
         parser.error("crankbase requires --compiler and --program")
-    with service(args) as (connect, metadata):
-        samples, final = measure(args.profile, connect)
+    with service(args) as (connect, metadata, footprint):
+        peaks = footprint["backend_peaks_kib"] if args.engine == "postgres" else None
+        samples, final = measure(args.profile, connect, peaks)
+    summary = summarize(args.profile, samples, final)
+    footprint.update(resources.throughput(summary))
     receipt = dict(engine=args.engine, revision=args.revision, compiler_sha=args.compiler_sha,
                    run_id=os.getenv("GITHUB_RUN_ID", "0"), run_attempt=os.getenv("GITHUB_RUN_ATTEMPT", "0"),
                    profile=args.profile, workload=workload(args.profile), metadata=metadata,
-                   samples=samples, final_groups=final, summary=summarize(args.profile, samples, final))
+                   samples=samples, final_groups=final, summary=summary, resources=footprint)
     print(json.dumps(replay(receipt), indent=2))
     args.output.write_text(json.dumps(receipt, indent=2) + "\n")
 

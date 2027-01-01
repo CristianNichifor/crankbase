@@ -1,14 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise peer SQL and transport checks without installing either server."""
 
+from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call
 
+from htap_resources import Footprint, STREAMS, file_bytes
 from htap_peers import ClickHouse, Postgres, schema
 
 
 class PeerTests(unittest.TestCase):
+    def test_directory_snapshots(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            data = root / "table"
+            data.write_bytes(b"1234")
+            (root / "alias").hardlink_to(data)
+            (root / "link").symlink_to(data)
+            self.assertEqual(file_bytes(root), 4)
+            for engine, source in [("postgres", "pg_total_relation_size"), ("clickhouse", "system.parts")]:
+                stats = Footprint(engine, "test")
+                stats.empty(root, 1)
+                db = Mock()
+                db.query.return_value = [(2,)]
+                stats.snapshot("before", db)
+                self.assertEqual(stats.values["active_before_bytes"], 2)
+                self.assertIn(source, db.query.call_args.args[0])
+
     def test_postgres_conditional_update(self):
         conn = sqlite3.connect(":memory:")
         self.addCleanup(conn.close)
@@ -61,8 +81,6 @@ class PeerTests(unittest.TestCase):
 class Comparison(unittest.TestCase):
     def test_receipt_identity_and_overlap(self):
         import json
-        from pathlib import Path
-        from tempfile import TemporaryDirectory
         import htap_report as report
 
         stage = {"count": 1, "scheduled_to_reply": dict.fromkeys(
@@ -80,6 +98,25 @@ class Comparison(unittest.TestCase):
             self.assertIn("Dispatch p99", report.report(root, *args))
             with self.assertRaises(ValueError):
                 report.report(root, *args[:-1], "3")
+            with self.assertRaisesRegex(ValueError, "missing resource"):
+                report.report(root, *args, require_resources=True)
+            for engine in report.ENGINES:
+                path = root / f"{engine}.json"
+                record = json.loads(path.read_text())
+                record["resources"] = dict(
+                    version="v1", initialization_ns=10, runtime_ns=20, successful_ops=4,
+                    successful_ops_per_second=200000000.0, server_peak_rss_kib=150,
+                    backend_peaks_kib=dict.fromkeys(STREAMS, 75) if engine == "postgres" else {},
+                    empty_bytes=10, before_bytes=20, after_bytes=30,
+                    active_before_bytes=20, active_after_bytes=30)
+                path.write_text(json.dumps(record))
+                if engine == "crankbase":
+                    with self.assertRaisesRegex(ValueError, "missing resource"):
+                        report.report(root, *args)
+            text = report.report(root, *args, require_resources=True)
+            self.assertIn("verify_read 75", text)
+            self.assertIn("Active final B", text)
+            self.assertIn("Calls/s", text)
             result["triple_overlap_ns"] = 0
             with self.assertRaises(ValueError):
                 report.report(root, *args)

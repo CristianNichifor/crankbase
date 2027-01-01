@@ -97,7 +97,7 @@ def postgres(work, port):
     subprocess.run([*ctl, "-l", work / "postgres.log", "-o", options, "start"],
                    check=True, stdout=subprocess.DEVNULL)
     try:
-        yield connect
+        yield connect, int((work / "postmaster.pid").read_text().splitlines()[0])
     finally:
         subprocess.run([*ctl, "-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
 
@@ -136,7 +136,7 @@ def clickhouse(work, port):
                     time.sleep(.1)
             else:
                 raise RuntimeError("ClickHouse failed to start")
-            yield connect
+            yield connect, server.pid
         finally:
             server.terminate()
             try:
@@ -156,16 +156,23 @@ def schema(engine):
 
 
 @contextmanager
-def serve(engine, rows):
+def serve(engine, rows, footprint=None):
     launch = {"postgres": postgres, "clickhouse": clickhouse}[engine]
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
-    with tempfile.TemporaryDirectory() as work, launch(Path(work), port) as connect:
+    with tempfile.TemporaryDirectory() as work, launch(Path(work), port) as (connect, pid):
+        if footprint:
+            footprint.empty(Path(work), pid)
         with connect() as db:
             db.query(schema(engine))
             values = ",".join(f"({k},{v},{g})" for k, v, g in rows)
             db.query(f"INSERT INTO data (c0,c1,c2) VALUES {values}")
             if db.query("SELECT count(*) FROM data") != [(len(rows),)]:
                 raise ValueError("incomplete peer seed")
+            if footprint:
+                footprint.snapshot("before", db)
         yield connect
+        if footprint:
+            with connect() as db:
+                footprint.snapshot("after", db)

@@ -50,6 +50,27 @@ class Concurrent(unittest.TestCase):
             run_id="10", run_attempt="2", workload=htap.workload("smoke"), metadata=htap.CB_METADATA,
             samples=samples, final_groups=final, summary=htap.summarize("smoke", samples, final)))
 
+    def test_resource_replay(self):
+        data = json.loads(self.raw)
+        stats = dict(version=data["revision"], initialization_ns=10, server_peak_rss_kib=25,
+                     backend_peaks_kib={}, empty_bytes=0, before_bytes=200, after_bytes=300,
+                     active_before_bytes=200, active_after_bytes=300,
+                     **htap.resources.throughput(data["summary"]))
+        data["resources"] = stats
+        htap.replay(data)
+        self.assertEqual(stats["successful_ops"], 56)
+        for field, value in [("version", "bad"), ("server_peak_rss_kib", 0), ("empty_bytes", -1),
+                             ("runtime_ns", 1), ("successful_ops", 57), ("successful_ops_per_second", 0),
+                             ("active_after_bytes", 301), ("backend_peaks_kib", {"write": 5})]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                htap.replay(dict(data, resources=dict(stats, **{field: value})))
+        data.update(engine="postgres", metadata={"version": "pg"})
+        stats.update(version="pg", backend_peaks_kib=dict.fromkeys(htap.resources.STREAMS, 20))
+        htap.replay(data)
+        del stats["backend_peaks_kib"]["analytical"]
+        with self.assertRaisesRegex(ValueError, "backend peaks"):
+            htap.replay(data)
+
     def test_numeric_group_total(self):
         store = Store()
         store.groups = lambda: [(2, Decimal("9.00"))]
