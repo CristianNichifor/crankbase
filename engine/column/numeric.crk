@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module numeric
+import "core:binary"
+import density.{cb_density_encode, cb_density_decode, canonical_size}
+import delta_pack.{encode, decode, delta_select_range_stats}
+import density_filter.{density_select_range_stats}
+import packed_words.{value_width, payload_words}
+import pax.{PAGE_ROWS}
+
+const MAX_WORDS: usize = PAGE_ROWS + 2
+const MAX_BITMAP: usize = PAGE_ROWS / 8
+const MASK_WORDS: usize = PAGE_ROWS / 64
+
+pub error NumericError {
+    include binary.Error,
+    BadRows,
+    BadShape,
+    BadNulls,
+    BadMode,
+    BadDensity,
+    NonCanonical,
+    Overflow,
+    ShortOutput,
+}
+
+type Plan { mode: u8, words: [MAX_WORDS]u64, count: usize }
+
+fn check_nulls(values: []u64, nulls: []u8) -> NumericError!void {
+    if values.len == 0 or values.len > PAGE_ROWS { fail NumericError.BadRows }
+    if nulls.len != (values.len + 7) / 8 { fail NumericError.BadShape }
+    let remainder = values.len % 8
+    if remainder != 0 {
+        let allowed = ((1 as u8) << (remainder as u8)) - 1
+        if (nulls[nulls.len - 1] & ~allowed) != 0 { fail NumericError.BadNulls }
+    }
+    for row in 0..values.len {
+        if (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0 and values[row] != 0 {
+            fail NumericError.BadNulls
+        }
+    }
+}
+
+fn no_nulls(nulls: []u8) -> bool {
+    for byte in nulls { if byte != 0 { return false } }
+    return true
+}
+
+fn plan(values: []u64, nulls: []u8, adaptive: bool) -> NumericError!Plan {
+    try check_nulls(values, nulls)
+    mut standard = [MAX_WORDS]u64 { repeat 0 }
+    let standard_count = cb_density_encode(values, mut standard) catch fail NumericError.BadDensity
+    mut chosen = Plan { mode: 0, words: standard, count: standard_count }
+    if !adaptive or !no_nulls(nulls) or values.len < 2 { return chosen }
+    mut monotone = true
+    for row in 1..values.len {
+        if values[row] < values[row - 1] { monotone = false }
+    }
+    if !monotone { return chosen }
+    mut delta_words = [MAX_WORDS]u64 { repeat 0 }
+    let delta_count = encode(values, mut delta_words) catch fail NumericError.BadDensity
+    if delta_count < standard_count { return Plan { mode: 1, words: delta_words, count: delta_count } }
+    return chosen
+}
+
+pub fn numeric_encoded_size(values: []u64, nulls: []u8, adaptive: bool) -> NumericError!usize {
+    let selected = try plan(values, nulls, adaptive)
+    mut prefix: usize = 0
+    if adaptive { prefix = 1 }
+    return selected.count * 8 + prefix
+}
+
+pub fn numeric_encode_block(values: []u64, nulls: []u8, adaptive: bool, dest: mut []u8) -> NumericError!usize {
+    let selected = try plan(values, nulls, adaptive)
+    mut prefix: usize = 0
+    if adaptive { prefix = 1 }
+    let needed = prefix + selected.count * 8
+    if dest.len < needed { fail NumericError.ShortOutput }
+    if adaptive { dest[0] = selected.mode }
+    for i in 0..selected.count {
+        let _written = try binary.write_u64(mut dest, prefix + i * 8, selected.words[i], binary.Endian.Little)
+    }
+    return needed
+}
+
+pub fn numeric_decode_block(block: []u8, nulls: []u8, rows: usize, adaptive: bool, dest: mut []u64) -> NumericError!void {
+    if rows == 0 or rows > PAGE_ROWS { fail NumericError.BadRows }
+    if nulls.len != (rows + 7) / 8 or dest.len < rows { fail NumericError.BadShape }
+    let remainder = rows % 8
+    if remainder != 0 {
+        let allowed = ((1 as u8) << (remainder as u8)) - 1
+        if (nulls[nulls.len - 1] & ~allowed) != 0 { fail NumericError.BadNulls }
+    }
+    if block.len == 0 { fail NumericError.BadShape }
+    mut mode: u8 = 0
+    mut at: usize = 0
+    if adaptive {
+        mode = block[0]
+        if mode > 1 { fail NumericError.BadMode }
+        at = 1
+    }
+    if (block.len - at) % 8 != 0 { fail NumericError.BadShape }
+    let count = (block.len - at) / 8
+    if count < 2 or count > rows + 2 { fail NumericError.BadShape }
+    mut words = [MAX_WORDS]u64 { repeat 0 }
+    for i in 0..count {
+        words[i] = try binary.read_u64(block, at + i * 8, binary.Endian.Little)
+    }
+    mut staged = [PAGE_ROWS]u64 { repeat 0 }
+    if mode == 1 {
+        if !no_nulls(nulls) { fail NumericError.NonCanonical }
+        decode(words[0..count], mut staged[0..rows]) catch fail NumericError.BadDensity
+    } else {
+        cb_density_decode(words[0..count], mut staged[0..rows]) catch fail NumericError.BadDensity
+    }
+    for row in 0..rows {
+        if (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0 and staged[row] != 0 {
+            fail NumericError.BadNulls
+        }
+    }
+    if adaptive {
+        mut canonical = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+        let canonical_bytes = try numeric_encode_block(staged[0..rows], nulls, true, mut canonical)
+        if canonical_bytes != block.len { fail NumericError.NonCanonical }
+        for i in 0..canonical_bytes { if canonical[i] != block[i] { fail NumericError.NonCanonical } }
+    }
+    for row in 0..rows { dest[row] = staged[row] }
+}
+
+pub fn select_numeric_range(block: []u8, nulls: []u8, rows: usize, lower: u64, upper: u64, mask: mut []u64) -> NumericError!usize {
+    if mask.len != MASK_WORDS { fail NumericError.BadShape }
+    if rows == 0 or rows > PAGE_ROWS { fail NumericError.BadRows }
+    if nulls.len != (rows + 7) / 8 { fail NumericError.BadShape }
+    let remainder = rows % 8
+    if remainder != 0 {
+        let allowed = ((1 as u8) << (remainder as u8)) - 1
+        if (nulls[nulls.len - 1] & ~allowed) != 0 { fail NumericError.BadNulls }
+    }
+    if block.len < 1 { fail NumericError.BadShape }
+    let mode = block[0]
+    if mode > 1 { fail NumericError.BadMode }
+    if (block.len - 1) % 8 != 0 { fail NumericError.BadShape }
+    let count = (block.len - 1) / 8
+    if count > MAX_WORDS { fail NumericError.BadShape }
+    mut words = [MAX_WORDS]u64 { repeat 0 }
+    for i in 0..count { words[i] = try binary.read_u64(block, 1 + i * 8, binary.Endian.Little) }
+    mut staged = [MASK_WORDS]u64 { repeat 0 }
+    if mode == 0 {
+        let result = density_select_range_stats(words[0..count], nulls, lower, upper, mut staged) catch fail NumericError.BadDensity
+        if result.stats.rows != rows { fail NumericError.BadRows }
+        if no_nulls(nulls) and result.stats.nondecreasing {
+            let delta_count = payload_words(rows - 1, value_width(result.stats.max_delta)) + 3
+            if delta_count < count { fail NumericError.NonCanonical }
+        }
+        for i in 0..MASK_WORDS { mask[i] = staged[i] }
+        return result.matched
+    }
+    if !no_nulls(nulls) { fail NumericError.NonCanonical }
+    let delta = delta_select_range_stats(words[0..count], lower, upper, mut staged) catch fail NumericError.BadDensity
+    if delta.rows != rows { fail NumericError.BadRows }
+    let density_count = canonical_size(rows, delta.low, delta.high, delta.runs) catch fail NumericError.BadDensity
+    if count >= density_count { fail NumericError.NonCanonical }
+    for i in 0..MASK_WORDS { mask[i] = staged[i] }
+    return delta.matched
+}
+
+fn expected(values: []u64, nulls: []u8, adaptive: bool, mask: []u8) -> bool {
+    mut output = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+    let used = numeric_encode_block(values, nulls, adaptive, mut output) catch { return false }
+    if used != mask.len { return false }
+    for i in 0..used { if output[i] != mask[i] { return false } }
+    return true
+}
+
+test "adaptive delta is chosen only for nondecreasing no-null data" {
+    mut values = [32]u64 { repeat 0 }
+    for row in 0..values.len { values[row] = (1000 + row * 2) as u64 }
+    let nulls = [4]u8 { 0, 0, 0, 0 }
+    mut encoded = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+    let used = try numeric_encode_block(values, nulls, true, mut encoded)
+    assert(encoded[0] == 1)
+    assert(used == try numeric_encoded_size(values, nulls, true))
+    mut decoded = [32]u64 { repeat 0 }
+    try numeric_decode_block(encoded[0..used], nulls, values.len, true, mut decoded)
+    for i in 0..values.len { assert(decoded[i] == values[i]) }
+    assert(expected(values, nulls, true, encoded[0..used]))
+}
+
+test "standard mode wins ties, null pages, and nonmonotone values" {
+    let repeated = [8]u64 { repeat 7 }
+    let clear = [1]u8 { 0 }
+    mut encoded = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+    let used = try numeric_encode_block(repeated, clear, true, mut encoded)
+    assert(encoded[0] == 0)
+    let descending = [8]u64 { 8, 7, 6, 5, 4, 3, 2, 1 }
+    let descending_used = try numeric_encode_block(descending, clear, true, mut encoded)
+    assert(encoded[0] == 0)
+    let nullable = [8]u64 { 0, 1, 2, 3, 4, 5, 6, 7 }
+    let nulls = [1]u8 { 1 }
+    let nullable_used = try numeric_encode_block(nullable, nulls, true, mut encoded)
+    assert(encoded[0] == 0)
+    mut decoded = [8]u64 { repeat 0 }
+    try numeric_decode_block(encoded[0..nullable_used], nulls, nullable.len, true, mut decoded)
+    for i in 0..nullable.len { assert(decoded[i] == nullable[i]) }
+}
+
+fn rejected(block: []u8, nulls: []u8, rows: usize, dest: mut []u64, expected_error: NumericError) -> bool {
+    numeric_decode_block(block, nulls, rows, true, mut dest) catch |why| { return why == expected_error }
+    return false
+}
+
+test "reject noncanonical delta, invalid mode, and malformed nulls atomically" {
+    let values = [4]u64 { 100, 101, 102, 103 }
+    let clear = [1]u8 { 0 }
+    mut encoded = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+    let used = try numeric_encode_block(values, clear, true, mut encoded)
+    mut output = [4]u64 { 41, 42, 43, 44 }
+    encoded[0] = 9
+    assert(rejected(encoded[0..used], clear, 4, mut output, NumericError.BadMode))
+    assert(output[0] == 41 and output[3] == 44)
+    let repeated = [4]u64 { repeat 7 }
+    mut delta = [MAX_WORDS]u64 { repeat 0 }
+    let delta_size = try encode(repeated, mut delta)
+    mut bad_delta = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+    bad_delta[0] = 1
+    for i in 0..delta_size {
+        let _written = try binary.write_u64(mut bad_delta, 1 + i * 8, delta[i], binary.Endian.Little)
+    }
+    assert(rejected(bad_delta[0..1 + delta_size * 8], clear, 4, mut output, NumericError.NonCanonical))
+    assert(rejected(bad_delta[0..1 + delta_size * 8], [1]u8 { 0x80 }, 4, mut output, NumericError.BadNulls))
+}
+
+fn range_rejected(block: []u8, nulls: []u8, rows: usize, mask: mut []u64, expected_error: NumericError) -> bool {
+    let matched = select_numeric_range(block, nulls, rows, 0, int.max_value(u64), mut mask) catch |why| { return why == expected_error }
+    return false
+}
+
+test "adaptive range visits density and delta blocks with exact rows and atomic masks" {
+    mut values = [32]u64 { repeat 0 }
+    for row in 0..values.len { values[row] = (1000 + row * 2) as u64 }
+    let clear = [4]u8 { 0, 0, 0, 0 }
+    mut adaptive = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+    let adaptive_size = try numeric_encode_block(values, clear, true, mut adaptive)
+    assert(adaptive[0] == 1)
+    mut mask = [MASK_WORDS]u64 { repeat 99 }
+    let hits = try select_numeric_range(adaptive[0..adaptive_size], clear, values.len, 1004, 1010, mut mask)
+    assert(hits == 4 and mask[0] == 0b00111100)
+    for limb in 1..MASK_WORDS { assert(mask[limb] == 0) }
+
+    // A standard density block is canonical when delta ties or loses.
+    let unordered = [8]u64 { 7, 1, 6, 2, 5, 3, 4, 0 }
+    let clear8 = [1]u8 { 0 }
+    mut standard = [MAX_WORDS]u64 { repeat 0 }
+    let standard_words = try cb_density_encode(unordered, mut standard)
+    mut raw = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+    raw[0] = 0
+    for i in 0..standard_words {
+        let _written = try binary.write_u64(mut raw, 1 + i * 8, standard[i], binary.Endian.Little)
+    }
+    let raw_size = 1 + standard_words * 8
+    let standard_hits = try select_numeric_range(raw[0..raw_size], clear8, unordered.len, 3, 6, mut mask)
+    assert(standard_hits == 4 and mask[0] == 0b01110100)
+
+    let before = [MASK_WORDS]u64 { repeat 0xfeedface }
+    mask = before
+    mut forced = [MAX_WORDS * 8 + 1]u8 { repeat 0 }
+    forced[0] = 0
+    let long_values = [32]u64 { 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007,
+        1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015,
+        1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023,
+        1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031 }
+    mut plain = [MAX_WORDS]u64 { repeat 0 }
+    let plain_words = try cb_density_encode(long_values, mut plain)
+    for i in 0..plain_words { let _written = try binary.write_u64(mut forced, 1 + i * 8, plain[i], binary.Endian.Little) }
+    let forced_size = 1 + plain_words * 8
+    assert(range_rejected(forced[0..forced_size], clear, long_values.len, mut mask, NumericError.NonCanonical))
+    assert(mask == before)
+}

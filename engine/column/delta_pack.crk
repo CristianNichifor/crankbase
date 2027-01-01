@@ -8,6 +8,7 @@ import pax.{PAGE_ROWS}
 // Words are [rows << 8 | width, first, packed adjacent deltas..., checksum].
 // Deltas start at the least significant bit. Equal values are allowed.
 const MASK_WORDS: usize = PAGE_ROWS / 64
+pub type VisitStats { rows: usize, matched: usize, low: u64, high: u64, runs: usize, max_delta: u64 }
 
 pub error DeltaError {
     BadRows,
@@ -49,7 +50,7 @@ pub fn encode(values: []u64, dest: mut []u64) -> DeltaError!usize {
 
 // Both consumers validate all prefix sums, even after the last possible
 // match. A malformed tail must never make a partial result visible.
-fn visit(encoded: []u64, selecting: bool, lower: u64, upper: u64, staged: mut []u64) -> DeltaError!usize {
+fn visit(encoded: []u64, selecting: bool, lower: u64, upper: u64, staged: mut []u64) -> DeltaError!VisitStats {
     if encoded.len < 3 { fail DeltaError.BadShape }
     let rows_word = encoded[0] >> 8
     if rows_word == 0 or rows_word > PAGE_ROWS as u64 { fail DeltaError.BadRows }
@@ -69,6 +70,10 @@ fn visit(encoded: []u64, selecting: bool, lower: u64, upper: u64, staged: mut []
     mut value = encoded[1]
     mut peak: u64 = 0
     mut matched: usize = 0
+    mut low = value
+    mut high = value
+    mut runs: usize = 1
+    mut previous = value
     for row in 0..rows {
         if row != 0 and width != 0 {
             let delta = unpack_value(payload, row - 1, width, mask)
@@ -76,6 +81,10 @@ fn visit(encoded: []u64, selecting: bool, lower: u64, upper: u64, staged: mut []
             value += delta
             if delta > peak { peak = delta }
         }
+        if value < low { low = value }
+        if value > high { high = value }
+        if row != 0 and value != previous { runs += 1 }
+        previous = value
         if !selecting {
             staged[row] = value
         } else if lower <= value and value <= upper {
@@ -84,23 +93,28 @@ fn visit(encoded: []u64, selecting: bool, lower: u64, upper: u64, staged: mut []
         }
     }
     if value_width(peak) != width { fail DeltaError.BadEncoding }
-    return matched
+    return VisitStats { rows, matched, low, high, runs, max_delta: peak }
 }
 
 pub fn decode(encoded: []u64, output: mut []u64) -> DeltaError!void {
     if output.len == 0 or output.len > PAGE_ROWS { fail DeltaError.BadCapacity }
     mut staged = [PAGE_ROWS]u64 { repeat 0 }
-    let ignored = try visit(encoded, false, 0, 0, mut staged[0..output.len])
+    let _stats = try visit(encoded, false, 0, 0, mut staged[0..output.len])
     for i in 0..output.len { output[i] = staged[i] }
 }
 
 // Inclusive unsigned range, one bit per row. Reversed bounds match no rows.
 pub fn select_range(encoded: []u64, lower: u64, upper: u64, mask: mut []u64) -> DeltaError!usize {
+    let result = try delta_select_range_stats(encoded, lower, upper, mut mask)
+    return result.matched
+}
+
+pub fn delta_select_range_stats(encoded: []u64, lower: u64, upper: u64, mask: mut []u64) -> DeltaError!VisitStats {
     if mask.len != MASK_WORDS { fail DeltaError.BadCapacity }
     mut staged = [MASK_WORDS]u64 { repeat 0 }
-    let matched = try visit(encoded, true, lower, upper, mut staged)
+    let stats = try visit(encoded, true, lower, upper, mut staged)
     for i in 0..MASK_WORDS { mask[i] = staged[i] }
-    return matched
+    return stats
 }
 
 test "adjacent deltas are little-bit-first and cross word boundaries" {

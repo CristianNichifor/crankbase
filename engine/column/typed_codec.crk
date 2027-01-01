@@ -4,12 +4,14 @@ import "core:binary"
 import catalog.{Catalog, MAX_COLUMNS, empty_catalog, ColumnType}
 import catalog_values.{MAX_VALUE_BYTES}
 import density_filter.{select_range}
+import numeric.{select_numeric_range}
 import layout.{SEED, mix}
 import typed_text.{text_encode, text_decode, text_encoded_size, text_decoded_size, equal_mask, plain_equal_mask}
-import typed_block.{encode, decode, encoded_size, decoded_size}
+import typed_block.{encode, decode, encoded_size, decoded_size, encode_version, decode_version, encoded_size_version, decoded_size_version}
 
 const DICT: u64 = 0x3230303050544243 // CBTP0002
 const MAGIC: u64 = 0x3130303050544243 // CBTP0001
+const PACK: u64 = 0x3330303050544243 // CBTP0003
 const HEADER: usize = 6 * 8
 const FOOTER: usize = 8
 // A maximum-length variable column dominates any 256-slot numeric block.
@@ -46,15 +48,21 @@ pub type Range { id: u64, lower: u64, upper: u64 }
 pub type Selection { count: usize, mask: [4]u64 }
 const NO_RANGE: Range = Range { id: 0, lower: 0, upper: 0 }
 
-fn filter_numeric(block: []u8, rows: usize, nullable: bool, predicate: Range) -> PageError!Selection {
+fn filter_numeric(block: []u8, rows: usize, nullable: bool, adaptive: bool, predicate: Range) -> PageError!Selection {
     let common = 32 + (rows + 7) / 8
-    if block.len < common + 16 or (block.len - common) % 8 != 0 { fail PageError.BadExtent }
-    let count = (block.len - common) / 8
-    if count > rows + 2 { fail PageError.BadExtent }
+    if block.len < common + 16 { fail PageError.BadExtent }
     let nulls = block[32..common]
     if !nullable {
         for byte in nulls { if byte != 0 { fail PageError.BadBlock } }
     }
+    if adaptive {
+        mut mask = [4]u64 { repeat 0 }
+        let matches = select_numeric_range(block[common..], nulls, rows, predicate.lower, predicate.upper, mut mask) catch fail PageError.BadBlock
+        return Selection { count: matches, mask }
+    }
+    if (block.len - common) % 8 != 0 { fail PageError.BadExtent }
+    let count = (block.len - common) / 8
+    if count > rows + 2 { fail PageError.BadExtent }
     mut encoded = [258]u64 { repeat 0 }
     for i in 0..count { encoded[i] = try read(block, common + i * 8) }
     if (encoded[0] >> 8) != rows as u64 { fail PageError.BadRows }
@@ -65,18 +73,20 @@ fn filter_numeric(block: []u8, rows: usize, nullable: bool, predicate: Range) ->
 
 type Plan {
     dictionary: bool
+    adaptive: bool
     selection: Selection
     rows: u64
     bytes: usize
 }
 
-fn inspect(schema: ref Catalog, source: []u8, rows: u64, packing: bool, dictionary: bool, predicate: Range, text_id: u64, needle: []u8) -> PageError!Plan {
+fn inspect(schema: ref Catalog, source: []u8, rows: u64, packing: bool, dictionary: bool, adaptive: bool, predicate: Range, text_id: u64, needle: []u8) -> PageError!Plan {
     if schema.table_id == 0 or schema.revision == 0 or schema.column_count == 0 or schema.column_count > MAX_COLUMNS {
         fail PageError.BadSchema
     }
     mut found = predicate.id == 0 and text_id == 0
     mut plan = Plan {
         dictionary,
+        adaptive,
         selection: Selection { count: 0, mask: [4]u64 { repeat 0 } },
         rows, bytes: 0,
     }
@@ -99,30 +109,30 @@ fn inspect(schema: ref Catalog, source: []u8, rows: u64, packing: bool, dictiona
         if variable and text_id == schema.columns[i].id {
             mut mask = [4]u64 { repeat 0 }
             mut matches: usize = 0
-            if dictionary {
+            if dictionary or adaptive {
                 matches = equal_mask(ref schema, block, needle, mut mask) catch fail PageError.BadBlock
             } else {
                 matches = plain_equal_mask(ref schema, block, needle, mut mask) catch fail PageError.BadBlock
             }
             plan.selection = Selection { count: matches, mask }
             found = true
-        } else if variable and dictionary {
+        } else if variable and (dictionary or adaptive) {
             if packing {
                 size = text_encoded_size(ref schema, block) catch fail PageError.BadBlock
             } else {
                 size = text_decoded_size(ref schema, block) catch fail PageError.BadBlock
             }
         } else if packing {
-            size = encoded_size(ref schema, block) catch fail PageError.BadBlock
+            size = encoded_size_version(ref schema, block, adaptive) catch fail PageError.BadBlock
         } else if predicate.id != 0 and schema.columns[i].kind == ColumnType.U64 {
             if try read(block, 0) != schema.table_id or try read(block, 8) != schema.revision { fail PageError.BadHeader }
-            let checked = try filter_numeric(block, count as usize, schema.columns[i].nullable, predicate)
+            let checked = try filter_numeric(block, count as usize, schema.columns[i].nullable, adaptive, predicate)
             if schema.columns[i].id == predicate.id {
                 plan.selection = checked
                 found = true
             }
         } else {
-            size = decoded_size(ref schema, block) catch fail PageError.BadBlock
+            size = decoded_size_version(ref schema, block, adaptive) catch fail PageError.BadBlock
         }
         // Per-column validation limits size before accumulating across 64 columns.
         plan.bytes += 8 + size
@@ -142,16 +152,16 @@ fn convert(schema: ref Catalog, source: []u8, plan: ref Plan, dest: mut []u8, pa
         let end = at + 8 + length as usize
         let block = source[at + 8..end]
         mut used: usize = 0
-        if plan.dictionary and schema.columns[i].kind != ColumnType.U64 {
+        if (plan.dictionary or plan.adaptive) and schema.columns[i].kind != ColumnType.U64 {
             if packing {
                 used = text_encode(ref schema, block, mut dest[out + 8..]) catch fail PageError.BadBlock
             } else {
                 used = text_decode(ref schema, block, mut dest[out + 8..]) catch fail PageError.BadBlock
             }
         } else if packing {
-            used = encode(ref schema, block, mut dest[out + 8..]) catch fail PageError.BadBlock
+            used = encode_version(ref schema, block, mut dest[out + 8..], plan.adaptive) catch fail PageError.BadBlock
         } else {
-            used = decode(ref schema, block, mut dest[out + 8..]) catch fail PageError.BadBlock
+            used = decode_version(ref schema, block, mut dest[out + 8..], plan.adaptive) catch fail PageError.BadBlock
         }
         try binary.write_u64(mut dest, out, used as u64, binary.Endian.Little)
         at = end
@@ -161,14 +171,23 @@ fn convert(schema: ref Catalog, source: []u8, plan: ref Plan, dest: mut []u8, pa
 }
 
 pub fn pack(schema: ref Catalog, schema_hash: u64, raw: []u8, dest: mut []u8) -> PageError!usize {
-    return try pack_version(ref schema, schema_hash, raw, mut dest, false)
+    return try pack_inner(ref schema, schema_hash, raw, mut dest, false, false)
 }
 
 pub fn pack_version(schema: ref Catalog, schema_hash: u64, raw: []u8, dest: mut []u8, dictionary: bool) -> PageError!usize {
+    return try pack_inner(ref schema, schema_hash, raw, mut dest, dictionary, false)
+}
+
+pub fn pack_adaptive(schema: ref Catalog, schema_hash: u64, raw: []u8, dest: mut []u8) -> PageError!usize {
+    return try pack_inner(ref schema, schema_hash, raw, mut dest, false, true)
+}
+
+fn pack_inner(schema: ref Catalog, schema_hash: u64, raw: []u8, dest: mut []u8, dictionary: bool, adaptive: bool) -> PageError!usize {
     mut magic = MAGIC
     if dictionary { magic = DICT }
+    if adaptive { magic = PACK }
     if raw.len > MAX_RAW_BYTES { fail PageError.BadExtent }
-    let plan = try inspect(ref schema, raw, 0, true, dictionary, NO_RANGE, 0, "")
+    let plan = try inspect(ref schema, raw, 0, true, dictionary, adaptive, NO_RANGE, 0, "")
     let end = HEADER + plan.bytes
     if dest.len < end + FOOTER { fail PageError.ShortOutput }
     let header = [6]u64 { magic, schema.table_id, schema.revision, schema_hash, schema.column_count as u64, plan.rows }
@@ -181,7 +200,7 @@ pub fn pack_version(schema: ref Catalog, schema_hash: u64, raw: []u8, dest: mut 
 fn inspect_page(schema: ref Catalog, schema_hash: u64, page: []u8, predicate: Range, text_id: u64, needle: []u8) -> PageError!Plan {
     if page.len < HEADER + FOOTER or page.len > MAX_PAGE_BYTES { fail PageError.BadExtent }
     let magic = try read(page, 0)
-    if magic != MAGIC and magic != DICT { fail PageError.BadHeader }
+    if magic != MAGIC and magic != DICT and magic != PACK { fail PageError.BadHeader }
     let expected = [5]u64 { magic, schema.table_id, schema.revision, schema_hash, schema.column_count as u64 }
     for i in 0..expected.len {
         if try read(page, i * 8) != expected[i] { fail PageError.BadHeader }
@@ -189,7 +208,7 @@ fn inspect_page(schema: ref Catalog, schema_hash: u64, page: []u8, predicate: Ra
     let rows = try read(page, 40)
     let end = page.len - FOOTER
     if try read(page, end) != hash_from(SEED, page[0..end]) { fail PageError.BadChecksum }
-    return try inspect(ref schema, page[HEADER..end], rows, false, magic == DICT, predicate, text_id, needle)
+    return try inspect(ref schema, page[HEADER..end], rows, false, magic == DICT, magic == PACK, predicate, text_id, needle)
 }
 
 pub fn match_page(schema: ref Catalog, schema_hash: u64, page: []u8, text_id: u64, needle: []u8) -> PageError!Selection {
