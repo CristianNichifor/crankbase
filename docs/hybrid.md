@@ -286,3 +286,11 @@ PAX payload writes to 96 MiB/s. It budgets each slice of at most 128 KiB
 using monotonic elapsed time. Reads, metadata, kernel writeback and sync
 calls remain outside that budget. Both exporters use the same lock,
 validation, publication and cleanup rules.
+
+The opt-in `sync4_generation.crk` and `sync8_generation.crk` exporters
+retain the 96 MiB/s budget and add blocking file syncs every 4 or 8 MiB
+of payload. Count padding and exclude the 80-byte header. Split a slice
+when needed and include sync time in its budget. The final file sync
+covers the last interval even when the file ends exactly on a boundary.
+A complete 750 MiB payload therefore has 187 or 93 intermediate syncs.
+Neither mode changes checkpoint bytes or removes publication barriers.

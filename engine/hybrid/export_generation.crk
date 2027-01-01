@@ -109,8 +109,8 @@ fn run(folder: ref host.DirectoryAccess, policy: WritePolicy) -> ExportError!usi
     return exported
 }
 
-pub fn launch(system: host.Host, limited: bool) -> i32 {
-    let policy = WritePolicy { limited, clock: time.monotonic(system) }
+pub fn launch(system: host.Host, limited: bool, sync_bytes: usize) -> i32 {
+    let policy = WritePolicy { limited, sync_bytes, clock: time.monotonic(system) }
     mut heap = system_allocator()
     let name = path.parse(mut heap, "store") catch { return 1 }
     let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
@@ -124,5 +124,5 @@ pub fn launch(system: host.Host, limited: bool) -> i32 {
 }
 
 fn main(system: host.Host) -> i32 {
-    return launch(move system, false)
+    return launch(move system, false, 0)
 }

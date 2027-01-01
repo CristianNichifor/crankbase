@@ -69,6 +69,41 @@ class GenerationIOTests(unittest.TestCase):
                 self.replay()
             rows.insert(index, removed)
 
+    def test_payload_sync_intervals_and_tail(self):
+        # Three padded pages. Short writes split the first interval and
+        # only that interval includes the 80-byte header.
+        def rows(lengths):
+            segment = [event(17, 18, io.WRITE, 80)]
+            for length in lengths:
+                segment.extend([event(20, 20, io.WRITE, length), event(20, 20, io.FILE)])
+            trace = self.export[:1] + segment + self.export[3:]
+            return io.validate(io.parse(encode(trace)))
+
+        four = 4 << 20
+        eight = 8 << 20
+        tail = 3 * 3072000 - eight
+        io.verify_export(rows([four, four, tail]), 513, four)
+        io.verify_export(rows([eight, tail]), 768, eight)
+        io.verify_export(rows([3072000]), 1, four)
+        for lengths in ([four - 80, four, tail + 80], [four, four + 1, tail - 1],
+                        [eight, tail], [four, four, tail - 1, 1], [four, four]):
+            with self.subTest(lengths=lengths), self.assertRaises(ValueError):
+                io.verify_export(rows(lengths), 513, four)
+        with self.assertRaises(ValueError):
+            io.verify_export(rows([four, four, tail]), 513)
+        with self.assertRaises(ValueError):
+            io.verify_export(rows([3072000]), 1, 16 << 20)
+
+    def test_full_size_sync_counts(self):
+        # 750 MiB payload. Feed independently calculated intervals to
+        # check the expected final 2 or 6 MiB partial interval.
+        mib = 1 << 20
+        for limit, count, remainder in ((4, 187, 2), (8, 93, 6)):
+            trace = [self.export[0], event(17, 18, io.WRITE, 80)]
+            for size in [limit] * count + [remainder]:
+                trace.extend([event(20, 20, io.WRITE, size * mib), event(20, 20, io.FILE)])
+            io.verify_export(trace + self.export[3:], 65536, limit * mib)
+
     def test_no_ack_before_sync(self):
         self.run["samples"][1]["end_ns"] = 100
         with self.assertRaises(ValueError):

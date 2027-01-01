@@ -4,5 +4,5 @@ import "core:host"
 import export_generation.{launch}
 
 fn main(system: host.Host) -> i32 {
-    return launch(move system, true)
+    return launch(move system, true, 0)
 }

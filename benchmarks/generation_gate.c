@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -51,9 +52,18 @@ int __wrap_unlinkat(int dir, const char *path, int flags) {
     return finish(fault, __real_unlinkat(dir, path, flags));
 }
 
+// The exporter may reuse the segment descriptor for the index or
+// manifest. Track the segment identity before tracing its barriers.
+static struct stat segment;
+static int trace_segment;
+
 ssize_t __wrap_write(int fd, const void *buf, size_t count) {
     // Pin a deterministic point before the first page reaches disk.
     if (fd > STDERR_FILENO && count == 80 && !memcmp(buf, "CBS1", 4)) {
+        if (getenv("CB_SEGMENT_TRACE")) {
+            if (fstat(fd, &segment)) abort();
+            trace_segment = 1;
+        }
         char fault = gate('W');
         if (fault == 'E') return -1;
         if (fault == 'T') {
@@ -71,6 +81,17 @@ int __wrap_fsync(int fd) {
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fstat(fd, &status) != 0) abort();
     if ((flags & O_APPEND) && S_ISREG(status.st_mode) && status.st_size > 0) gate('S');
+    if (trace_segment && status.st_dev == segment.st_dev && status.st_ino == segment.st_ino) {
+        static unsigned number;
+        // The small fixture has at most six barriers, plus one cleanup
+        // barrier on a failed intermediate sync. Faults use a 1-based index.
+        if (++number > 9) abort();
+        int64_t offset = status.st_size;
+        if (__real_write(STDERR_FILENO, &offset, sizeof offset) != sizeof offset) abort();
+        char fault = gate('0' + number);
+        if (fault == 'E') return -1;
+        return finish(fault, __real_fsync(fd));
+    }
     return __real_fsync(fd);
 }
 
