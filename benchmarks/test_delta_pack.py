@@ -164,6 +164,70 @@ class DeltaPack(unittest.TestCase):
                     right = rng.getrandbits(64)
                     self.query(encoded, values, min(left, right), max(left, right))
 
+    def test_one_bit_delta_fast_path_against_oracle_at_limb_edges(self):
+        # Width one stores 64 adjacent deltas per packed word. Exercise both
+        # sides of those boundaries and the independent 64-row mask limbs.
+        for rows in (2, 3, 63, 64, 65, 66, 127, 128, 129, 192, 193, 255, 256):
+            delta_count = rows - 1
+            sparse = [0] * delta_count
+            for position in (0, 1, 62, 63, 64, 126, 127, 128, 190, 191, 192, 254):
+                if position < delta_count:
+                    sparse[position] = 1
+            patterns = (
+                [1] * delta_count,
+                sparse,
+                [i & 1 for i in range(delta_count)],
+            )
+            for pattern_index, increments in enumerate(patterns):
+                with self.subTest(rows=rows, pattern=pattern_index):
+                    base = 41
+                    values = [base]
+                    for delta in increments:
+                        values.append(values[-1] + delta)
+                    encoded = self.encode(values)
+                    self.assertEqual(unpack_words(encoded)[0] & 255,
+                                     1 if any(increments) else 0)
+                    self.decode(encoded, values)
+                    for lower, upper in ((base, base), (base + 1, base + 1),
+                                         (base, base + 1), (base + 2, base + 9),
+                                         (MASK, 0)):
+                        self.query(encoded, values, lower, upper)
+
+    def test_one_bit_delta_exhaustive_short_patterns_and_u64_edge(self):
+        # Exhaust every binary delta stream through four increments. This
+        # covers repeated values, every local transition and a zero-width
+        # singleton adjacent to the specialized path's width-one blocks.
+        for rows in range(1, 6):
+            delta_count = rows - 1
+            for bits in range(1 << delta_count):
+                values = [17]
+                for position in range(delta_count):
+                    values.append(values[-1] + ((bits >> position) & 1))
+                with self.subTest(rows=rows, bits=bits):
+                    encoded = self.encode(values)
+                    self.decode(encoded, values)
+                    self.query(encoded, values, 17, 18)
+
+        high_values = [MASK - 3, MASK - 2, MASK - 2, MASK - 1, MASK]
+        high = self.encode(high_values)
+        self.decode(high, high_values)
+        self.query(high, high_values, MASK - 2, MASK)
+        self.query(high, high_values, MASK - 1, MASK - 1)
+
+        # A checksum-correct width-one block that overflows while decoding is
+        # malformed; the range fast path must validate it too.
+        overflowing = rewrite_checksum(self.encode([MASK - 1, MASK]), words=[1])
+        words = unpack_words(overflowing)
+        words[1] = MASK
+        words[-1] = checksum(words[:-1])
+        overflowing = struct.pack(f"<{len(words)}Q", *words)
+        self.decode(overflowing, [MASK - 1, MASK], expected_status=1)
+        self.query(overflowing, [MASK - 1, MASK], 0, MASK, expected_status=1)
+
+        for reversed_values in ([3, 2], [4, 5, 4], [2, 1, 1]):
+            with self.subTest(reversed_values=reversed_values):
+                self.run_tool(b"E" + expected_values(reversed_values), expected_status=1)
+
     def test_invalid_encode_requests_and_corrupt_or_noncanonical_blocks(self):
         for raw in (b"", b"E", b"E\x00", b"E" + bytes(257 * 8),
                     b"E" + struct.pack("<2Q", 2, 1), b"E" + b"\x00" * (8 * 257 + 1)):

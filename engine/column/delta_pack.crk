@@ -46,6 +46,27 @@ fn set_interval(rows: usize, first: usize, last: usize, mask: mut []u64) {
     }
 }
 
+// Return the zero-based bit index of a one-based set-bit rank. Callers first
+// use popcounts to prove that the requested rank exists.
+fn kth_set_index(payload: []u64, rank: usize) -> usize {
+    mut remaining = rank
+    for word_index in 0..payload.len {
+        let word = payload[word_index]
+        let set_bits = int.count_ones(word) as usize
+        if remaining > set_bits {
+            remaining -= set_bits
+            continue
+        }
+        mut candidates = word
+        while remaining > 1 {
+            candidates &= candidates - 1
+            remaining -= 1
+        }
+        return word_index * 64 + int.trailing_zeros(candidates) as usize
+    }
+    return payload.len * 64
+}
+
 pub fn encode(values: []u64, dest: mut []u64) -> DeltaError!usize {
     if values.len == 0 or values.len > PAGE_ROWS { fail DeltaError.BadRows }
     let count = values.len - 1
@@ -104,6 +125,35 @@ fn visit(encoded: []u64, selecting: bool, lower: u64, upper: u64, staged: mut []
         }
         set_interval(rows, rows, 0, mut staged)
         return VisitStats { rows, matched: 0, low: value, high: value, runs: 1, max_delta: 0 }
+    }
+    if selecting and width == 1 {
+        mut total_ones: usize = 0
+        for word in payload { total_ones += int.count_ones(word) as usize }
+        if total_ones as u64 > int.max_value(u64) - value { fail DeltaError.Overflow }
+        let final_value = value + total_ones as u64
+        if total_ones == 0 { fail DeltaError.BadEncoding }
+
+        mut first: usize = rows
+        mut last: usize = 0
+        if lower <= upper and lower <= final_value and upper >= value {
+            if lower <= value { first = 0 } else { first = kth_set_index(payload, (lower - value) as usize) + 1 }
+            if upper >= final_value {
+                last = rows - 1
+            } else {
+                last = kth_set_index(payload, (upper - value + 1) as usize)
+            }
+        }
+        mut matched: usize = 0
+        if first < rows and first <= last {
+            matched = last - first + 1
+            set_interval(rows, first, last, mut staged)
+        } else {
+            set_interval(rows, rows, 0, mut staged)
+        }
+        return VisitStats {
+            rows, matched, low: value, high: final_value,
+            runs: total_ones + 1, max_delta: 1,
+        }
     }
     for row in 0..rows {
         if row != 0 and width != 0 {
@@ -213,6 +263,56 @@ test "inclusive intervals crossing rows 63, 64, and 65 set only edge bits" {
     assert(mask == [4]u64 { 0, 1, 0, 0 })
     assert_equal(try select_range(block[0..size], 65, 63, mut mask), 0)
     assert(mask == [4]u64 { repeat 0 })
+}
+
+test "one-bit deltas use rank bounds and retain complete statistics" {
+    mut values = [PAGE_ROWS]u64 { repeat 0 }
+    values[0] = 100
+    mut total_ones: usize = 0
+    for row in 1..PAGE_ROWS {
+        mut delta: u64 = 0
+        if row % 3 == 0 or row == 65 { delta = 1 }
+        values[row] = values[row - 1] + delta
+        if delta != 0 { total_ones += 1 }
+    }
+    mut block = [PAGE_ROWS + 2]u64 { repeat 0 }
+    let size = try encode(values, mut block)
+    assert((block[0] & 255) == 1)
+    for query in 0..4 {
+        mut lower: u64 = 100
+        mut upper: u64 = 100
+        if query == 1 { lower = 107; upper = 111 }
+        if query == 2 { lower = values[64]; upper = values[65] }
+        if query == 3 { lower = 0; upper = int.max_value(u64) }
+        mut expected = [MASK_WORDS]u64 { repeat 0 }
+        mut expected_count: usize = 0
+        for row in 0..PAGE_ROWS {
+            if lower <= values[row] and values[row] <= upper {
+                expected[row / 64] |= (1 as u64) << ((row % 64) as u64)
+                expected_count += 1
+            }
+        }
+        mut mask = [MASK_WORDS]u64 { repeat int.max_value(u64) }
+        let got = try delta_select_range_stats(block[0..size], lower, upper, mut mask)
+        assert(got.rows == PAGE_ROWS and got.matched == expected_count)
+        assert(got.low == 100 and got.high == values[PAGE_ROWS - 1])
+        assert(got.runs == total_ones + 1 and got.max_delta == 1)
+        assert(mask == expected)
+    }
+}
+
+test "one-bit rank path validates overflow and canonical width atomically" {
+    mut overflow = [4]u64 { (4 * 256 + 1) as u64, int.max_value(u64) - 1, 3, 0 }
+    overflow[3] = checksum(overflow[0..3])
+    mut mask = [MASK_WORDS]u64 { repeat 0xfeedface }
+    let before = mask
+    assert(rejected(overflow, 4, DeltaError.Overflow))
+    assert(mask == before)
+
+    mut all_zero = [4]u64 { (4 * 256 + 1) as u64, 77, 0, 0 }
+    all_zero[3] = checksum(all_zero[0..3])
+    assert(rejected(all_zero, 4, DeltaError.BadEncoding))
+    assert(mask == before)
 }
 
 test "every nonzero width round trips and selects inclusive endpoints" {
