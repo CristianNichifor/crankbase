@@ -48,6 +48,12 @@ at a time on current dev and verify the exact head before merging.
 | J · Live applications | 22 ordered changefeed, 23 reactive SELECT subscriptions | Match an initial snapshot plus deltas to fresh reads after reconnect, compaction, overlapping subscriptions and policy changes. |
 | K · Comparison | 24 cross-database benchmark suite | Publish repeatable matched controls with verified results, failures, tail distributions and resource costs. |
 
+The [current Hybrid fixture](hybrid-sql.md#conditional-mutations-on-the-current-query-server)
+covers a subset of 08 and 09 through native single-row INSERT and
+version-conditional UPDATE. Driver interoperability, DELETE and explicit
+transactions remain open. The immutable PRIMARY benchmark still needs
+a checkpoint identity and a verified journal suffix before live use.
+
 ## Milestones and remaining scope
 
 1. **Continuous storage.** Separate bounded intake from blocking storage

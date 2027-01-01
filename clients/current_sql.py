@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run a single SELECT against the experimental loopback Hybrid query server."""
+"""Run one bounded SQL statement against the experimental loopback Hybrid query server."""
 
 import argparse
 import json
@@ -38,8 +38,22 @@ def query(peer, statement):
     return {"high": high, "values": values}
 
 
+def mutate(peer, statement):
+    sql = statement.encode("ascii")
+    if not 1 <= len(sql) <= 4096:
+        raise ValueError("expected 1 to 4096 SQL bytes")
+    peer.sendall(struct.pack("<4sHHIQ", b"CQM1", 1500, 0, len(sql), 0) + sql.ljust(12000, b"\0"))
+    sequence, high = struct.unpack("<QQ", receive(peer, 16))
+    if sequence == 2**64 - 1:
+        raise ValueError("server busy")
+    if sequence > high:
+        raise ValueError("unexpected mutation response")
+    return {"sequence": sequence, "high": high}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutate", action="store_true", help="send a CQM1 SQL mutation")
     parser.add_argument("port", type=int)
     parser.add_argument("statement")
     args = parser.parse_args()
@@ -47,7 +61,8 @@ def main():
         parser.error("port must be between 1 and 65535")
     try:
         with socket.create_connection(("127.0.0.1", args.port), timeout=5) as peer:
-            print(json.dumps(query(peer, args.statement)))
+            operation = mutate if args.mutate else query
+            print(json.dumps(operation(peer, args.statement)))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

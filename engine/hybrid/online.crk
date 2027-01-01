@@ -16,7 +16,8 @@ import journal.{CBJ2, HEADER, FOOTER64, LIMIT, seal_after}
 import layout.{SEED, hash_from}
 import pins.{PinError, acquire_pin, pin_name, release_pin}
 import live_current.{valid_live, encode_live}
-import current_sql.{valid, valid_header, execute}
+import current_sql.{valid_header_for, valid_for, execute}
+import sql_mutation.{plan, compose}
 import transport.{WIDTH, REQUEST, CLIENTS, LONG, LIVE, QUERY, Failure, Reply, Writer, run, run_intake}
 import versions.{KEYS, GROUP, VersionError, Versions, from_generation, journal_high, mark_synced, stage_bounded, valid_update}
 
@@ -229,25 +230,41 @@ impl Writer for Scoped {
 }
 
 // The opt-in SQL listener shares the normal online writer and its durable
-// publication path. CQL1 requests are read only; CBU1 requests are scoped to
-// the four fixture keys and must carry the complete 1500-column row.
+// publication path. CQL1 reads current rows. CQM1 and CBU1 writes check
+// the full grant on the four fixture keys before touching prior values.
 type QueryOnline {
     writer: Scoped
+    scratch: Buffer(u8)
 }
 
 impl Writer for QueryOnline {
     fn response_capacity() -> usize { return CLIENTS * QUERY }
 
     fn reply_size(self: ref QueryOnline, request: []u8) -> usize {
-        if valid_header(request) { return QUERY }
+        if valid_header_for(request, "CQL1") { return QUERY }
+        if valid_header_for(request, "CQM1") { return LONG }
         if valid_update(request) { return LONG }
         return 0
     }
 
     fn submit(self: mut QueryOnline, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
-        if kind == QUERY {
-            if !valid(request) { return Reply { accepted: false, sequence: 0 } }
+        if request[0..4] == "CQL1" {
+            if kind != QUERY or !valid_for(request, "CQL1") { return Reply { accepted: false, sequence: 0 } }
             return Reply { accepted: true, sequence: 0 }
+        }
+        if request[0..4] == "CQM1" {
+            if kind != LONG or !valid_for(request, "CQM1") { return Reply { accepted: false, sequence: 0 } }
+            let mutation = plan(request) catch {
+                return Reply { accepted: false, sequence: 0 }
+            }
+            query_context.check_write(ref self.writer.grant, self.writer.binding, mutation.key, self.writer.columns) catch {
+                return Reply { accepted: false, sequence: 0 }
+            }
+            let ready = compose(mutation, self.writer.writer.latest, mut self.scratch) catch {
+                return Reply { accepted: false, sequence: 0 }
+            }
+            if !ready { return Reply { accepted: false, sequence: 0 } }
+            return try Writer.submit(mut self.writer, ref folder, self.scratch, LONG)
         }
         return try Writer.submit(mut self.writer, ref folder, request, kind)
     }
@@ -274,7 +291,8 @@ fn serve(comptime limit: usize, comptime scoped_keys: usize, comptime queries: u
         let grant = query_context.issue(binding, columns[0..0], columns, 0, scoped_keys as u64) catch fail OpenError.Storage
         mut restricted = Scoped { writer: move writer, binding, grant, columns }
         if queries > 0 {
-            mut query = QueryOnline { writer: move restricted }
+            mut scratch = try buffer.fill(mut heap, REQUEST, 0 as u8)
+            mut query = QueryOnline { writer: move restricted, scratch: move scratch }
             try run(QueryOnline, CLIENTS, mut query, mut door, clock, ref folder)
         } else {
             try run(Scoped, CLIENTS, mut restricted, mut door, clock, ref folder)
