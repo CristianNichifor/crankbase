@@ -263,3 +263,13 @@ exporter before or after a first, interior or final segment barrier.
 The eight-row fixture scales the periodic intervals to 512 KiB and 1 MiB.
 Separate runs with production intervals check that a single padded page
 needs no intermediate barrier. Chunk replay verifies actual offsets.
+
+The separate churn fixture reuses the eight-row binaries for 1,024
+updates through generation 128. It delays export, holds overlapping
+readers across slot reuse, kills a reader, damages its stale pin and
+kills the writer before the final switch. Each process is reaped before
+removing its stale marker. The fixture checks journal bytes, live values,
+sealed views, latest retries, terminal capacity refusal and cleanup down
+to one active journal after 127 exports. These are reduced recovery checks,
+counted as one additional native method. They provide no timing or
+full-size rollover qualification.
