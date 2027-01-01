@@ -213,3 +213,14 @@ cannot independently reproduce timestamps or RSS.
 python3 benchmarks/realistic_business.py --receipt realistic-business.json \
   --engine "$ENGINE_REV" --compiler "$COMPILER_REV"
 ```
+
+## Paired query diagnostics
+
+The business workflow retains the checksum control. Schema 2 adds
+per-codec breakdowns for the business and noisy fixtures with alternating
+scan order. The noisy fixture uses the business selector on the original
+inputs, so its encoded bytes can differ from the choice stream. Compare
+only like predicates and data distributions. The independent model checks
+the scan answers and every emitted block before timing is summarized.
+Use `--require-diagnostics` on new receipts. Replay still accepts the
+earlier control format when that flag is omitted.

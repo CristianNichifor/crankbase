@@ -17,6 +17,7 @@ from realistic_sparse import unique_object
 ORDERS = (1, 2, 2, 1)
 LIMIT = 1048576
 PROFILE = "realistic-business"
+FIXTURES = {"business": 3, "noisy": 6}
 
 
 def metrics(data, trials):
@@ -36,20 +37,93 @@ def metrics(data, trials):
                 meets_scan_parity=decoded <= plain)
 
 
+def diagnostic_metrics(fixture, trials):
+    data = oracle.diagnostic_summary(fixture)
+    totals = []
+    if not isinstance(trials, list) or len(trials) != len(ORDERS):
+        raise ValueError("bad diagnostic trial count")
+    for trial, order in zip(trials, ORDERS, strict=True):
+        if (not isinstance(trial, dict)
+                or set(trial) != {"order", "peak_rss_kib", "samples", "totals", "query_sha256"}
+                or not same(trial["order"], order)
+                or trial["query_sha256"] != data["query_sha256"]
+                or type(trial["peak_rss_kib"]) is not int or trial["peak_rss_kib"] <= 0):
+            raise ValueError("bad diagnostic trial")
+        computed = oracle.stage_totals(fixture, trial["samples"])
+        if not same(computed, trial["totals"]):
+            raise ValueError("inconsistent diagnostic trial totals")
+        totals.append(computed)
+    peak = max(t["peak_rss_kib"] for t in trials)
+    medians = {}
+    for codec in totals[0]:
+        row = {stage: median(t[codec][stage] for t in totals) for stage in totals[0][codec]}
+        row["decoded_over_plain_speed"] = row["plain_query_ns"] / row["decoded_query_ns"]
+        row["meets_query_parity"] = row["decoded_query_ns"] <= row["plain_query_ns"]
+        medians[codec] = row
+    return dict(data=data, peak_rss_kib=peak, meets_peak_2_5_mib=peak <= 2560, median_ns=medians)
+
+
+def diagnostic_lines(diagnostics):
+    if not isinstance(diagnostics, dict) or set(diagnostics) != set(FIXTURES):
+        raise ValueError("missing or unexpected diagnostic fixture")
+    lines = ["", "## Paired query diagnostics", "",
+             "Both lanes count matches and sum zero-based row IDs. Integers must be even. "
+             "Business decimals must reach 500 or 5 at scales 2 or 4, drift values 700 and noisy floats 64. "
+             "Strings must equal category-00 or cat00 respectively. Business URLs must end in 0. NULLs never match.",
+             "", "Four processes per fixture alternate the first lane by block and reverse it in trials 2 and 3. "
+             "Each cell shows the median of process totals in µs. Query time includes filtering and aggregation "
+             "plus decode for the encoded lane. Full-value checksums are timed separately. "
+             "Each stage includes clock overhead. Every match bitmap and aggregate is checked against Python.",
+             "", "The noisy fixture uses the same input values as the choice control with business block encodings."]
+    for name in FIXTURES:
+        item = diagnostics[name]
+        if not isinstance(item, dict) or set(item) != {"trials", "metrics"}:
+            raise ValueError("unexpected diagnostic structure")
+        m = diagnostic_metrics(name, item["trials"])
+        if not same(item["metrics"], m):
+            raise ValueError("inconsistent diagnostic measurements")
+        data = m["data"]
+        lines.extend(["", f"### {name.title()} · {data['matches']:,} matches · row ID sum {data['row_id_sum']:,}",
+                      "", f"Peak RSS {m['peak_rss_kib']/1024:.3f} MiB · ≤ 2.5 MiB {m['meets_peak_2_5_mib']}",
+                      "", "| Codec | Blocks | Decode | Plain filter | Plain agg | Plain check | "
+                      "Decoded filter | Decoded agg | Decoded check | Plain query | Decoded query | Speed | Parity |",
+                      "|---|" + "---:|" * 12])
+        for codec, count in sorted(data["codecs"].items()) + [("all", data["blocks"])]:
+            row = m["median_ns"][codec]
+            times = " | ".join(f"{row[stage]/1000:.3f}" for stage in
+                               (*oracle.STAGES, "plain_query_ns", "decoded_query_ns"))
+            lines.append(f"| {codec} | {count:,} | {times} | {row['decoded_over_plain_speed']:.3f}× "
+                         f"| {row['meets_query_parity']} |")
+        lines.extend(["", f"Verified query digest `{data['query_sha256']}`"])
+    return lines
+
+
 def collect(program, engine, compiler):
     with program.with_name("module.c").open() as source:
         if source.readline().strip() != f"#define UNI_MEMORY_LIMIT {LIMIT}ULL":
             raise ValueError("unverified native heap cap")
-    trials = []
+    trials, diagnostics = [], {}
     with TemporaryDirectory() as work:
         rss = Path(work) / "rss"
-        for order in ORDERS:
+
+        def measure(mode):
             raw = subprocess.check_output(["/usr/bin/time", "-f", "%M", "-o", rss, program],
-                                          input=bytes([order]), timeout=180)
+                                          input=bytes([mode]), timeout=180)
+            return raw, int(rss.read_text())
+
+        for order in ORDERS:
+            raw, peak = measure(order)
             t = oracle.verify_stream(raw, timed=True)
-            trials.append(dict(t, order=order, peak_rss_kib=int(rss.read_text())))
+            trials.append(dict(t, order=order, peak_rss_kib=peak))
+        for fixture, base in FIXTURES.items():
+            runs = []
+            for order in ORDERS:
+                raw, peak = measure(base + order)
+                trial = oracle.verify_diagnostic(raw, fixture, order)
+                runs.append(dict(trial, peak_rss_kib=peak))
+            diagnostics[fixture] = dict(trials=runs, metrics=diagnostic_metrics(fixture, runs))
     data = oracle.summary()
-    return dict(schema=1, profile=PROFILE, engine=engine, compiler=compiler,
+    return dict(schema=2, diagnostics=diagnostics, profile=PROFILE, engine=engine, compiler=compiler,
                 run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
                 heap_limit_bytes=LIMIT, binary_sha256=sha256(program.read_bytes()).hexdigest(),
                 data=data, trials=trials, metrics=metrics(data, trials))
@@ -59,11 +133,17 @@ def same(a, b):
     return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
 
 
-def render(record, engine, compiler):
-    if set(record) != {"schema", "profile", "engine", "compiler", "run_id", "attempt",
-                       "heap_limit_bytes", "binary_sha256", "data", "trials", "metrics"}:
+def render(record, engine, compiler, require_diagnostics=False):
+    extended = same(record.get("schema"), 2)
+    if require_diagnostics and not extended:
+        raise ValueError("expected diagnostic receipt")
+    keys = {"schema", "profile", "engine", "compiler", "run_id", "attempt",
+            "heap_limit_bytes", "binary_sha256", "data", "trials", "metrics"}
+    if extended:
+        keys.add("diagnostics")
+    if set(record) != keys:
         raise ValueError("unexpected receipt structure")
-    if (not same(record["schema"], 1) or record["profile"] != PROFILE or
+    if ((not extended and not same(record["schema"], 1)) or record["profile"] != PROFILE or
             not same(record["heap_limit_bytes"], LIMIT) or
             not re.fullmatch("[0-9a-f]{64}", record["binary_sha256"])):
         raise ValueError("invalid business receipt")
@@ -109,6 +189,8 @@ def render(record, engine, compiler):
                   "", "Generation, encoding, transport and Python replay are outside scan timing. "
                   "These hot block scans do not measure storage or SQL performance.",
                   "", f"Oracle-verified scan digest `{data['query_sha256']}`"])
+    if extended:
+        lines.extend(diagnostic_lines(record["diagnostics"]))
     return "\n".join(lines)
 
 
@@ -117,7 +199,8 @@ if __name__ == "__main__":
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--engine", required=True)
     parser.add_argument("--compiler", required=True)
+    parser.add_argument("--require-diagnostics", action="store_true")
     args = parser.parse_args()
     raw = args.receipt.read_bytes()
-    print(render(json.loads(raw, object_pairs_hook=unique_object), args.engine, args.compiler))
+    print(render(json.loads(raw, object_pairs_hook=unique_object), args.engine, args.compiler, args.require_diagnostics))
     print(f"\nReceipt SHA-256 `{sha256(raw).hexdigest()}`")
