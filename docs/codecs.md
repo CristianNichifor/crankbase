@@ -144,3 +144,37 @@ zeroes still allowed the dictionary to save space. All three variants
 expanded the random 64-bit sample by one header word relative to raw
 storage. Keep each experiment isolated until measurements include the
 cost of choosing an encoding, writing, validating and reopening it.
+
+## Exact decimal float experiment
+
+The [decimal codec](../engine/column/decimal_float.crk) operates on
+1–256 f64 bit patterns. The tool reads E or D followed by little-endian
+u64 words. This is an experimental block representation with its own
+magic and checksum. It makes no claim of ALP format compatibility.
+
+For each power of ten from 0 through 6, the encoder checks whether
+scaling produces an integer in the exact range and whether dividing
+that integer by the same factor restores every original bit. It packs
+signed values using zigzag and the adaptive integer codec. An exception
+bitmap selects original words for negative zero, infinities, NaNs and
+anything that failed exact reconstruction. Raw wins when the shorter
+payload would fail to pay for the scale, bitmap, exceptions and other
+headers. Decoding validates the canonical choice before publishing.
+The independent native model checks encoded bytes and restored bits.
+
+## Work remaining before automatic selection
+
+1. Measure the [integer predicates](integer-scan.md) and
+   [cold column control](cold-columns.md) separately from the mixed
+   stream. Track total encoded bytes including offsets and validity,
+   point reads, scans and peak process memory. Prefer direct filtering
+   only where the measured workload benefits. Keep a plain fallback.
+2. Compare shared dictionaries with page-local dictionaries on the
+   same small flushes. Require immutable dictionary identities, bounded
+   caches, generation pinning and recovery tests before cross-file reuse.
+3. For substring predicates over symbol tables, verify matches against
+   decoded values, including matches crossing symbol boundaries. Searching
+   encoded bytes alone can miss matches and produce false positives.
+4. Gate optional cold compression on the complete shuffle, frame, read,
+   inverse and predicate cost. Keep the engine free of third-party runtime
+   dependencies. Qualify any native adapter separately.

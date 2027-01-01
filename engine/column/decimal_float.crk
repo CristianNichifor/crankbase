@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module decimal_float
+import "core:binary"
+import density.{cb_density_encode, cb_density_decode}
+import layout.{mix, SEED}
+import pax.{PAGE_ROWS}
+
+const MAGIC: u64 = 0x31434644 // DFC1
+const RAW: u64 = 0
+const DECIMAL: u64 = 1
+const PREFIX: usize = 10
+const BITMAP_WORDS: usize = 4
+pub const MAX_WORDS: usize = PREFIX + PAGE_ROWS + PAGE_ROWS + 2 + 1
+const MAX_ZIGZAG: u64 = 18014398509481983 // 2 * (2^53 - 1) + 1
+
+pub error CodecError {
+    include binary.Error,
+    BadRows,
+    BadCapacity,
+    BadMagic,
+    BadMode,
+    BadScale,
+    BadShape,
+    BadChecksum,
+    BadBitmap,
+    BadEncoding,
+}
+
+type IntegerResult { exact: bool, value: i64 }
+
+fn checksum(words: []u64) -> u64 {
+    mut state = SEED
+    for word in words { state = mix(state, word) }
+    return state
+}
+
+fn factors() -> [7]f64 { return [7]f64 { 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0 } }
+
+fn exceptional(bits: u64) -> bool {
+    if bits == 0x8000000000000000 { return true }
+    return ((bits >> 52) & 0x7ff) == 0x7ff
+}
+
+fn exact_integer(bits: u64, factor: f64) -> IntegerResult {
+    if exceptional(bits) { return IntegerResult { exact: false, value: 0 } }
+    let value = f64_from_bits(bits)
+    let scaled = value * factor
+    if scaled > 9007199254740991.0 or scaled < -9007199254740991.0 { return IntegerResult { exact: false, value: 0 } }
+    let integer = scaled as i64
+    if scaled != integer as f64 { return IntegerResult { exact: false, value: 0 } }
+    let reconstructed = (integer as f64) / factor
+    if f64_to_bits(reconstructed) != bits { return IntegerResult { exact: false, value: 0 } }
+    return IntegerResult { exact: true, value: integer }
+}
+
+fn zigzag(value: i64) -> u64 {
+    if value >= 0 { return (value as u64) * 2 }
+    return ((-(value + 1)) as u64) * 2 + 1
+}
+
+fn unzigzag(value: u64) -> CodecError!i64 {
+    if value > MAX_ZIGZAG { fail CodecError.BadEncoding }
+    if value & 1 == 0 { return (value >> 1) as i64 }
+    return -((value >> 1) as i64) - 1
+}
+
+fn outer_finish(output: mut []u64, used: usize) -> CodecError!usize {
+    if output.len < used + 1 { fail CodecError.BadCapacity }
+    output[used] = checksum(output[0..used])
+    return used + 1
+}
+
+fn encode_raw(bits: []u64, output: mut []u64) -> CodecError!usize {
+    let rows = bits.len
+    if output.len < rows + 5 { fail CodecError.BadCapacity }
+    output[0] = MAGIC
+    output[1] = rows as u64
+    output[2] = RAW
+    output[3] = 0
+    for row in 0..rows { output[4 + row] = bits[row] }
+    return try outer_finish(mut output, rows + 4)
+}
+
+fn candidate(bits: []u64, scale: usize, output: mut []u64) -> CodecError!usize {
+    let rows = bits.len
+    if output.len < MAX_WORDS { fail CodecError.BadCapacity }
+    let scale_values = factors()
+    let factor = scale_values[scale]
+    mut scaled = [PAGE_ROWS]u64 { repeat 0 }
+    mut bitmap = [BITMAP_WORDS]u64 { repeat 0 }
+    mut exception_raw = [PAGE_ROWS]u64 { repeat 0 }
+    mut exceptions: usize = 0
+    for row in 0..rows {
+        let converted = exact_integer(bits[row], factor)
+        if converted.exact {
+            scaled[row] = zigzag(converted.value)
+        } else {
+            bitmap[row / 64] |= (1 as u64) << ((row % 64) as u64)
+            exception_raw[exceptions] = bits[row]
+            exceptions += 1
+        }
+    }
+    mut density = [PAGE_ROWS + 2]u64 { repeat 0 }
+    let density_len = cb_density_encode(scaled[0..rows], mut density) catch fail CodecError.BadEncoding
+    let used = PREFIX + exceptions + density_len
+    if output.len < used + 1 { fail CodecError.BadCapacity }
+    output[0] = MAGIC
+    output[1] = rows as u64
+    output[2] = DECIMAL
+    output[3] = scale as u64
+    output[4] = exceptions as u64
+    for i in 0..BITMAP_WORDS { output[5 + i] = bitmap[i] }
+    output[9] = density_len as u64
+    for i in 0..exceptions { output[PREFIX + i] = exception_raw[i] }
+    for i in 0..density_len { output[PREFIX + exceptions + i] = density[i] }
+    return try outer_finish(mut output, used)
+}
+
+// Select the smallest exact decimal representation. Candidate ties preserve
+// the lower scale; raw mode wins any tie with the original bit stream.
+pub fn encode(bits: []u64, output: mut []u64) -> CodecError!usize {
+    if bits.len == 0 or bits.len > PAGE_ROWS { fail CodecError.BadRows }
+    let raw_words = bits.len + 5
+    if output.len < raw_words { fail CodecError.BadCapacity }
+    mut best = [MAX_WORDS]u64 { repeat 0 }
+    mut trial = [MAX_WORDS]u64 { repeat 0 }
+    mut best_len: usize = MAX_WORDS
+    for scale in 0..7 {
+        let size = candidate(bits, scale, mut trial) catch { continue }
+        if size < best_len {
+            best_len = size
+            for i in 0..size { best[i] = trial[i] }
+        }
+    }
+    if best_len < raw_words {
+        if output.len < best_len { fail CodecError.BadCapacity }
+        for i in 0..best_len { output[i] = best[i] }
+        return best_len
+    }
+    return try encode_raw(bits, mut output)
+}
+
+fn check_bitmap(encoded: []u64, rows: usize) -> CodecError!usize {
+    let exceptions = encoded[4]
+    if exceptions > rows as u64 { fail CodecError.BadBitmap }
+    mut count: usize = 0
+    for i in 0..BITMAP_WORDS {
+        let word = encoded[5 + i]
+        count += int.count_ones(word) as usize
+        let start = i * 64
+        if start >= rows {
+            if word != 0 { fail CodecError.BadBitmap }
+        } else if rows - start < 64 {
+            let allowed = ((1 as u64) << ((rows - start) as u64)) - 1
+            if word & ~allowed != 0 { fail CodecError.BadBitmap }
+        }
+    }
+    if count != exceptions as usize { fail CodecError.BadBitmap }
+    return count
+}
+
+pub fn decode(encoded: []u64, output: mut []u64) -> CodecError!void {
+    if encoded.len < 6 { fail CodecError.BadShape }
+    if encoded[0] != MAGIC { fail CodecError.BadMagic }
+    if encoded[1] == 0 or encoded[1] > PAGE_ROWS as u64 { fail CodecError.BadRows }
+    let rows = encoded[1] as usize
+    if output.len < rows { fail CodecError.BadCapacity }
+    if encoded[encoded.len - 1] != checksum(encoded[0..encoded.len - 1]) { fail CodecError.BadChecksum }
+    if encoded[2] == RAW {
+        if encoded[3] != 0 or encoded.len != rows + 5 { fail CodecError.BadShape }
+        mut staged = [PAGE_ROWS]u64 { repeat 0 }
+        for row in 0..rows { staged[row] = encoded[4 + row] }
+        mut canonical = [MAX_WORDS]u64 { repeat 0 }
+        let size = try encode(staged[0..rows], mut canonical)
+        if size != encoded.len { fail CodecError.BadEncoding }
+        for i in 0..size { if canonical[i] != encoded[i] { fail CodecError.BadEncoding } }
+        for row in 0..rows { output[row] = staged[row] }
+        return
+    }
+    if encoded[2] != DECIMAL { fail CodecError.BadMode }
+    if encoded[3] > 6 { fail CodecError.BadScale }
+    if encoded.len < PREFIX + 1 { fail CodecError.BadShape }
+    let exceptions = try check_bitmap(encoded, rows)
+    let density_len = encoded[9]
+    if density_len < 2 or density_len > rows as u64 + 2 { fail CodecError.BadShape }
+    let expected_len = PREFIX + exceptions + density_len as usize + 1
+    if encoded.len != expected_len { fail CodecError.BadShape }
+    mut scaled = [PAGE_ROWS]u64 { repeat 0 }
+    let density_start = PREFIX + exceptions
+    cb_density_decode(encoded[density_start..density_start + density_len as usize], mut scaled[0..rows]) catch fail CodecError.BadEncoding
+    mut staged = [PAGE_ROWS]u64 { repeat 0 }
+    mut exception_at: usize = 0
+    let factor = factors()[encoded[3] as usize]
+    for row in 0..rows {
+        let exceptional_row = (encoded[5 + row / 64] & ((1 as u64) << ((row % 64) as u64))) != 0
+        if exceptional_row {
+            if scaled[row] != 0 { fail CodecError.BadEncoding }
+            staged[row] = encoded[PREFIX + exception_at]
+            exception_at += 1
+        } else {
+            let integer = try unzigzag(scaled[row])
+            if integer as f64 > 9007199254740991.0 or integer as f64 < -9007199254740991.0 { fail CodecError.BadEncoding }
+            let bits = f64_to_bits((integer as f64) / factor)
+            if exceptional(bits) { fail CodecError.BadEncoding }
+            let checked = exact_integer(bits, factor)
+            if !checked.exact or checked.value != integer { fail CodecError.BadEncoding }
+            staged[row] = bits
+        }
+    }
+    mut canonical = [MAX_WORDS]u64 { repeat 0 }
+    let canonical_len = try encode(staged[0..rows], mut canonical)
+    if canonical_len != encoded.len { fail CodecError.BadEncoding }
+    for i in 0..canonical_len { if canonical[i] != encoded[i] { fail CodecError.BadEncoding } }
+    for row in 0..rows { output[row] = staged[row] }
+}
+
+test "exact decimals, signed values, exceptions and bit preservation" {
+    let source = [10]u64 {
+        f64_to_bits(0.1), f64_to_bits(-1.25), f64_to_bits(42.0),
+        f64_to_bits(0.000001), f64_to_bits(-0.0), 0x7ff8000000000042,
+        0x7ff0000000000000, f64_to_bits(1.0000001),
+        f64_to_bits(9007199254740992.0), f64_to_bits(-2.5),
+    }
+    mut encoded = [MAX_WORDS]u64 { repeat 0 }
+    let size = try encode(source, mut encoded)
+    mut restored = [10]u64 { repeat 0 }
+    try decode(encoded[0..size], mut restored)
+    for i in 0..source.len { assert(restored[i] == source[i]) }
+}
+
+test "exact decimal block preserves exception payloads" {
+    mut source = [64]u64 { repeat 0 }
+    for row in 0..source.len {
+        if row % 2 == 0 { source[row] = f64_to_bits(0.1) }
+        else { source[row] = f64_to_bits(-0.2) }
+    }
+    source[2] = 0x8000000000000000
+    source[3] = 0x7ff8000000000042
+    source[4] = 0x7ff0000000000000
+    mut encoded = [MAX_WORDS]u64 { repeat 0 }
+    let size = try encode(source, mut encoded)
+    assert(encoded[2] == DECIMAL and encoded[3] == 1)
+    assert(encoded[4] == 3)
+    assert((encoded[5] & 0x1c) == 0x1c)
+    mut restored = [64]u64 { repeat 0 }
+    try decode(encoded[0..size], mut restored)
+    for row in 0..source.len { assert(restored[row] == source[row]) }
+}
+
+test "raw fallback handles irreducible bits and decoder rejects corruption atomically" {
+    let source = [4]u64 { 0x7ff8000000000001, 0x8000000000000000, 0x7ff0000000000000, 0x0000000000000001 }
+    mut encoded = [MAX_WORDS]u64 { repeat 0 }
+    let size = try encode(source, mut encoded)
+    assert(encoded[2] == RAW and size == source.len + 5)
+    mut output = [4]u64 { repeat 99 }
+    encoded[size - 1] ^= 1
+    let rejected = decode_rejected(encoded[0..size], mut output, CodecError.BadChecksum)
+    assert(rejected)
+    for value in output { assert(value == 99) }
+}
+
+fn decode_rejected(encoded: []u64, output: mut []u64, expected: CodecError) -> bool {
+    decode(encoded, mut output) catch |why| { return why == expected }
+    return false
+}
