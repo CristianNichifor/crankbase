@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Trusted loopback fixture. The online CBJ2 writer remains the only source
+// of durable state. A single thread publishes one PAX lane after each sync.
+import "core:bytes"
+import "core:dir"
+import "core:file_lock"
+import "core:format_digits"
+import "core:host"
+import "core:path"
+import "core:server"
+import "col:pax"
+import "col:pgwire"
+import "col:query_context"
+import "col:sql"
+import current_sql.{matches}
+import index_fence.{parse}
+import index_groups.{begin_groups, accumulate, finish_groups, group_error}
+import layout.{HEADER_BYTES}
+import online.{QueryOnline, open_current}
+import pg_current.{Session, pg_error, pg_bind_error, pg_row, starts, pg_serve, PG_CLIENTS}
+import pg_groups.{complete}
+import transport.{WIDTH, REQUEST, LONG, Writer}
+import versions.{KEYS, journal_high}
+import wide_mutation.{bind, compose}
+
+type Wide {
+    query: QueryOnline
+    page: Buffer(u64)
+}
+
+// Key ordinals are stable across retries and cutovers. A zero c1 marks
+// an unused lane. On recovery transpose verified winners, never WAL tails.
+fn refresh(store: mut Wide, key: usize) {
+    let at = key * REQUEST + HEADER_BYTES
+    for column in 0..WIDTH {
+        store.page[column * pax.PAGE_ROWS + key] = bytes.read_le(u64, store.query.writer.writer.latest, at + column * 8)
+    }
+}
+
+fn mutate(store: mut Wide, folder: ref host.DirectoryAccess, text: []u8, ctx: ref query_context.QueryContext, bound: query_context.Binding, out: mut []u8) -> pgwire.WireError!usize {
+    let change = bind(text) catch |why| { return try pg_bind_error(mut out, why) }
+    let identity = [2]usize { 0, 1 }
+    query_context.check_read(ref ctx, bound, identity) catch { return try pg_error(mut out, "42501", "access denied") }
+    query_context.check_write(ref ctx, bound, change.key, identity) catch { return try pg_error(mut out, "42501", "access denied") }
+    query_context.check_write(ref ctx, bound, change.key, change.columns[0..change.count]) catch {
+        return try pg_error(mut out, "42501", "access denied")
+    }
+    if !query_context.visible(ref ctx, bound, change.key) { return try pg_error(mut out, "42501", "access denied") }
+    let key = change.key as usize
+    let at = key * REQUEST
+    mut length: usize = 0
+    if change.expected != 0 { length = REQUEST }
+    let ready = compose(ref change, store.query.writer.writer.latest[at..at + length], mut store.query.scratch) catch fail pgwire.WireError.Full
+    if !ready { return try pg_error(mut out, "40001", "row version conflict") }
+    // The existing full-frame writer also checks the physical write scope.
+    // Retry equality covers the resulting row, including untouched cells.
+    let result = Writer.submit(mut store.query.writer, ref folder, store.query.scratch, LONG) catch {
+        store.query.fatal = true
+        fail pgwire.WireError.Full
+    }
+    if !result.accepted { return try pg_error(mut out, "40001", "row version conflict") }
+    if result.sequence == 0 { return try pg_error(mut out, "53300", "write capacity is full") }
+    let high = Writer.publish(mut store.query.writer, ref folder) catch {
+        store.query.fatal = true
+        fail pgwire.WireError.Full
+    }
+    // A new commit advances the prior high by one. A retry leaves the
+    // page intact. Empty lanes start zeroed and this service has no DELETE.
+    if high == bound.snapshot {
+        store.page[key] = change.key
+        store.page[pax.PAGE_ROWS + key] = change.expected + 1
+        for i in 0..change.count {
+            store.page[change.columns[i] * pax.PAGE_ROWS + key] = change.values[i]
+        }
+    }
+    mut tag: []u8 = "UPDATE 1\x00"
+    if change.expected == 0 { tag = "INSERT 0 1\x00" }
+    let end = try pgwire.message(mut out, 0, 'C', tag)
+    return try pgwire.ready(mut out, end)
+}
+
+fn grouped(page: []u64, plan: sql.GroupedPlan, ctx: ref query_context.QueryContext, bound: query_context.Binding, out: mut []u8) -> pgwire.WireError!usize {
+    let refs = [2]usize { plan.group_column, plan.value_column }
+    mut length: usize = 2
+    if plan.kind == sql.Kind.Count { length = 1 }
+    query_context.check_read(ref ctx, bound, refs[0..length]) catch { return try pg_error(mut out, "42501", "access denied") }
+    mut groups = begin_groups()
+    for key in 0..KEYS {
+        if !query_context.visible(ref ctx, bound, key as u64) or page[pax.PAGE_ROWS + key] == 0 { continue }
+        let group = page[plan.group_column * pax.PAGE_ROWS + key]
+        mut value: u64 = 0
+        if plan.kind != sql.Kind.Count { value = page[plan.value_column * pax.PAGE_ROWS + key] }
+        accumulate(mut groups, plan.kind, group, value) catch |why| { return try group_error(mut out, why) }
+    }
+    return try finish_groups(ref groups, plan, mut out)
+}
+
+fn read_page(page: []u64, text: []u8, ctx: ref query_context.QueryContext, bound: query_context.Binding, out: mut []u8) -> pgwire.WireError!usize {
+    let fence = parse(text) catch |why| { return try pg_bind_error(mut out, why) }
+    let high = bound.snapshot - 1
+    if fence.watermark {
+        let start = try pgwire.describe(mut out, 0, "crank_lsn", 20, 0)
+        let end = try pg_row(mut out, start, high, false)
+        return try complete(mut out, end, 1)
+    }
+    if fence.high > high { return try pg_error(mut out, "40001", "requested LSN not yet published") }
+    let statement = text[0..fence.length]
+    let plan = sql.bind(statement, WIDTH) catch |why| {
+        let group = sql.parse_indexed_grouped(statement) catch { return try pg_bind_error(mut out, why) }
+        return try grouped(page, group, ref ctx, bound, mut out)
+    }
+    mut refs = [2]usize { repeat 0 }
+    mut length: usize = 0
+    if plan.kind != sql.Kind.Count { refs[length] = plan.column; length += 1 }
+    if plan.op != sql.Op.Always { refs[length] = plan.filter; length += 1 }
+    query_context.check_read(ref ctx, bound, refs[0..length]) catch { return try pg_error(mut out, "42501", "access denied") }
+    mut name = [21]u8 { repeat 0 }
+    mut n: usize = 0
+    if plan.kind == sql.Kind.Project {
+        name[0] = 'c'
+        let digits = format_digits.decimal_u64(mut name, 1, plan.column as u64) catch fail pgwire.WireError.Full
+        n = 1 + digits
+    } else if plan.kind == sql.Kind.Count { n = try pgwire.copy_bytes(mut name, 0, "count") }
+    else { n = try pgwire.copy_bytes(mut name, 0, "sum") }
+    mut pos = try pgwire.describe(mut out, 0, name[0..n], 20, 0)
+    if plan.limit == 0 { return try complete(mut out, pos, 0) }
+    mut count: usize = 0
+    mut total: u64 = 0
+    for key in 0..KEYS {
+        if !query_context.visible(ref ctx, bound, key as u64) or page[pax.PAGE_ROWS + key] == 0 { continue }
+        if plan.op != sql.Op.Always and !matches(plan.op, page[plan.filter * pax.PAGE_ROWS + key], plan.value) { continue }
+        count += 1
+        if plan.kind == sql.Kind.Count { continue }
+        let value = page[plan.column * pax.PAGE_ROWS + key]
+        if value > 9223372036854775807 - total { return try pg_error(mut out, "22003", "out of BIGINT range") }
+        if plan.kind == sql.Kind.Project {
+            pos = try pg_row(mut out, pos, value, false)
+            if count as u64 == plan.limit { break }
+        } else { total += value }
+    }
+    if plan.kind == sql.Kind.Project { return try complete(mut out, pos, count) }
+    if plan.kind == sql.Kind.Count { total = count as u64 }
+    pos = try pg_row(mut out, pos, total, plan.kind == sql.Kind.Sum and count == 0)
+    return try complete(mut out, pos, 1)
+}
+
+impl Session for Wide {
+    fn failed(self: ref Wide) -> bool { return self.query.fatal }
+    fn execute_sql(self: mut Wide, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+        if input.len == 0 or input[input.len - 1] != 0 { return try pg_error(mut out, "08P01", "invalid query frame") }
+        let text = input[0..input.len - 1]
+        for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
+        let high = journal_high(ref self.query.writer.writer.state) as u64
+        let bound = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: high + 1, width: WIDTH }
+        let columns = [6]usize { 0, 1, 2, 890, 1420, 1499 }
+        let ctx = query_context.issue(bound, columns, columns, 0, 4) catch fail pgwire.WireError.BadFrame
+        if starts(text, "insert") or starts(text, "update") { return try mutate(mut self, ref folder, text, ref ctx, bound, mut out) }
+        return try read_page(self.page, text, ref ctx, bound, mut out)
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let query = open_current(ref folder, clock) catch { return 3 }
+    let page = buffer.fill(mut heap, pax.PAGE_CELLS, 0 as u64) catch { return 3 }
+    mut store = Wide { query: move query, page: move page }
+    for key in 0..KEYS { refresh(mut store, key) }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { return 2 }
+    pg_serve(Wide, mut door, clock, ref folder, mut store) catch { return 3 }
+    return 0
+}

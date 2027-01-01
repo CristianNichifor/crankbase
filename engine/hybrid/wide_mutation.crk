@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Sparse SQL assignments for the wide endpoint. Keep the legacy SQL subset unchanged.
+module wide_mutation
+import "core:bytes"
+import "col:sql"
+import transport.{WIDTH, REQUEST, Failure}
+import layout.{HEADER_BYTES}
+
+pub type Mutation {
+    key: u64
+    expected: u64
+    count: usize
+    columns: [WIDTH]usize
+    values: [WIDTH]u64
+}
+
+fn require_token(input: []u8, at: mut usize, token: []u8) -> sql.SqlError!void {
+    if !sql.matches(sql.take(input, mut at), token) { fail sql.SqlError.Syntax }
+}
+
+fn payload(word: []u8) -> sql.SqlError!usize {
+    if word.len == 0 { fail sql.SqlError.Syntax }
+    if word.len < 2 or !sql.matches(word[0..1], "c") or (word.len > 2 and word[1] == '0') {
+        fail sql.SqlError.UnknownColumn
+    }
+    let column = sql.number(word[1..]) catch fail sql.SqlError.UnknownColumn
+    if column >= WIDTH as u64 { fail sql.SqlError.UnknownColumn }
+    if column < 2 { fail sql.SqlError.Syntax }
+    return column as usize
+}
+
+// The caller checks write access to c0, c1 and columns[0..count] before
+// looking up the row. A valid but inaccessible column must still bind.
+pub fn bind(input: []u8) -> sql.SqlError!Mutation {
+    if input.len > sql.MAX_SQL_BYTES { fail sql.SqlError.TooLong }
+    mut at: usize = 0
+    let command = sql.take(input, mut at)
+    let insert = sql.matches(command, "insert")
+    if insert { try require_token(input, mut at, "into") }
+    else if !sql.matches(command, "update") { fail sql.SqlError.Unsupported }
+    if !sql.matches(sql.take(input, mut at), "data") { fail sql.SqlError.UnknownTable }
+    if insert {
+        try require_token(input, mut at, "(")
+        try require_token(input, mut at, "c0")
+        try require_token(input, mut at, ",")
+        try require_token(input, mut at, "c1")
+        try require_token(input, mut at, ",")
+    } else {
+        try require_token(input, mut at, "set")
+    }
+    mut result = Mutation {
+        key: 0, expected: 0, count: 0,
+        columns: [WIDTH]usize { repeat 0 }, values: [WIDTH]u64 { repeat 0 },
+    }
+    mut seen = [WIDTH]bool { repeat false }
+    while true {
+        let column = try payload(sql.take(input, mut at))
+        if seen[column] { fail sql.SqlError.Syntax }
+        seen[column] = true
+        result.columns[result.count] = column
+        if !insert {
+            try require_token(input, mut at, "=")
+            result.values[result.count] = try sql.number(sql.take(input, mut at))
+        }
+        result.count += 1
+        let sep = sql.take(input, mut at)
+        if sep == "," { continue }
+        if insert and sep == ")" { break }
+        if !insert and sql.matches(sep, "where") { break }
+        fail sql.SqlError.Syntax
+    }
+    if insert {
+        try require_token(input, mut at, "values")
+        try require_token(input, mut at, "(")
+        result.key = try sql.number(sql.take(input, mut at))
+        try require_token(input, mut at, ",")
+        if try sql.number(sql.take(input, mut at)) != 1 { fail sql.SqlError.Syntax }
+        for i in 0..result.count {
+            try require_token(input, mut at, ",")
+            result.values[i] = try sql.number(sql.take(input, mut at))
+        }
+        try require_token(input, mut at, ")")
+    } else {
+        try require_token(input, mut at, "c0")
+        try require_token(input, mut at, "=")
+        result.key = try sql.number(sql.take(input, mut at))
+        try require_token(input, mut at, "and")
+        try require_token(input, mut at, "c1")
+        try require_token(input, mut at, "=")
+        result.expected = try sql.number(sql.take(input, mut at))
+        if result.expected == 0 or result.expected == int.max_value(u64) { fail sql.SqlError.Syntax }
+    }
+    mut tail = sql.take(input, mut at)
+    if tail == ";" { tail = sql.take(input, mut at) }
+    if tail.len != 0 { fail sql.SqlError.Unsupported }
+    return result
+}
+
+// Materialize one complete CBU1 request in scratch. The writer compares
+// versions and handles exact retries before publishing any assignments.
+pub fn compose(mutation: ref Mutation, old: []u8, dest: mut []u8) -> Failure!bool {
+    if dest.len != REQUEST or mutation.count == 0 or mutation.count > WIDTH - 2 { return false }
+    if mutation.expected == int.max_value(u64) { return false }
+    if mutation.expected != 0 {
+        if old.len != REQUEST or bytes.read_le(u64, old, 12) == 0 or bytes.read_le(u64, old, HEADER_BYTES) != mutation.key {
+            return false
+        }
+    }
+    mut seen = [WIDTH]bool { repeat false }
+    for i in 0..mutation.count {
+        let column = mutation.columns[i]
+        if column < 2 or column >= WIDTH or seen[column] { return false }
+        seen[column] = true
+    }
+    bytes.write_le(u32, mut dest, 0, 0x31554243)
+    bytes.write_le(u32, mut dest, 4, WIDTH as u32)
+    bytes.write_le(u32, mut dest, 8, 1)
+    bytes.write_le(u64, mut dest, 12, 0)
+    bytes.write_le(u64, mut dest, HEADER_BYTES, mutation.key)
+    bytes.write_le(u64, mut dest, HEADER_BYTES + 8, mutation.expected + 1)
+    for i in HEADER_BYTES + 16..REQUEST {
+        if mutation.expected == 0 { dest[i] = 0 }
+        else { dest[i] = old[i] }
+    }
+    for i in 0..mutation.count {
+        bytes.write_le(u64, mut dest, HEADER_BYTES + mutation.columns[i] * 8, mutation.values[i])
+    }
+    return true
+}
+
+fn rejected(input: []u8, expected: sql.SqlError) -> bool {
+    let result = bind(input) catch |why| { return why == expected }
+    return false
+}
+
+test "wide SQL writes one version and preserves every unassigned field" {
+    let insert = try bind("INSERT INTO data(c0,c1,c1499,C2,c3) VALUES(7,1,5,6,9);")
+    assert(insert.count == 3 and insert.columns[0] == 1499 and insert.columns[2] == 3)
+    mut heap = system_allocator()
+    mut old = try buffer.fill(mut heap, REQUEST, 255 as u8)
+    let empty = [1]u8 { 0 }
+    assert(try compose(ref insert, empty[0..0], mut old))
+    assert(old[0..4] == "CBU1" and bytes.read_le(u64, old, 28) == 1)
+    assert(bytes.read_le(u64, old, 36) == 6 and bytes.read_le(u64, old, REQUEST - 8) == 5)
+    for i in 52..REQUEST - 8 { assert(old[i] == 0) }
+    bytes.write_le(u64, mut old, 12, 8)
+    let update = try bind("uPdate DATA set C2=0, c1499=18446744073709551615 where c0=7 AND c1=1")
+    mut row = try buffer.fill(mut heap, REQUEST, 255 as u8)
+    assert(try compose(ref update, old, mut row))
+    assert(bytes.read_le(u64, row, 12) == 0 and bytes.read_le(u64, row, 20) == 7)
+    assert(bytes.read_le(u64, row, 28) == 2 and bytes.read_le(u64, row, 36) == 0)
+    assert(row[44..REQUEST - 8] == old[44..REQUEST - 8])
+    assert(bytes.read_le(u64, row, REQUEST - 8) == int.max_value(u64))
+    assert(bytes.read_le(u64, old, 36) == 6)
+}
+
+test "wide SQL rejects duplicate and reserved fields before changing scratch" {
+    assert(rejected("insert into data(c0,c1,c2,C2) values(1,1,2,2)", sql.SqlError.Syntax))
+    assert(rejected("update data set c1499=1,C1499=2 where c0=0 and c1=1", sql.SqlError.Syntax))
+    assert(rejected("update data set c0=1 where c0=0 and c1=1", sql.SqlError.Syntax))
+    assert(rejected("update data set c1=1 where c0=0 and c1=1", sql.SqlError.Syntax))
+    assert(rejected("update data set c02=1 where c0=0 and c1=1", sql.SqlError.UnknownColumn))
+    assert(rejected("update data set c1500=1 where c0=0 and c1=1", sql.SqlError.UnknownColumn))
+    mut plan = try bind("insert into data(c0,c1,c2,c3) values(7,1,2,3)")
+    plan.columns[1] = 2
+    mut heap = system_allocator()
+    mut row = try buffer.fill(mut heap, REQUEST, 99 as u8)
+    let empty = [1]u8 { 0 }
+    assert(!(try compose(ref plan, empty[0..0], mut row)))
+    for byte in row { assert(byte == 99) }
+}
+
+test "wide SQL requires complete bounded values and version predicates" {
+    assert(rejected("insert into data(c0,c1,c2,c3) values(1,1,2)", sql.SqlError.Syntax))
+    assert(rejected("insert into data(c0,c1,c2) values(1,1,2,3)", sql.SqlError.Syntax))
+    assert(rejected("insert into data(c0,c1,c2) values(1,2,3)", sql.SqlError.Syntax))
+    assert(rejected("update data set c2=1 where c0=0", sql.SqlError.Syntax))
+    assert(rejected("update data set c2=1 where c0=0 and c1=0", sql.SqlError.Syntax))
+    assert(rejected("update data set c2=1 where c0=0 and c1=18446744073709551615", sql.SqlError.Syntax))
+    assert(rejected("update data set c2=1,c3=18446744073709551616 where c0=0 and c1=1", sql.SqlError.Overflow))
+    assert(rejected("update data set c2=1 where c0=0 and c1=1;select 1", sql.SqlError.Unsupported))
+    let oversized = [sql.MAX_SQL_BYTES + 1]u8 { repeat 32 }
+    assert(rejected(oversized, sql.SqlError.TooLong))
+}
