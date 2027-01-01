@@ -3,12 +3,13 @@ module typed_block
 import "core:binary"
 import catalog.{Catalog, Column, ColumnType}
 import catalog_values.{validate_payload, validate}
+import density_filter.{select_range}
 import density.{cb_density_encode, cb_density_decode}
 
 pub const HEADER_BYTES: usize = 32
 pub const MAX_ROWS: usize = 256
 
-type Header { field: Column, rows: usize, bitmap_bytes: usize }
+pub type Header { field: Column, rows: usize, bitmap_bytes: usize }
 
 pub error BlockError {
     include binary.Error,
@@ -28,8 +29,8 @@ fn find_column(schema: ref Catalog, id: u64) -> BlockError!Column {
     fail BlockError.UnknownColumn
 }
 
-fn read_header(schema: ref Catalog, data: []u8) -> BlockError!Header {
-    if data.len < HEADER_BYTES { fail BlockError.InvalidLength }
+pub fn read_header(schema: ref Catalog, data: []u8) -> BlockError!Header {
+    if schema.column_count > schema.columns.len or data.len < HEADER_BYTES { fail BlockError.InvalidLength }
     let table_id = try binary.read_u64(data, 0, binary.Endian.Little)
     let revision = try binary.read_u64(data, 8, binary.Endian.Little)
     let column_id = try binary.read_u64(data, 16, binary.Endian.Little)
@@ -128,18 +129,19 @@ fn decode_block(schema: ref Catalog, encoded: []u8, dest: mut []u8, measure: boo
         for i in 0..block_words_len {
             block_words[i] = try binary.read_u64(encoded, common + i * 8, binary.Endian.Little)
         }
-        mut values = [256]u64 { repeat 0 }
-        cb_density_decode(block_words[0..block_words_len], mut values[0..rows]) catch fail BlockError.InvalidDensity
-        mut canonical = [258]u64 { repeat 0 }
-        let canonical_len = cb_density_encode(values[0..rows], mut canonical) catch fail BlockError.InvalidDensity
-        if canonical_len != block_words_len { fail BlockError.NonCanonical }
-        for i in 0..canonical_len {
-            if canonical[i] != block_words[i] { fail BlockError.NonCanonical }
+        if (block_words[0] >> 8) != rows as u64 { fail BlockError.InvalidDensity }
+        if !field.nullable {
+            for byte in nulls { if byte != 0 { fail BlockError.InvalidPayload } }
         }
+        // The same streaming checks guard reads and predicates. A reversed
+        // range validates without selecting any rows.
+        mut mask = [4]u64 { repeat 0 }
+        let count = select_range(block_words[0..block_words_len], nulls, 1, 0, mut mask) catch fail BlockError.InvalidDensity
         let needed = common + rows * 8
-        validate(field, rows, nulls, [0]u64 { }, values_to_bytes(values, rows)[0..rows * 8]) catch fail BlockError.InvalidPayload
         if measure { return needed }
         if needed > dest.len { fail BlockError.ShortOutput }
+        mut values = [256]u64 { repeat 0 }
+        cb_density_decode(block_words[0..block_words_len], mut values[0..rows]) catch fail BlockError.InvalidDensity
         let end = write_header_and_bitmap(encoded, bitmap_bytes, mut dest)
         for i in 0..rows {
             let next = try binary.write_u64(mut dest, end + i * 8, values[i], binary.Endian.Little)
@@ -170,16 +172,6 @@ fn decode_block(schema: ref Catalog, encoded: []u8, dest: mut []u8, measure: boo
     }
     for i in 0..data_bytes { dest[at + i] = data[i] }
     return at + data_bytes
-}
-
-// Return a little-endian byte view for catalog_values.validate without a
-// temporary allocation or mutation of caller memory.
-fn values_to_bytes(values: []u64, rows: usize) -> [2048]u8 {
-    mut output = [2048]u8 { repeat 0 }
-    for i in 0..rows {
-        for byte in 0..8 { output[i * 8 + byte] = ((values[i] >> ((byte * 8) as u64)) & 255) as u8 }
-    }
-    return output
 }
 
 fn test_schema(kind: ColumnType, nullable: bool) -> Catalog {

@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module typed_text
+import "core:binary"
+import "core:utf8"
+import catalog.{Catalog, ColumnType, empty_catalog}
+import catalog_values.{MAX_VALUE_BYTES, validate}
+import typed_block.{Header, HEADER_BYTES, read_header}
+import string_dictionary.{encode, decode, encoded_size, inspect_strings}
+
+// The mode follows the unchanged column identity and null bitmap. Both
+// candidates include their offsets. A tie always selects the direct form.
+const DIRECT: u8 = 0
+const DICTIONARY: u8 = 1
+
+pub error TextError {
+    include binary.Error,
+    BadColumn,
+    BadValues,
+    BadMode,
+    BadNeedle,
+    NonCanonical,
+    ShortOutput,
+}
+
+fn variable_header(schema: ref Catalog, data: []u8) -> TextError!Header {
+    let header = read_header(ref schema, data) catch fail TextError.BadColumn
+    if header.field.kind == ColumnType.U64 { fail TextError.BadColumn }
+    return header
+}
+
+fn write_values(schema: ref Catalog, payload: []u8, dest: mut []u8, measure: bool) -> TextError!usize {
+    let header = try variable_header(ref schema, payload)
+    let common = HEADER_BYTES + header.bitmap_bytes
+    let count = header.rows + 1
+    let start = common + 8 * count
+    if payload.len < start { fail TextError.BadValues }
+    let nulls = payload[HEADER_BYTES..common]
+    let data = payload[start..]
+    mut offsets = [257]u64 { repeat 0 }
+    for i in 0..count {
+        offsets[i] = try binary.read_u64(payload, common + i * 8, binary.Endian.Little)
+    }
+    validate(header.field, header.rows, nulls, offsets[0..count], data) catch fail TextError.BadValues
+    let packed = encoded_size(offsets[0..count], data, nulls) catch fail TextError.BadValues
+    let direct = count * 2 + data.len
+    mut size = direct
+    if packed < direct { size = packed }
+    let body = common + 1
+    if measure { return body + size }
+    if dest.len < body + size { fail TextError.ShortOutput }
+    if packed < direct {
+        let used = encode(offsets[0..count], data, nulls, mut dest[body..body + size]) catch fail TextError.BadValues
+        if used != packed { fail TextError.BadValues }
+        dest[common] = DICTIONARY
+    } else {
+        for i in 0..count {
+            try binary.write_u16(mut dest, body + i * 2, offsets[i] as u16, binary.Endian.Little)
+        }
+        let at = body + count * 2
+        for i in 0..data.len { dest[at + i] = data[i] }
+        dest[common] = DIRECT
+    }
+    for i in 0..common { dest[i] = payload[i] }
+    return body + size
+}
+
+pub fn text_encoded_size(schema: ref Catalog, payload: []u8) -> TextError!usize {
+    mut unused = [1]u8 { 0 }
+    return try write_values(ref schema, payload, mut unused, true)
+}
+
+pub fn text_encode(schema: ref Catalog, payload: []u8, dest: mut []u8) -> TextError!usize {
+    return try write_values(ref schema, payload, mut dest, false)
+}
+
+type View {
+    common: usize
+    rows: usize
+    size: usize
+    hits: usize
+    mask: [4]u64
+}
+
+// Dictionary shape and code ordering were validated by inspect_strings.
+// Validate UTF-8 separately per entry. A scalar must never span entries.
+fn check_utf8(body: []u8, header: usize) -> TextError!void {
+    let count = (header - 4) / 2
+    mut start = header
+    for i in 0..count {
+        let relative = try binary.read_u16(body, 4 + 2 * i, binary.Endian.Little)
+        let end = header + relative as usize
+        utf8.validate(body[start..end]) catch fail TextError.BadValues
+        start = end
+    }
+}
+
+fn inspect(schema: ref Catalog, encoded: []u8, needle: []u8, filter: bool, legacy: bool) -> TextError!View {
+    let header = try variable_header(ref schema, encoded)
+    let rows = header.rows
+    let common = HEADER_BYTES + header.bitmap_bytes
+    let nulls = encoded[HEADER_BYTES..common]
+    let count = rows + 1
+    if filter {
+        if needle.len > MAX_VALUE_BYTES { fail TextError.BadNeedle }
+        if header.field.kind == ColumnType.Utf8 { utf8.validate(needle) catch fail TextError.BadNeedle }
+    }
+
+    mut start = common
+    mut mode = DIRECT
+    if !legacy {
+        if encoded.len <= common { fail TextError.BadMode }
+        mode = encoded[common]
+        start += 1
+    }
+    let body = encoded[start..]
+    let prefix = common + count * 8
+    if mode == DICTIONARY {
+        if !header.field.nullable {
+            for byte in nulls { if byte != 0 { fail TextError.BadValues } }
+        }
+        let view = inspect_strings(body, nulls, rows, needle, filter) catch fail TextError.BadValues
+        if body.len >= count * 2 + view.expanded { fail TextError.NonCanonical }
+        if header.field.kind == ColumnType.Utf8 { try check_utf8(body, view.header) }
+        return View { common, rows, size: prefix + view.expanded, hits: view.hits, mask: view.mask }
+    }
+    if mode != DIRECT { fail TextError.BadMode }
+    if body.len < count * 2 { fail TextError.BadValues }
+    mut offsets = [257]u64 { repeat 0 }
+    for i in 0..count {
+        offsets[i] = try binary.read_u16(body, i * 2, binary.Endian.Little) as u64
+    }
+    let values = body[count * 2..]
+    validate(header.field, rows, nulls, offsets[0..count], values) catch fail TextError.BadValues
+    // Legacy blocks had no choice of encoding. Do not reject them when
+    // a newer writer could have represented them more compactly.
+    if !legacy {
+        let packed = encoded_size(offsets[0..count], values, nulls) catch fail TextError.BadValues
+        if packed < body.len { fail TextError.NonCanonical }
+    }
+    mut result = View { common, rows, size: prefix + values.len, hits: 0, mask: [4]u64 { repeat 0 } }
+    if filter {
+        for row in 0..rows {
+            if (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0 { continue }
+            if values[offsets[row] as usize..offsets[row + 1] as usize] == needle {
+                result.hits += 1
+                result.mask[row / 64] |= (1 as u64) << ((row % 64) as u64)
+            }
+        }
+    }
+    return result
+}
+
+pub fn text_decoded_size(schema: ref Catalog, encoded: []u8) -> TextError!usize {
+    let view = try inspect(ref schema, encoded, "", false, false)
+    return view.size
+}
+
+pub fn text_decode(schema: ref Catalog, encoded: []u8, dest: mut []u8) -> TextError!usize {
+    let view = try inspect(ref schema, encoded, "", false, false)
+    if dest.len < view.size { fail TextError.ShortOutput }
+    let body = encoded[view.common + 1..]
+    let count = view.rows + 1
+    let start = view.common + count * 8
+    mut offsets = [257]u64 { repeat 0 }
+    if encoded[view.common] == DICTIONARY {
+        let nulls = encoded[HEADER_BYTES..view.common]
+        let used = decode(body, nulls, mut offsets[0..count], mut dest[start..view.size]) catch fail TextError.BadValues
+        if used != view.size - start { fail TextError.BadValues }
+    } else {
+        for i in 0..count {
+            offsets[i] = try binary.read_u16(body, i * 2, binary.Endian.Little) as u64
+        }
+        let values = body[count * 2..]
+        for i in 0..values.len { dest[start + i] = values[i] }
+    }
+    for i in 0..count {
+        try binary.write_u64(mut dest, view.common + 8 * i, offsets[i], binary.Endian.Little)
+    }
+    for i in 0..view.common { dest[i] = encoded[i] }
+    return view.size
+}
+
+fn compare(schema: ref Catalog, encoded: []u8, needle: []u8, mask: mut []u64, legacy: bool) -> TextError!usize {
+    if mask.len < 4 { fail TextError.ShortOutput }
+    let view = try inspect(ref schema, encoded, needle, true, legacy)
+    for i in 0..4 { mask[i] = view.mask[i] }
+    return view.hits
+}
+
+pub fn equal_mask(schema: ref Catalog, encoded: []u8, needle: []u8, mask: mut []u64) -> TextError!usize {
+    return try compare(ref schema, encoded, needle, mut mask, false)
+}
+
+pub fn plain_equal_mask(schema: ref Catalog, encoded: []u8, needle: []u8, mask: mut []u64) -> TextError!usize {
+    return try compare(ref schema, encoded, needle, mut mask, true)
+}
+
+fn fixture(kind: ColumnType) -> Catalog {
+    mut schema = empty_catalog()
+    schema.table_id = 9
+    schema.revision = 7
+    schema.column_count = 1
+    schema.columns[0].id = 5
+    schema.columns[0].kind = kind
+    schema.columns[0].nullable = true
+    return schema
+}
+
+fn identify(data: mut []u8, rows: u8) {
+    data[0] = 9
+    data[8] = 7
+    data[16] = 5
+    data[24] = rows
+}
+
+fn reject(schema: ref Catalog, encoded: []u8) -> bool {
+    mut mask = [4]u64 { repeat 31 }
+    mut data = [80]u8 { repeat 72 }
+    let size = text_decoded_size(ref schema, encoded) catch 0
+    let used = text_decode(ref schema, encoded, mut data) catch 0
+    let hits = equal_mask(ref schema, encoded, "absent", mut mask) catch int.max_value(usize)
+    for value in mask { if value != 31 { return false } }
+    for value in data { if value != 72 { return false } }
+    return size == 0 and used == 0 and hits == int.max_value(usize)
+}
+
+test "dictionary elides repeated text, null rows never match" {
+    mut schema = fixture(ColumnType.Utf8)
+    mut raw = [67]u8 { repeat 0 }
+    identify(mut raw, 3)
+    raw[32] = 1
+    raw[49] = 1
+    raw[57] = 2
+    raw[65] = 'x'
+    raw[66] = 'x'
+    mut block = [42]u8 { repeat 77 }
+    assert_equal(try text_encoded_size(ref schema, raw), 41)
+    assert_equal(try text_encode(ref schema, raw, mut block), 41)
+    assert_equal(block[0..33], raw[0..33])
+    let suffix = [8]u8 { 1, 1, 0, 0, 0, 1, 0, 'x' }
+    assert_equal(block[33..41], suffix)
+    assert_equal(block[41], 77)
+    mut mask = [5]u64 { repeat 55 }
+    assert_equal(try equal_mask(ref schema, block[0..41], "x", mut mask), 2)
+    assert_equal(mask[0], 6)
+    for i in 1..4 { assert_equal(mask[i], 0) }
+    assert_equal(mask[4], 55)
+    mut restored = [68]u8 { repeat 66 }
+    assert_equal(try text_decoded_size(ref schema, block[0..41]), raw.len)
+    assert_equal(try text_decode(ref schema, block[0..41], mut restored), raw.len)
+    assert_equal(restored[0..67], raw)
+    assert_equal(restored[67], 66)
+    schema.columns[0].nullable = false
+    assert(reject(ref schema, block[0..41]))
+    let denied = text_encode(ref schema, raw, mut block) catch 0
+    assert_equal(denied, 0)
+    schema.columns[0].nullable = true
+    block[33] = 2
+    assert(reject(ref schema, block[0..41]))
+}
+
+test "direct wins a tie and legacy blocks allow redundant entries" {
+    let schema = fixture(ColumnType.Bytes)
+    mut raw = [58]u8 { repeat 0 }
+    identify(mut raw, 2)
+    raw[32] = 1
+    raw[49] = 1
+    raw[57] = 255
+    mut block = [41]u8 { repeat 99 }
+    let short = text_encode(ref schema, raw, mut block[0..40]) catch 0
+    assert_equal(short, 0)
+    for byte in block { assert_equal(byte, 99) }
+    assert_equal(try text_encode(ref schema, raw, mut block), 41)
+    assert_equal(block[33], DIRECT)
+    mut restored = [58]u8 { repeat 66 }
+    assert_equal(try text_decode(ref schema, block, mut restored), 58)
+    assert_equal(restored[0..], raw)
+    mut mask = [4]u64 { repeat 0 }
+    assert_equal(try equal_mask(ref schema, block, raw[57..], mut mask), 1)
+    assert_equal(mask[0], 2)
+    block[33] = DICTIONARY
+    block[34] = 1
+    assert(reject(ref schema, block))
+
+    mut redundant = [44]u8 { repeat 0 }
+    identify(mut redundant, 3)
+    redundant[32] = 1
+    redundant[38] = 1
+    redundant[40] = 2
+    redundant[42] = 'x'
+    redundant[43] = 'x'
+    assert(reject(ref schema, redundant))
+    for i in 33..43 { redundant[i] = redundant[i + 1] }
+    assert_equal(try plain_equal_mask(ref schema, redundant[0..43], "x", mut mask), 2)
+    assert_equal(mask[0], 6)
+}
+
+test "UTF-8 scalars cannot cross dictionary entries, bytes stay opaque" {
+    mut schema = fixture(ColumnType.Utf8)
+    mut block = [45]u8 { repeat 0 }
+    identify(mut block, 4)
+    let suffix = [12]u8 { 1, 2, 0, 0, 0, 1, 0, 2, 0, 195, 169, 10 }
+    for i in 0..suffix.len { block[33 + i] = suffix[i] }
+    assert(reject(ref schema, block))
+    schema.columns[0].kind = ColumnType.Bytes
+    mut mask = [4]u64 { repeat 99 }
+    assert_equal(try equal_mask(ref schema, block, block[42..43], mut mask), 2)
+    assert_equal(mask[0], 5)
+    assert_equal(try text_decoded_size(ref schema, block), 77)
+    schema.columns[0].kind = ColumnType.U64
+    assert(reject(ref schema, block))
+}

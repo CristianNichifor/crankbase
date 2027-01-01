@@ -5,8 +5,10 @@ import catalog.{Catalog, MAX_COLUMNS, empty_catalog, ColumnType}
 import catalog_values.{MAX_VALUE_BYTES}
 import density_filter.{select_range}
 import layout.{SEED, mix}
+import typed_text.{text_encode, text_decode, text_encoded_size, text_decoded_size, equal_mask, plain_equal_mask}
 import typed_block.{encode, decode, encoded_size, decoded_size}
 
+const DICT: u64 = 0x3230303050544243 // CBTP0002
 const MAGIC: u64 = 0x3130303050544243 // CBTP0001
 const HEADER: usize = 6 * 8
 const FOOTER: usize = 8
@@ -14,7 +16,7 @@ const FOOTER: usize = 8
 // Include the length prefix, four identity words and null bitmap.
 const FIXED: usize = 8 + 32 + 32
 pub const MAX_RAW_BYTES: usize = MAX_COLUMNS * (FIXED + 257 * 8 + MAX_VALUE_BYTES)
-pub const MAX_PAGE_BYTES: usize = HEADER + MAX_COLUMNS * (FIXED + 257 * 2 + MAX_VALUE_BYTES) + FOOTER
+pub const MAX_PAGE_BYTES: usize = HEADER + MAX_COLUMNS * (FIXED + 1 + 257 * 2 + MAX_VALUE_BYTES) + FOOTER
 
 pub error PageError {
     include binary.Error,
@@ -39,7 +41,7 @@ fn read(data: []u8, offset: usize) -> PageError!u64 {
 }
 
 // The caller supplies a reopened catalog and its exact byte fingerprint.
-// Record both sets of boundaries before publishing any destination bytes.
+// Validate every extent before publishing any destination bytes.
 pub type Range { id: u64, lower: u64, upper: u64 }
 pub type Selection { count: usize, mask: [4]u64 }
 const NO_RANGE: Range = Range { id: 0, lower: 0, upper: 0 }
@@ -62,21 +64,21 @@ fn filter_numeric(block: []u8, rows: usize, nullable: bool, predicate: Range) ->
 }
 
 type Plan {
+    dictionary: bool
     selection: Selection
     rows: u64
-    source_end: [MAX_COLUMNS]usize
-    dest_end: [MAX_COLUMNS]usize
     bytes: usize
 }
 
-fn inspect(schema: ref Catalog, source: []u8, rows: u64, packing: bool, predicate: Range) -> PageError!Plan {
+fn inspect(schema: ref Catalog, source: []u8, rows: u64, packing: bool, dictionary: bool, predicate: Range, text_id: u64, needle: []u8) -> PageError!Plan {
     if schema.table_id == 0 or schema.revision == 0 or schema.column_count == 0 or schema.column_count > MAX_COLUMNS {
         fail PageError.BadSchema
     }
-    mut found = predicate.id == 0
+    mut found = predicate.id == 0 and text_id == 0
     mut plan = Plan {
+        dictionary,
         selection: Selection { count: 0, mask: [4]u64 { repeat 0 } },
-        rows, source_end: [MAX_COLUMNS]usize { repeat 0 }, dest_end: [MAX_COLUMNS]usize { repeat 0 }, bytes: 0,
+        rows, bytes: 0,
     }
     mut at: usize = 0
     for i in 0..schema.column_count {
@@ -93,7 +95,24 @@ fn inspect(schema: ref Catalog, source: []u8, rows: u64, packing: bool, predicat
         if packing and i == 0 { plan.rows = count }
         if count != plan.rows { fail PageError.BadRows }
         mut size: usize = 0
-        if packing {
+        let variable = schema.columns[i].kind != ColumnType.U64
+        if variable and text_id == schema.columns[i].id {
+            mut mask = [4]u64 { repeat 0 }
+            mut matches: usize = 0
+            if dictionary {
+                matches = equal_mask(ref schema, block, needle, mut mask) catch fail PageError.BadBlock
+            } else {
+                matches = plain_equal_mask(ref schema, block, needle, mut mask) catch fail PageError.BadBlock
+            }
+            plan.selection = Selection { count: matches, mask }
+            found = true
+        } else if variable and dictionary {
+            if packing {
+                size = text_encoded_size(ref schema, block) catch fail PageError.BadBlock
+            } else {
+                size = text_decoded_size(ref schema, block) catch fail PageError.BadBlock
+            }
+        } else if packing {
             size = encoded_size(ref schema, block) catch fail PageError.BadBlock
         } else if predicate.id != 0 and schema.columns[i].kind == ColumnType.U64 {
             if try read(block, 0) != schema.table_id or try read(block, 8) != schema.revision { fail PageError.BadHeader }
@@ -107,8 +126,6 @@ fn inspect(schema: ref Catalog, source: []u8, rows: u64, packing: bool, predicat
         }
         // Per-column validation limits size before accumulating across 64 columns.
         plan.bytes += 8 + size
-        plan.dest_end[i] = plan.bytes
-        plan.source_end[i] = end
         at = end
     }
     if at != source.len { fail PageError.BadExtent }
@@ -120,54 +137,75 @@ fn convert(schema: ref Catalog, source: []u8, plan: ref Plan, dest: mut []u8, pa
     mut at: usize = 0
     mut out: usize = 0
     for i in 0..schema.column_count {
-        let block = source[at + 8..plan.source_end[i]]
-        let end = plan.dest_end[i]
-        let size = end - out - 8
+        // The entire source and exact aggregate length passed preflight.
+        let length = try read(source, at)
+        let end = at + 8 + length as usize
+        let block = source[at + 8..end]
         mut used: usize = 0
-        if packing {
-            used = encode(ref schema, block, mut dest[out + 8..end]) catch fail PageError.BadBlock
+        if plan.dictionary and schema.columns[i].kind != ColumnType.U64 {
+            if packing {
+                used = text_encode(ref schema, block, mut dest[out + 8..]) catch fail PageError.BadBlock
+            } else {
+                used = text_decode(ref schema, block, mut dest[out + 8..]) catch fail PageError.BadBlock
+            }
+        } else if packing {
+            used = encode(ref schema, block, mut dest[out + 8..]) catch fail PageError.BadBlock
         } else {
-            used = decode(ref schema, block, mut dest[out + 8..end]) catch fail PageError.BadBlock
+            used = decode(ref schema, block, mut dest[out + 8..]) catch fail PageError.BadBlock
         }
-        if used != size { fail PageError.BadBlock }
-        try binary.write_u64(mut dest, out, size as u64, binary.Endian.Little)
-        at = plan.source_end[i]
-        out = end
+        try binary.write_u64(mut dest, out, used as u64, binary.Endian.Little)
+        at = end
+        out += 8 + used
     }
+    if out != plan.bytes { fail PageError.BadBlock }
 }
 
 pub fn pack(schema: ref Catalog, schema_hash: u64, raw: []u8, dest: mut []u8) -> PageError!usize {
+    return try pack_version(ref schema, schema_hash, raw, mut dest, false)
+}
+
+pub fn pack_version(schema: ref Catalog, schema_hash: u64, raw: []u8, dest: mut []u8, dictionary: bool) -> PageError!usize {
+    mut magic = MAGIC
+    if dictionary { magic = DICT }
     if raw.len > MAX_RAW_BYTES { fail PageError.BadExtent }
-    let plan = try inspect(ref schema, raw, 0, true, NO_RANGE)
+    let plan = try inspect(ref schema, raw, 0, true, dictionary, NO_RANGE, 0, "")
     let end = HEADER + plan.bytes
     if dest.len < end + FOOTER { fail PageError.ShortOutput }
-    let header = [6]u64 { MAGIC, schema.table_id, schema.revision, schema_hash, schema.column_count as u64, plan.rows }
+    let header = [6]u64 { magic, schema.table_id, schema.revision, schema_hash, schema.column_count as u64, plan.rows }
     for i in 0..header.len { try binary.write_u64(mut dest, i * 8, header[i], binary.Endian.Little) }
     try convert(ref schema, raw, ref plan, mut dest[HEADER..end], true)
     let digest = hash_from(SEED, dest[0..end])
     return try binary.write_u64(mut dest, end, digest, binary.Endian.Little)
 }
 
-fn inspect_page(schema: ref Catalog, schema_hash: u64, page: []u8, predicate: Range) -> PageError!Plan {
+fn inspect_page(schema: ref Catalog, schema_hash: u64, page: []u8, predicate: Range, text_id: u64, needle: []u8) -> PageError!Plan {
     if page.len < HEADER + FOOTER or page.len > MAX_PAGE_BYTES { fail PageError.BadExtent }
-    let expected = [5]u64 { MAGIC, schema.table_id, schema.revision, schema_hash, schema.column_count as u64 }
+    let magic = try read(page, 0)
+    if magic != MAGIC and magic != DICT { fail PageError.BadHeader }
+    let expected = [5]u64 { magic, schema.table_id, schema.revision, schema_hash, schema.column_count as u64 }
     for i in 0..expected.len {
         if try read(page, i * 8) != expected[i] { fail PageError.BadHeader }
     }
     let rows = try read(page, 40)
     let end = page.len - FOOTER
     if try read(page, end) != hash_from(SEED, page[0..end]) { fail PageError.BadChecksum }
-    return try inspect(ref schema, page[HEADER..end], rows, false, predicate)
+    return try inspect(ref schema, page[HEADER..end], rows, false, magic == DICT, predicate, text_id, needle)
+}
+
+pub fn match_page(schema: ref Catalog, schema_hash: u64, page: []u8, text_id: u64, needle: []u8) -> PageError!Selection {
+    if text_id == 0 or needle.len > MAX_VALUE_BYTES { fail PageError.BadColumn }
+    let plan = try inspect_page(ref schema, schema_hash, page, NO_RANGE, text_id, needle)
+    return plan.selection
 }
 
 pub fn filter_page(schema: ref Catalog, schema_hash: u64, page: []u8, predicate: Range) -> PageError!Selection {
     if predicate.id == 0 { fail PageError.BadColumn }
-    let plan = try inspect_page(ref schema, schema_hash, page, predicate)
+    let plan = try inspect_page(ref schema, schema_hash, page, predicate, 0, "")
     return plan.selection
 }
 
 pub fn unpack(schema: ref Catalog, schema_hash: u64, page: []u8, dest: mut []u8) -> PageError!usize {
-    let plan = try inspect_page(ref schema, schema_hash, page, NO_RANGE)
+    let plan = try inspect_page(ref schema, schema_hash, page, NO_RANGE, 0, "")
     let body = page[HEADER..page.len - FOOTER]
     if dest.len < plan.bytes { fail PageError.ShortOutput }
     try convert(ref schema, body, ref plan, mut dest[0..plan.bytes], false)

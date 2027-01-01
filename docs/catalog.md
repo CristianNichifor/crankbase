@@ -113,3 +113,24 @@ page reader still reads and checks every block, including unrequested
 columns. The range command allocates the encoded page buffer and a
 fixed-size request. Normal put, get and col retain their original
 buffers. No latency or throughput qualification is implied.
+
+## Optional dictionary pages
+
+Use `dict` in place of `put` to publish CBTP0002. The original put path
+still writes CBTP0001. Numeric blocks keep their encoding. Each variable
+block carries a mode byte after its null bitmap. Mode zero stores direct
+u16 offsets and values. Mode one stores a little-endian u16 entry count,
+count + 1 little-endian u16 offsets, first-occurrence dictionary bytes
+and least-significant-bit-first packed indices for non-null rows. A single
+entry needs no index bits. The dictionary must save bytes including its
+offset table. Ties use direct mode. Dictionaries belong to one page and
+one column, with no external state required to reopen the file.
+
+Send `eq` and a newline, the little-endian u64 column ID and the raw
+needle through EOF. The result uses the same count and mask layout as
+range. NULL and empty strings are distinct. Comparison is byte exact
+and UTF-8 fields require valid text. Both page versions remain readable.
+Dictionary matching checks the entry and scans codes without expanding
+all strings. Validation still covers the full page. These bounds and
+integrity checks do not establish a speedup or a compression ratio on
+other workloads.

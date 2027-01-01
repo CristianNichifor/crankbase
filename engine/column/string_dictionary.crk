@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module string_dictionary
+import "core:binary"
+import catalog_values.{MAX_VALUE_BYTES}
+import layout.{mix, SEED}
+import pax.{PAGE_ROWS}
+
+// Values compare byte-for-byte. The catalog layer handles UTF-8 validation
+// when the column type requires it. Row count and null bitmap are external.
+// Layout: u16 count, count+1 u16 relative offsets, unique bytes, row codes.
+// Integers are little-endian. Codes occupy the minimum width, LSB first.
+pub const MAX_ENCODED_BYTES: usize = 2 + (PAGE_ROWS + 1) * 2 + MAX_VALUE_BYTES + PAGE_ROWS
+
+pub error DictError {
+    include binary.Error,
+    BadRows,
+    BadNulls,
+    BadOffsets,
+    BadDictionary,
+    BadCodes,
+    TooLarge,
+    ShortOutput,
+}
+
+fn check_nulls(rows: usize, nulls: []u8) -> DictError!void {
+    if rows == 0 or rows > PAGE_ROWS { fail DictError.BadRows }
+    if nulls.len != (rows + 7) / 8 { fail DictError.BadNulls }
+    let used = rows % 8
+    if used != 0 and nulls[nulls.len - 1] >> (used as u8) != 0 { fail DictError.BadNulls }
+}
+
+fn is_null(nulls: []u8, row: usize) -> bool {
+    return (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0
+}
+
+fn code_width(count: usize) -> usize {
+    if count <= 1 { return 0 }
+    return (16 - int.leading_zeros((count - 1) as u16)) as usize
+}
+
+// The 512 slots are at most half full. Slots store id + 1 so that zero
+// indicates an unused slot even when all 256 codes are in use.
+type Index {
+    count: usize
+    slots: [512]u16
+    starts: [PAGE_ROWS]u16
+    ends: [PAGE_ROWS]u16
+}
+
+fn empty_index() -> Index {
+    return Index {
+        count: 0, slots: [512]u16 { repeat 0 },
+        starts: [PAGE_ROWS]u16 { repeat 0 }, ends: [PAGE_ROWS]u16 { repeat 0 },
+    }
+}
+
+// Both callers bound the input to 65,535 bytes and at most one lookup per
+// row. Compare exact spans even on hash collisions, including empty spans.
+fn intern(index: mut Index, bytes: []u8, start: usize, end: usize) -> usize {
+    let value = bytes[start..end]
+    mut hash = SEED
+    for byte in value { hash = mix(hash, byte as u64) }
+    mut slot = (hash & 511) as usize
+    while index.slots[slot] != 0 {
+        let id = (index.slots[slot] - 1) as usize
+        if bytes[index.starts[id] as usize..index.ends[id] as usize] == value { return id }
+        slot = (slot + 1) & 511
+    }
+    let id = index.count
+    index.starts[id] = start as u16
+    index.ends[id] = end as u16
+    index.slots[slot] = (id + 1) as u16
+    index.count += 1
+    return id
+}
+
+fn pack_codes(ids: []u8, width: usize, dest: mut []u8) {
+    if width == 0 { return }
+    for i in 0..dest.len { dest[i] = 0 }
+    for row in 0..ids.len {
+        let bit = row * width
+        let shift = bit % 8
+        let word = (ids[row] as u16) << (shift as u16)
+        dest[bit / 8] |= int.truncate(u8, word)
+        if shift + width > 8 { dest[bit / 8 + 1] = (word >> 8) as u8 }
+    }
+}
+
+fn read_code(codes: []u8, width: usize, row: usize) -> usize {
+    if width == 0 { return 0 }
+    let bit = row * width
+    let shift = bit % 8
+    mut word = codes[bit / 8] as u16
+    if shift + width > 8 { word |= (codes[bit / 8 + 1] as u16) << 8 }
+    return ((word >> (shift as u16)) & (((1 as u16) << (width as u16)) - 1)) as usize
+}
+
+pub fn encoded_size(offsets: []u64, data: []u8, nulls: []u8) -> DictError!usize {
+    mut unused = [1]u8 { 0 }
+    return try encode_block(offsets, data, nulls, mut unused, true)
+}
+
+pub fn encode(offsets: []u64, data: []u8, nulls: []u8, dest: mut []u8) -> DictError!usize {
+    return try encode_block(offsets, data, nulls, mut dest, false)
+}
+
+fn encode_block(offsets: []u64, data: []u8, nulls: []u8, dest: mut []u8, measure: bool) -> DictError!usize {
+    if offsets.len < 2 { fail DictError.BadRows }
+    let rows = offsets.len - 1
+    try check_nulls(rows, nulls)
+    if data.len > MAX_VALUE_BYTES { fail DictError.TooLarge }
+    if offsets[0] != 0 or offsets[rows] != data.len as u64 { fail DictError.BadOffsets }
+    mut index = empty_index()
+    mut ids = [PAGE_ROWS]u8 { repeat 0 }
+    mut unique: usize = 0
+    for row in 0..rows {
+        let start = offsets[row]
+        let end = offsets[row + 1]
+        if start > end or end > data.len as u64 { fail DictError.BadOffsets }
+        if is_null(nulls, row) {
+            if start != end { fail DictError.BadNulls }
+            continue
+        }
+        let prior = index.count
+        ids[row] = intern(mut index, data, start as usize, end as usize) as u8
+        if prior != index.count { unique += (end - start) as usize }
+    }
+    let width = code_width(index.count)
+    let header = 4 + 2 * index.count
+    let size = header + unique + (rows * width + 7) / 8
+    if measure { return size }
+    if dest.len < size { fail DictError.ShortOutput }
+    try binary.write_u16(mut dest, 0, index.count as u16, binary.Endian.Little)
+    try binary.write_u16(mut dest, 2, 0, binary.Endian.Little)
+    mut at = header
+    for i in 0..index.count {
+        let value = data[index.starts[i] as usize..index.ends[i] as usize]
+        for byte in value { dest[at] = byte; at += 1 }
+        try binary.write_u16(mut dest, 4 + 2 * i, (at - header) as u16, binary.Endian.Little)
+    }
+    pack_codes(ids[0..rows], width, mut dest[at..size])
+    return size
+}
+
+pub type Scan {
+    header: usize
+    codes_at: usize
+    width: usize
+    expanded: usize
+    hits: usize
+    mask: [4]u64
+}
+
+fn offset(encoded: []u8, id: usize) -> DictError!usize {
+    return (try binary.read_u16(encoded, 2 + id * 2, binary.Endian.Little)) as usize
+}
+
+// Prove the whole stream decodable before touching either destination.
+// During equality scans, match one dictionary entry and filter the packed
+// codes directly. No array of reconstructed values or row IDs is needed.
+pub fn inspect_strings(encoded: []u8, nulls: []u8, rows: usize, needle: []u8, filter: bool) -> DictError!Scan {
+    try check_nulls(rows, nulls)
+    if encoded.len < 4 or encoded.len > MAX_ENCODED_BYTES { fail DictError.BadDictionary }
+    let count = (try binary.read_u16(encoded, 0, binary.Endian.Little)) as usize
+    if count > rows { fail DictError.BadDictionary }
+    let width = code_width(count)
+    let header = 4 + 2 * count
+    let bits = rows * width
+    let length = (bits + 7) / 8
+    if encoded.len < header + length { fail DictError.BadDictionary }
+    let codes_at = encoded.len - length
+    let values = encoded[header..codes_at]
+    let codes = encoded[codes_at..]
+    if try offset(encoded, 0) != 0 or try offset(encoded, count) != values.len { fail DictError.BadOffsets }
+    if bits % 8 != 0 and codes[length - 1] >> ((bits % 8) as u8) != 0 { fail DictError.BadCodes }
+
+    mut index = empty_index()
+    mut target = count
+    mut start: usize = 0
+    for id in 0..count {
+        let end = try offset(encoded, id + 1)
+        if end < start or end > values.len { fail DictError.BadOffsets }
+        if intern(mut index, values, start, end) != id { fail DictError.BadDictionary }
+        if filter and values[start..end] == needle { target = id }
+        start = end
+    }
+
+    mut result = Scan { header, codes_at, width, expanded: 0, hits: 0, mask: [4]u64 { repeat 0 } }
+    mut next: usize = 0
+    for row in 0..rows {
+        let id = read_code(codes, width, row)
+        if is_null(nulls, row) {
+            if id != 0 { fail DictError.BadNulls }
+            continue
+        }
+        if id >= count or id > next { fail DictError.BadCodes }
+        if id == next { next += 1 }
+        result.expanded += (index.ends[id] - index.starts[id]) as usize
+        if result.expanded > MAX_VALUE_BYTES { fail DictError.TooLarge }
+        if id == target {
+            result.hits += 1
+            result.mask[row / 64] |= (1 as u64) << ((row % 64) as u64)
+        }
+    }
+    if next != count { fail DictError.BadDictionary }
+    return result
+}
+
+pub fn decode(encoded: []u8, nulls: []u8, offsets: mut []u64, data: mut []u8) -> DictError!usize {
+    if offsets.len < 2 { fail DictError.BadRows }
+    let rows = offsets.len - 1
+    let view = try inspect_strings(encoded, nulls, rows, "", false)
+    if data.len < view.expanded { fail DictError.ShortOutput }
+    mut at: usize = 0
+    offsets[0] = 0
+    for row in 0..rows {
+        if !is_null(nulls, row) {
+            let id = read_code(encoded[view.codes_at..], view.width, row)
+            let start = try offset(encoded, id)
+            let end = try offset(encoded, id + 1)
+            for byte in encoded[view.header + start..view.header + end] { data[at] = byte; at += 1 }
+        }
+        offsets[row + 1] = at as u64
+    }
+    return at
+}
+
+pub fn equal_mask(encoded: []u8, nulls: []u8, rows: usize, needle: []u8, mask: mut []u64) -> DictError!usize {
+    if mask.len < 4 { fail DictError.ShortOutput }
+    let view = try inspect_strings(encoded, nulls, rows, needle, true)
+    for i in 0..4 { mask[i] = view.mask[i] }
+    return view.hits
+}
+
+test "three-bit codes cross bytes and distinguish null, empty and binary values" {
+    let offsets = [11]u64 { 0, 0, 0, 1, 2, 3, 5, 6, 6, 7, 7 }
+    let bytes = [7]u8 { 'a', 0, 255, 195, 169, 255, 'a' }
+    let nulls = [2]u8 { 129, 0 }
+    let expected = [23]u8 {
+        5, 0, 0, 0, 0, 0, 1, 0, 2, 0, 3, 0, 5, 0,
+        'a', 0, 255, 195, 169, 0x40, 0x34, 0x0e, 0x01,
+    }
+    mut encoded = [24]u8 { repeat 77 }
+    assert_equal(try encode(offsets, bytes, nulls, mut encoded), expected.len)
+    assert(encoded[0..23] == expected[0..])
+    assert_equal(encoded[23], 77)
+    mut starts = [11]u64 { repeat 88 }
+    mut restored = [8]u8 { repeat 88 }
+    assert_equal(try decode(expected, nulls, mut starts, mut restored), bytes.len)
+    assert(restored[0..7] == bytes[0..])
+    assert_equal(restored[7], 88)
+    for i in 0..offsets.len { assert_equal(starts[i], offsets[i]) }
+    mut mask = [5]u64 { repeat 99 }
+    assert_equal(try equal_mask(expected, nulls, 10, "", mut mask), 2)
+    assert_equal(mask[0], 514)
+    assert_equal(try equal_mask(expected, nulls, 10, bytes[2..3], mut mask), 2)
+    assert_equal(mask[0], 80)
+    assert_equal(try equal_mask(expected, nulls, 10, "missing", mut mask), 0)
+    for i in 0..4 { assert_equal(mask[i], 0) }
+    assert_equal(mask[4], 99)
+}
+
+test "all nulls and one distinct empty value consume no code bytes" {
+    let offsets = [4]u64 { repeat 0 }
+    let absent = [1]u8 { 7 }
+    let some = [1]u8 { 2 }
+    mut encoded = [6]u8 { repeat 1 }
+    mut mask = [4]u64 { repeat 1 }
+    assert_equal(try encode(offsets, "", absent, mut encoded), 4)
+    for i in 0..4 { assert_equal(encoded[i], 0) }
+    assert_equal(try equal_mask(encoded[0..4], absent, 3, "", mut mask), 0)
+    assert_equal(try encode(offsets, "", some, mut encoded), 6)
+    assert_equal(encoded[0], 1)
+    assert_equal(try equal_mask(encoded, some, 3, "", mut mask), 2)
+    assert_equal(mask[0], 5)
+}
+
+test "equal hash slots keep distinct values in first-use order" {
+    let offsets = [4]u64 { 0, 2, 4, 6 }
+    let bytes = [6]u8 { 143, 0, 0, 1, 143, 0 }
+    let nulls = [1]u8 { 0 }
+    mut encoded = [13]u8 { repeat 0 }
+    assert_equal(try encode(offsets, bytes, nulls, mut encoded), 13)
+    assert_equal(encoded[0], 2)
+    assert_equal(encoded[12], 2)
+    mut mask = [4]u64 { repeat 0 }
+    assert_equal(try equal_mask(encoded, nulls, 3, bytes[0..2], mut mask), 2)
+    assert_equal(mask[0], 5)
+}
+
+test "all 256 dictionary entries remain addressable including code 255" {
+    let nulls = [32]u8 { repeat 0 }
+    mut offsets = [257]u64 { repeat 0 }
+    mut bytes = [256]u8 { repeat 0 }
+    for i in 0..256 {
+        offsets[i + 1] = (i + 1) as u64
+        bytes[i] = i as u8
+    }
+    mut encoded = [1028]u8 { repeat 0 }
+    assert_equal(try encode(offsets, bytes, nulls, mut encoded), encoded.len)
+    assert_equal(encoded[0], 0)
+    assert_equal(encoded[1], 1)
+    assert_equal(encoded[1027], 255)
+    mut mask = [4]u64 { repeat 7 }
+    assert_equal(try equal_mask(encoded, nulls, 256, bytes[255..], mut mask), 1)
+    for i in 0..3 { assert_equal(mask[i], 0) }
+    assert_equal(mask[3], (1 as u64) << 63)
+    mut restored = [256]u8 { repeat 128 }
+    assert_equal(try decode(encoded, nulls, mut offsets, mut restored), 256)
+    assert(restored[0..] == bytes[0..])
+}
+
+fn rejects(encoded: []u8, nulls: []u8, rows: usize) -> bool {
+    mut offsets = [257]u64 { repeat 77 }
+    mut data = [32]u8 { repeat 88 }
+    mut mask = [4]u64 { repeat 99 }
+    let size = decode(encoded, nulls, mut offsets[0..rows + 1], mut data) catch int.max_value(usize)
+    let hits = equal_mask(encoded, nulls, rows, "a", mut mask) catch int.max_value(usize)
+    for value in offsets { if value != 77 { return false } }
+    for value in data { if value != 88 { return false } }
+    for value in mask { if value != 99 { return false } }
+    return size == int.max_value(usize) and hits == int.max_value(usize)
+}
+
+test "reject unused, duplicate or reordered entries, invalid lengths, null codes and padding" {
+    let valid = [14]u8 { 3, 0, 0, 0, 1, 0, 2, 0, 3, 0, 'a', 'b', 'c', 0x24 }
+    let nulls = [1]u8 { 0 }
+    for code in [4]u8 { 0x04, 0x18, 0x34, 0x64 } {
+        mut bad = valid
+        bad[13] = code
+        assert(rejects(bad, nulls, 3))
+    }
+    mut bad = valid
+    bad[11] = 'a'
+    assert(rejects(bad, nulls, 3))
+    for at in [5]usize { 0, 2, 4, 6, 8 } {
+        bad = valid
+        bad[at] = 255
+        assert(rejects(bad, nulls, 3))
+    }
+    assert(rejects(valid, [1]u8 { 2 }, 3))
+    assert(rejects(valid, [1]u8 { 8 }, 3))
+    assert(rejects(valid[0..13], nulls, 3))
+    assert(rejects(valid[0..3], nulls, 3))
+    assert(rejects(valid, nulls, 0))
+    assert(rejects([4]u8 { repeat 0 }, nulls, 3))
+}
+
+test "reject expansion beyond 65535 bytes without materializing the values" {
+    mut encoded = [262]u8 { repeat 0 }
+    encoded[0] = 1
+    encoded[5] = 1
+    let nulls = [32]u8 { repeat 0 }
+    assert(rejects(encoded, nulls, 256))
+}
+
+test "bad raw extents and short outputs never publish a prefix" {
+    let offsets = [3]u64 { 0, 1, 1 }
+    let nulls = [1]u8 { 2 }
+    mut encoded = [7]u8 { repeat 77 }
+    let short = encode(offsets, "a", nulls, mut encoded[0..6]) catch 0
+    assert_equal(short, 0)
+    let too_far = [3]u64 { 0, int.max_value(u64), 1 }
+    let malformed = encode(too_far, "a", nulls, mut encoded) catch 0
+    assert_equal(malformed, 0)
+    let bad_null = encode(offsets, "a", [1]u8 { 1 }, mut encoded) catch 0
+    assert_equal(bad_null, 0)
+    for byte in encoded { assert_equal(byte, 77) }
+    assert_equal(try encode(offsets, "a", nulls, mut encoded), 7)
+    mut starts = [3]u64 { repeat 88 }
+    mut data = [1]u8 { 99 }
+    let size = decode(encoded, nulls, mut starts, mut data[0..0]) catch int.max_value(usize)
+    assert_equal(size, int.max_value(usize))
+    let hits = equal_mask(encoded, nulls, 2, "a", mut starts) catch int.max_value(usize)
+    assert_equal(hits, int.max_value(usize))
+    for value in starts { assert_equal(value, 88) }
+    assert_equal(data[0], 99)
+}
