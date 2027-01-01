@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module hot_index
+import "base:mem"
+
+// Single-writer latest-version metadata. Links are one-based, so every
+// u64 key is legal. Each cell stores a bucket head and an independent
+// entry. Reusing an entry must leave the bucket head at that address alone.
+type Cell {
+    key: u64
+    version: u64
+    head: u32
+    next: u32
+}
+
+pub type Index {
+    private cells: Buffer(Cell)
+    private count: usize
+    private free: u32
+}
+
+pub error IndexError {
+    include mem.Error,
+    InvalidCapacity,
+    Full,
+    Conflict,
+    InvalidVersion,
+}
+
+pub fn create(space: mut Allocator, capacity: usize) -> IndexError!Index {
+    if capacity == 0 or capacity > int.max_value(u32) as usize { fail IndexError.InvalidCapacity }
+    let blank = Cell { key: 0, version: 0, head: 0, next: 0 }
+    let cells = try buffer.fill(mut space, capacity, blank)
+    return Index { cells: move cells, count: 0, free: 0 }
+}
+
+pub fn size(table: ref Index) -> usize {
+    return table.count
+}
+
+fn bucket(key: u64, capacity: usize) -> usize {
+    let mixed = int.wrapping_mul(key ^ (key >> 32), 0x9e3779b185ebca87 as u64)
+    return ((mixed ^ (mixed >> 32)) % (capacity as u64)) as usize
+}
+
+fn find(table: ref Index, at: usize, key: u64) -> u32 {
+    mut link = table.cells[at].head
+    while link != 0 {
+        let cell = table.cells[(link - 1) as usize]
+        if cell.key == key { return link }
+        link = cell.next
+    }
+    return 0
+}
+
+// Version zero means absent. The caller owns the backing row and decides
+// when a version is durable and when its hot entry may be retired.
+pub fn lookup(table: ref Index, key: u64) -> u64 {
+    let link = find(ref table, bucket(key, table.cells.len), key)
+    if link == 0 { return 0 }
+    return table.cells[(link - 1) as usize].version
+}
+
+pub fn publish(table: mut Index, key: u64, expected: u64, version: u64) -> IndexError!void {
+    if version <= expected { fail IndexError.InvalidVersion }
+    let at = bucket(key, table.cells.len)
+    let link = find(ref table, at, key)
+    if link != 0 {
+        let i = (link - 1) as usize
+        if table.cells[i].version != expected { fail IndexError.Conflict }
+        table.cells[i].version = version
+        return
+    }
+    if expected != 0 { fail IndexError.Conflict }
+    if table.count == table.cells.len { fail IndexError.Full }
+
+    // Consume every recycled entry before advancing the unused frontier.
+    mut i = table.count
+    if table.free != 0 {
+        i = (table.free - 1) as usize
+        table.free = table.cells[i].next
+    }
+    table.cells[i].key = key
+    table.cells[i].version = version
+    table.cells[i].next = table.cells[at].head
+    table.cells[at].head = (i + 1) as u32
+    table.count += 1
+}
+
+pub fn retire(table: mut Index, key: u64, expected: u64) -> IndexError!void {
+    let at = bucket(key, table.cells.len)
+    mut previous: u32 = 0
+    mut link = table.cells[at].head
+    while link != 0 {
+        let i = (link - 1) as usize
+        let cell = table.cells[i]
+        if cell.key == key {
+            if cell.version != expected { fail IndexError.Conflict }
+            if previous == 0 {
+                table.cells[at].head = cell.next
+            } else {
+                table.cells[(previous - 1) as usize].next = cell.next
+            }
+            table.cells[i].next = table.free
+            table.free = link
+            table.count -= 1
+            return
+        }
+        previous = link
+        link = cell.next
+    }
+    fail IndexError.Conflict
+}
+
+fn refuses(table: mut Index, key: u64, expected: u64, version: u64, reason: IndexError) -> bool {
+    publish(mut table, key, expected, version) catch |why| { return why == reason }
+    return false
+}
+
+fn retained(table: mut Index, key: u64, expected: u64) -> bool {
+    retire(mut table, key, expected) catch |why| { return why == IndexError.Conflict }
+    return false
+}
+
+test "a full single slot preserves both version and key on failure" {
+    mut heap = system_allocator()
+    mut table = try create(mut heap, 1)
+    let top = int.max_value(u64)
+    assert(refuses(mut table, top, 0, 0, IndexError.InvalidVersion))
+    assert(refuses(mut table, top, 1, 2, IndexError.Conflict))
+    assert(retained(mut table, top, 0))
+    try publish(mut table, top, 0, 1)
+    assert(refuses(mut table, 0, 0, 1, IndexError.Full))
+    assert(refuses(mut table, top, 0, 2, IndexError.Conflict))
+    assert(refuses(mut table, top, 1, 1, IndexError.InvalidVersion))
+    assert_equal(lookup(ref table, top), 1)
+    try publish(mut table, top, 1, top)
+    assert(retained(mut table, top, 1))
+    assert_equal(lookup(ref table, top), top)
+    try retire(mut table, top, top)
+    try publish(mut table, 0, 0, 1)
+    assert_equal(lookup(ref table, top), 0)
+    assert_equal(lookup(ref table, 0), 1)
+    assert_equal(size(ref table), 1)
+}
+
+test "remove the middle, tail and head of a collision chain" {
+    mut heap = system_allocator()
+    mut table = try create(mut heap, 4)
+    for key in [4]u64 { 0, 5, 8, 13 } {
+        assert_equal(bucket(key, 4), 0)
+        try publish(mut table, key, 0, key + 1)
+    }
+    try retire(mut table, 5, 6)
+    try retire(mut table, 0, 1)
+    try retire(mut table, 13, 14)
+    assert_equal(lookup(ref table, 8), 9)
+    for key in [3]u64 { 16, 21, 24 } { try publish(mut table, key, 0, key + 1) }
+    for key in [4]u64 { 8, 16, 21, 24 } { assert_equal(lookup(ref table, key), key + 1) }
+    assert_equal(size(ref table), 4)
+}
+
+// A direct-address reference map over dense ordinals. Only the index sees
+// the sparse u64 keys. The oracle has no buckets, links or recycled slots.
+fn sparse(ordinal: usize) -> u64 {
+    return (ordinal as u64) * 0x100000003
+}
+
+test "64, 1024 and 4096 hot keys agree with a direct-address reference" {
+    mut heap = system_allocator()
+    for capacity in [3]usize { 64, 1024, 4096 } {
+        mut table = try create(mut heap, capacity)
+        mut model = try buffer.fill(mut heap, capacity * 2, 0 as u64)
+        for i in 0..capacity {
+            let at = (i * 43) % capacity
+            model[at] = (i + 1) as u64
+            try publish(mut table, sparse(at), 0, model[at])
+        }
+        assert(refuses(mut table, sparse(capacity), 0, 1, IndexError.Full))
+        for i in 0..capacity {
+            if i % 2 == 0 {
+                try retire(mut table, sparse(i), model[i])
+                model[i] = 0
+            } else {
+                try publish(mut table, sparse(i), model[i], model[i] + 1)
+                model[i] += 1
+            }
+        }
+        assert_equal(size(ref table), capacity / 2)
+        for i in 0..capacity / 2 {
+            let at = capacity + i
+            model[at] = at as u64
+            try publish(mut table, sparse(at), 0, model[at])
+        }
+        assert(refuses(mut table, sparse(2 * capacity), 0, 1, IndexError.Full))
+        for i in 0..model.len { assert_equal(lookup(ref table, sparse(i)), model[i]) }
+        assert_equal(size(ref table), capacity)
+    }
+}
+
+fn allocation_fails(space: mut Allocator, capacity: usize, reason: IndexError) -> bool {
+    let table = create(mut space, capacity) catch |why| { return why == reason }
+    return false
+}
+
+test "fixed arena refuses oversized tables and does not grow during churn" {
+    mut raw = [256]u8 { repeat 0 }
+    mut space = try arena_from_slice(mut raw)
+    assert(allocation_fails(mut space, 0, IndexError.InvalidCapacity))
+    assert(allocation_fails(mut space, 64, IndexError.OutOfMemory))
+    mut table = try create(mut space, 3)
+    let available = arena_remaining(mut space)
+    for i in 0..96 {
+        let key = i as u64
+        try publish(mut table, key, 0, 1)
+        try publish(mut table, key, 1, 2)
+        assert_equal(lookup(ref table, key), 2)
+        try retire(mut table, key, 2)
+        assert_equal(size(ref table), 0)
+    }
+    assert_equal(arena_remaining(mut space), available)
+}
