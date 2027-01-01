@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module typed_block
+import "core:binary"
+import catalog.{Catalog, Column, ColumnType}
+import catalog_values.{validate_payload, validate}
+import density.{cb_density_encode, cb_density_decode}
+
+pub const HEADER_BYTES: usize = 32
+pub const MAX_ROWS: usize = 256
+
+type Header { field: Column, rows: usize, bitmap_bytes: usize }
+
+pub error BlockError {
+    include binary.Error,
+    InvalidLength = "typed block has an invalid length",
+    InvalidPayload = "typed payload fails schema validation",
+    InvalidDensity = "numeric density block is invalid",
+    UnknownColumn = "typed block references an unknown column",
+    TooLarge = "typed block exceeds the bounded size",
+    ShortOutput = "typed block output buffer is too small",
+    NonCanonical = "numeric block is not canonically encoded",
+}
+
+fn find_column(schema: ref Catalog, id: u64) -> BlockError!Column {
+    for i in 0..schema.column_count {
+        if schema.columns[i].id == id { return schema.columns[i] }
+    }
+    fail BlockError.UnknownColumn
+}
+
+fn read_header(schema: ref Catalog, data: []u8) -> BlockError!Header {
+    if data.len < HEADER_BYTES { fail BlockError.InvalidLength }
+    let table_id = try binary.read_u64(data, 0, binary.Endian.Little)
+    let revision = try binary.read_u64(data, 8, binary.Endian.Little)
+    let column_id = try binary.read_u64(data, 16, binary.Endian.Little)
+    let rows_word = try binary.read_u64(data, 24, binary.Endian.Little)
+    if table_id != schema.table_id or revision != schema.revision { fail BlockError.InvalidPayload }
+    if rows_word == 0 or rows_word > MAX_ROWS as u64 { fail BlockError.InvalidLength }
+    let rows = rows_word as usize
+    let field = try find_column(ref schema, column_id)
+    let bitmap_bytes = (rows + 7) / 8
+    if data.len < HEADER_BYTES + bitmap_bytes { fail BlockError.InvalidLength }
+    return Header { field: field, rows: rows, bitmap_bytes: bitmap_bytes }
+}
+
+fn write_header_and_bitmap(source: []u8, bitmap_bytes: usize, dest: mut []u8) -> usize {
+    let end = HEADER_BYTES + bitmap_bytes
+    for i in 0..end { dest[i] = source[i] }
+    return end
+}
+
+// Measurement and conversion share the same validation before writing.
+pub fn encoded_size(schema: ref Catalog, payload: []u8) -> BlockError!usize {
+    mut unused = [1]u8 { 0 }
+    return try encode_block(ref schema, payload, mut unused, true)
+}
+
+pub fn encode(schema: ref Catalog, payload: []u8, dest: mut []u8) -> BlockError!usize {
+    return try encode_block(ref schema, payload, mut dest, false)
+}
+
+fn encode_block(schema: ref Catalog, payload: []u8, dest: mut []u8, measure: bool) -> BlockError!usize {
+    validate_payload(ref schema, payload) catch fail BlockError.InvalidPayload
+    let header = try read_header(ref schema, payload)
+    let field = header.field
+    let rows = header.rows
+    let bitmap_bytes = header.bitmap_bytes
+    let common = HEADER_BYTES + bitmap_bytes
+    if field.kind == ColumnType.U64 {
+        let values = rows
+        mut block_words = [258]u64 { repeat 0 }
+        mut source_words = [256]u64 { repeat 0 }
+        for i in 0..values {
+            source_words[i] = try binary.read_u64(payload, common + i * 8, binary.Endian.Little)
+        }
+        let used = cb_density_encode(source_words[0..values], mut block_words) catch fail BlockError.InvalidDensity
+        if measure { return common + used * 8 }
+        if common + used * 8 > dest.len { fail BlockError.ShortOutput }
+        let end = write_header_and_bitmap(payload, bitmap_bytes, mut dest)
+        for i in 0..used {
+            let next = try binary.write_u64(mut dest, end + i * 8, block_words[i], binary.Endian.Little)
+        }
+        return end + used * 8
+    }
+
+    let offset_count = rows + 1
+    let offsets_at = common
+    let data_at = offsets_at + offset_count * 8
+    if data_at > payload.len { fail BlockError.InvalidLength }
+    let data_bytes = payload.len - data_at
+    if data_bytes > 65535 { fail BlockError.TooLarge }
+    let needed = common + offset_count * 2 + data_bytes
+    if measure { return needed }
+    if needed > dest.len { fail BlockError.ShortOutput }
+    let end = write_header_and_bitmap(payload, bitmap_bytes, mut dest)
+    mut at = end
+    for i in 0..offset_count {
+        let value = try binary.read_u64(payload, offsets_at + i * 8, binary.Endian.Little)
+        if value > 65535 { fail BlockError.TooLarge }
+        let next = try binary.write_u16(mut dest, at, value as u16, binary.Endian.Little)
+        at = next
+    }
+    for i in 0..data_bytes { dest[at + i] = payload[data_at + i] }
+    return at + data_bytes
+}
+
+pub fn decoded_size(schema: ref Catalog, encoded: []u8) -> BlockError!usize {
+    mut unused = [1]u8 { 0 }
+    return try decode_block(ref schema, encoded, mut unused, true)
+}
+
+pub fn decode(schema: ref Catalog, encoded: []u8, dest: mut []u8) -> BlockError!usize {
+    return try decode_block(ref schema, encoded, mut dest, false)
+}
+
+fn decode_block(schema: ref Catalog, encoded: []u8, dest: mut []u8, measure: bool) -> BlockError!usize {
+    let header = try read_header(ref schema, encoded)
+    let field = header.field
+    let rows = header.rows
+    let bitmap_bytes = header.bitmap_bytes
+    let common = HEADER_BYTES + bitmap_bytes
+    let nulls = encoded[HEADER_BYTES..common]
+    if field.kind == ColumnType.U64 {
+        if (encoded.len - common) % 8 != 0 { fail BlockError.InvalidLength }
+        let block_words_len = (encoded.len - common) / 8
+        if block_words_len < 2 or block_words_len > rows + 2 { fail BlockError.InvalidLength }
+        mut block_words = [258]u64 { repeat 0 }
+        for i in 0..block_words_len {
+            block_words[i] = try binary.read_u64(encoded, common + i * 8, binary.Endian.Little)
+        }
+        mut values = [256]u64 { repeat 0 }
+        cb_density_decode(block_words[0..block_words_len], mut values[0..rows]) catch fail BlockError.InvalidDensity
+        mut canonical = [258]u64 { repeat 0 }
+        let canonical_len = cb_density_encode(values[0..rows], mut canonical) catch fail BlockError.InvalidDensity
+        if canonical_len != block_words_len { fail BlockError.NonCanonical }
+        for i in 0..canonical_len {
+            if canonical[i] != block_words[i] { fail BlockError.NonCanonical }
+        }
+        let needed = common + rows * 8
+        validate(field, rows, nulls, [0]u64 { }, values_to_bytes(values, rows)[0..rows * 8]) catch fail BlockError.InvalidPayload
+        if measure { return needed }
+        if needed > dest.len { fail BlockError.ShortOutput }
+        let end = write_header_and_bitmap(encoded, bitmap_bytes, mut dest)
+        for i in 0..rows {
+            let next = try binary.write_u64(mut dest, end + i * 8, values[i], binary.Endian.Little)
+        }
+        return needed
+    }
+
+    let offset_count = rows + 1
+    let compact_at = common
+    let compact_bytes = offset_count * 2
+    if encoded.len < compact_at + compact_bytes { fail BlockError.InvalidLength }
+    mut offsets = [257]u64 { repeat 0 }
+    for i in 0..offset_count {
+        offsets[i] = try binary.read_u16(encoded, compact_at + i * 2, binary.Endian.Little) as u64
+    }
+    let data_bytes = offsets[rows] as usize
+    if data_bytes > 65535 or encoded.len != compact_at + compact_bytes + data_bytes { fail BlockError.InvalidLength }
+    let data = encoded[compact_at + compact_bytes..]
+    validate(field, rows, nulls, offsets[0..offset_count], data) catch fail BlockError.InvalidPayload
+    let needed = common + offset_count * 8 + data_bytes
+    if measure { return needed }
+    if needed > dest.len { fail BlockError.ShortOutput }
+    let end = write_header_and_bitmap(encoded, bitmap_bytes, mut dest)
+    mut at = end
+    for i in 0..offset_count {
+        let next = try binary.write_u64(mut dest, at, offsets[i], binary.Endian.Little)
+        at = next
+    }
+    for i in 0..data_bytes { dest[at + i] = data[i] }
+    return at + data_bytes
+}
+
+// Return a little-endian byte view for catalog_values.validate without a
+// temporary allocation or mutation of caller memory.
+fn values_to_bytes(values: [256]u64, rows: usize) -> [2048]u8 {
+    mut output = [2048]u8 { repeat 0 }
+    for i in 0..rows {
+        for byte in 0..8 { output[i * 8 + byte] = ((values[i] >> ((byte * 8) as u64)) & 255) as u8 }
+    }
+    return output
+}
+
+fn test_schema(kind: ColumnType, nullable: bool) -> Catalog {
+    mut columns = [64]Column { repeat Column { id: 0, kind: ColumnType.U64, nullable: false, name: [64]u8 { repeat 0 }, name_len: 0 } }
+    columns[0] = Column { id: 41, kind: kind, nullable: nullable, name: [64]u8 { repeat 0 }, name_len: 2 }
+    return Catalog { table_id: 7, revision: 3, table_name: [64]u8 { repeat 0 }, table_name_len: 1, column_count: 1, columns: columns }
+}
+
+fn write_payload_header(payload: mut []u8, rows: usize) -> binary.Error!void {
+    let t = try binary.write_u64(mut payload, 0, 7, binary.Endian.Little)
+    let r = try binary.write_u64(mut payload, 8, 3, binary.Endian.Little)
+    let c = try binary.write_u64(mut payload, 16, 41, binary.Endian.Little)
+    let n = try binary.write_u64(mut payload, 24, rows as u64, binary.Endian.Little)
+    return
+}
+
+test "numeric typed blocks preserve header bitmap and canonically round trip" {
+    let schema = test_schema(ColumnType.U64, true)
+    mut payload = [57]u8 { repeat 0 }
+    try write_payload_header(mut payload, 3)
+    payload[32] = 2
+    let a = try binary.write_u64(mut payload, 33, 5, binary.Endian.Little)
+    let b = try binary.write_u64(mut payload, 41, 0, binary.Endian.Little)
+    let c = try binary.write_u64(mut payload, 49, 5, binary.Endian.Little)
+    mut encoded = [2200]u8 { repeat 0 }
+    let used = try encode(ref schema, payload, mut encoded)
+    assert_equal(try encoded_size(ref schema, payload), used)
+    assert_equal(encoded[0..33], payload[0..33])
+    mut decoded = [100]u8 { repeat 77 }
+    let restored = try decode(ref schema, encoded[0..used], mut decoded)
+    assert_equal(try decoded_size(ref schema, encoded[0..used]), restored)
+    assert_equal(restored, payload.len)
+    assert_equal(decoded[0..restored], payload)
+    assert_equal(decoded[restored], 77)
+}
+
+test "variable blocks compact offsets and retain bytes exactly" {
+    let schema = test_schema(ColumnType.Bytes, true)
+    mut payload = [68]u8 { repeat 0 }
+    try write_payload_header(mut payload, 3)
+    payload[32] = 1
+    let o0 = try binary.write_u64(mut payload, 33, 0, binary.Endian.Little)
+    let o1 = try binary.write_u64(mut payload, 41, 0, binary.Endian.Little)
+    let o2 = try binary.write_u64(mut payload, 49, 2, binary.Endian.Little)
+    let o3 = try binary.write_u64(mut payload, 57, 3, binary.Endian.Little)
+    payload[65] = 0xff
+    payload[66] = 0
+    payload[67] = 9
+    mut encoded = [100]u8 { repeat 55 }
+    let used = try encode(ref schema, payload, mut encoded)
+    assert_equal(used, 44)
+    assert_equal(encoded[0..33], payload[0..33])
+    assert_equal(try binary.read_u16(encoded[33..], 0, binary.Endian.Little), 0)
+    assert_equal(try binary.read_u16(encoded[33..], 2, binary.Endian.Little), 0)
+    assert_equal(try binary.read_u16(encoded[33..], 4, binary.Endian.Little), 2)
+    assert_equal(try binary.read_u16(encoded[33..], 6, binary.Endian.Little), 3)
+    assert_equal(encoded[41..44], payload[65..68])
+    mut decoded = [80]u8 { repeat 66 }
+    let restored = try decode(ref schema, encoded[0..used], mut decoded)
+    assert_equal(restored, payload.len)
+    assert_equal(decoded[0..restored], payload)
+    assert_equal(decoded[restored], 66)
+}
+
+fn rejected_block(schema: ref Catalog, encoded: []u8, expected: BlockError) -> bool {
+    mut dest = [100]u8 { repeat 42 }
+    let before = dest
+    decode(ref schema, encoded, mut dest) catch |why| {
+        if why != expected { return false }
+        return dest == before
+    }
+    return false
+}
+
+test "corruption and noncanonical numeric encodings leave output untouched" {
+    let schema = test_schema(ColumnType.U64, false)
+    mut payload = [57]u8 { repeat 0 }
+    try write_payload_header(mut payload, 3)
+    let a = try binary.write_u64(mut payload, 33, 1, binary.Endian.Little)
+    let b = try binary.write_u64(mut payload, 41, 2, binary.Endian.Little)
+    let c = try binary.write_u64(mut payload, 49, 3, binary.Endian.Little)
+    mut encoded = [2200]u8 { repeat 0 }
+    let used = try encode(ref schema, payload, mut encoded)
+    encoded[used - 1] ^= 1
+    assert(rejected_block(ref schema, encoded[0..used], BlockError.InvalidDensity))
+    assert(rejected_block(ref schema, encoded[0..used - 1], BlockError.InvalidLength))
+}

@@ -203,9 +203,17 @@ jobs:
             "$RUNNER_TEMP/freestanding/module.so" "$RUNNER_TEMP/pack/module.so" -o "$out/stages"
           "$out/stages" > "$out/stages.csv"
           test "$(wc -l < "$out/stages.csv")" -eq 13
-      - name: Column · publish and recover typed catalog revisions and validate nullable values
+      - name: Column · recover catalog revisions and persist adaptive typed pages
         id: catalog
-        run: python3 benchmarks/test_catalog.py ../crank-lang engine/column/catalog_tool.crk
+        run: |
+          python3 benchmarks/test_catalog.py ../crank-lang engine/column/catalog_tool.crk
+          out="$RUNNER_TEMP/typed"
+          for entry in catalog_tool typed_page; do
+            ../crank-lang/crank build "engine/column/$entry.crk" --target native --release --memory-limit 16MiB -o "$out/$entry"
+          done
+          clang -std=gnu11 -O1 "$out/typed_page/module.c" benchmarks/typed_gate.c -Wl,--wrap=renameat -lm -o "$out/typed_page/gate"
+          python3 benchmarks/test_typed_page.py ../crank-lang "$out"
+          python3 benchmarks/test_typed_publication.py ../crank-lang "$out"
       - name: Reopen immutable snapshots and reject corrupt files
         id: snapshots
         run: |

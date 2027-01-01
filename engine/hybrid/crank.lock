@@ -5,11 +5,11 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:1e2893d66b6851915881c7ceade6d96b20312dbc4ae181ce0519085692ab69c9"
+tree = "sha256:95b83d5107152409ebc3ecbe3e3a15b7fecb3797d851fdc1da8beed25afa1beb"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["catalog.crk", "sha256:4f5a2cfa5ee08c40261d0c3048f60c312ff630baf295f4982a7484a3012e9586"],
-  ["catalog_store.crk", "sha256:09b0138b718b48fb59e1f3353365a4b243f3aa14edc327fe80d1259f4ecc5e5e"],
+  ["catalog_store.crk", "sha256:f3319da11c923a0234f1b910013ac25e9393f8738eded03971a282f0d0f11446"],
   ["catalog_tool.crk", "sha256:bd0a85789abc63a662715670370bf4eb3ecf8f54420002cea7121612c1e69201"],
   ["catalog_values.crk", "sha256:336a1a9b3d5319c36dfae9ed03928b948e65d9ec14ccf4bc3c47159d1b4976b0"],
   ["compact_offsets.crk", "sha256:0132e5bbae36825b4c42fa8fe12f95faf55164794d4e0dad0991d251bbfed763"],
@@ -60,6 +60,9 @@ files = [
   ["transpose.crk", "sha256:9f39d93bb4f746fd603e8898b5dbd98305109480e882698fae90cde997561778"],
   ["trials/generator_test.crk", "sha256:d0f954a40a7ad81be1ea66c5979fe4b4c344016f726f41d1de92c78f29c83b1d"],
   ["trials/wide.crk", "sha256:c31e41593d12b74693ba7d2dbd5d37479254464f8962bb9a7a5d2b9572fe9c0f"],
+  ["typed_block.crk", "sha256:60d41010b4c1fc527102fd2b6f742a1989bd66712f0afd706bb62e184e49f0af"],
+  ["typed_codec.crk", "sha256:654bf53e3ca5597c7a82ac9fb1c46af00f85516de6c125f53c6e17c77b0bf84d"],
+  ["typed_page.crk", "sha256:2bc2b6fb7ab09fa5313bd88b30523698ea2b9418594b21149c97f22b8878cb77"],
   ["vector.crk", "sha256:34587c10ee8e345424c43e85685b8f66ba8a0bd0abfae8f47a8be0fa00e0180b"],
   ["zones.crk", "sha256:ac027b380202b6488e54825095fd7c94252ade82003670d6cd8a5dbbe8b68993"],
 ]

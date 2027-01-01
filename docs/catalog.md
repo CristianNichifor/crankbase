@@ -3,10 +3,10 @@
 The [catalog tool](../engine/column/catalog_tool.crk) persists one table
 schema in a dedicated fixture directory. Each invocation opens a fresh
 process and consumes one request on stdin. The schema survives restarts.
-Value blocks are validated and discarded. The normal PAX, Hybrid and SQL
-paths still use the fixed unsigned schema. Online DDL, physical storage
-of typed rows, data migration and recovery of a schema together with its
-rows remain open.
+The values command validates and discards blocks. The separate typed page
+tool stores one immutable page tied to this exact schema. The normal PAX, Hybrid and SQL
+paths still use the fixed unsigned schema. Multi-page tables, online DDL, migration and SQL over typed
+columns remain open.
 
 ## Revision and failure semantics
 
@@ -64,3 +64,35 @@ schema bytes, reopens them through the tool and exercises injected sync
 and rename errors and process death on both sides of rename. The engine
 test summary reports this group separately. Its fault cases are outside
 the trace-based fault total.
+
+## Immutable typed page
+
+The experimental [typed page tool](../engine/column/typed_page.crk)
+runs in the same fixture directory as CATALOG. It accepts one command per
+process, terminated by a newline and followed by the binary request.
+
+* `put` takes one little-endian u64 length followed by a values payload
+  per column, in schema order. All columns have the same 1–256 rows.
+* `get` returns the identical framed stream. `col` plus a little-endian
+  u64 column ID returns that single unframed payload. Both reads check
+  and decode the entire page before writing any output.
+
+PAGE contains CBTP0001, table ID, revision, checksum of the exact CATALOG
+bytes, column count and row count. The numeric fields are little-endian
+u64. Each length-prefixed block retains the 32-byte identity and bitmap.
+Unsigned columns use canonical [adaptive words](codecs.md). UTF-8 and
+binary blocks store 16-bit offsets and the original data. A final u64
+FNV-1a checksum covers the preceding bytes. The independent Python model
+checks the complete encoded page.
+
+Publication takes CATALOG.LOCK, validates the reopened schema, replaces
+PAGE atomically and syncs its directory. Once PAGE exists, conflicting
+puts and schema changes fail. An identical retry checks every byte and
+syncs the directory again. Reads require no lock. After process death,
+confirm that the writer has exited before clearing a stale marker.
+
+The native tests use a 16 MiB tracked heap ceiling. Two bounded buffers
+allow 64 binary columns of up to 65,535 bytes each plus their offsets.
+This fixture has a different memory budget from the generated scan.
+The publication cases inject a rename error and kill the process on
+either side of rename. They do not simulate device power loss.
