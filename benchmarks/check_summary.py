@@ -16,7 +16,7 @@ CHECKS = {
     "hybrid": "Hybrid wide-row log recovery and replay",
     "row_tcp": "Row loopback inserts and retries",
     "tcp_faults": "Row and Hybrid TCP recovery after acknowledgement",
-    "pressure": "Hybrid slow sync, delayed admission and Busy retry",
+    "pressure": "Hybrid slow sync, delayed Busy retries and online 16/32/64 reservation limits",
     "generations": "Online CBJ2 live reads, selective pins, slot reuse and recovery",
     "rotation": "CBJ2 checkpoint ancestry, interrupted rotation and history export",
     "journal_server": "Hybrid CBJ2 TCP durability and restart",

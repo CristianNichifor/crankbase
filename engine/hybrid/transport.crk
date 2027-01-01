@@ -85,7 +85,7 @@ fn discard(comptime T: Type, writer: ref T, door: mut server.Server, client: mut
         client.received += n
         if client.received == HEADER_BYTES {
             client.length = Writer.reply_size(ref writer, client.header)
-            if client.length != LONG { fail server.Error.Lost }
+            if client.length != LONG and client.length != LIVE { fail server.Error.Lost }
         }
         return false
     }
@@ -103,7 +103,7 @@ fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.
     }
     let start = slot * REQUEST
     let end = start + REQUEST
-    if slot == CLIENTS { return try discard(ref writer, mut door, mut client, mut requests[start..end]) }
+    if slot == CLIENTS { return try discard(ref writer, mut door, mut client, mut requests[tail - REQUEST..tail]) }
     let n = try server.read(mut door, event.peer, mut requests[start + client.received..end])
     if n == 0 { fail server.Error.Lost }
     client.received += n
@@ -168,12 +168,27 @@ pub fn run(comptime T: Type, comptime N: usize, writer: mut T, door: mut server.
 // unsubmitted frames may receive Busy. A blocked publication cannot be
 // preempted and its durable acknowledgements must always be delivered.
 pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usize, writer: mut T, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void where T: Writer {
+    if budget_ms > 0 and N <= CLIENTS { fail Failure.Storage }
+    try service(T, N, budget_ms, 0, mut writer, mut door, clock, ref folder)
+}
+
+// A reservation covers one fixed REQUEST-byte frame from its first
+// readable event through publication. A separate scratch frame drains
+// refused requests. No socket buffers are counted against this budget.
+pub fn run_intake(comptime T: Type, comptime limit: usize, writer: mut T, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void where T: Writer {
+    if limit == 0 or limit > CLIENTS or Writer.view_capacity(T) != LIVE { fail Failure.Storage }
+    try service(T, CLIENTS, 10, limit, mut writer, mut door, clock, ref folder)
+}
+
+fn service(comptime T: Type, comptime N: usize, comptime budget_ms: usize, comptime limit: usize, writer: mut T, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> Failure!void where T: Writer {
     mut heap = system_allocator()
-    if server.capacity(door) > N or (budget_ms > 0 and N <= CLIENTS) { fail Failure.Storage }
+    if server.capacity(door) > N { fail Failure.Storage }
     // Standard writers have one permanent buffer per peer. The larger
     // experiment adds one shared discard buffer for all saturated peers.
     mut count = CLIENTS
-    if N > CLIENTS { count += 1 }
+    let pooled = N > CLIENTS or limit > 0
+    if limit > 0 { count = limit }
+    if pooled { count += 1 }
     // Online snapshots use a single tail buffer. Its owner holds it until
     // the last byte is sent, the peer disconnects or its deadline expires.
     let extra = Writer.view_capacity(T)
@@ -186,6 +201,7 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
     let idle = blank(none.peer)
     mut clients = try buffer.fill(mut heap, server.capacity(door), idle)
     mut available = pool()
+    if limit > 0 { available.free = limit }
     mut events = [CLIENTS]server.Event { repeat none }
     let pressure = budget_ms > 0
     let budget = time.from_millis(budget_ms as i64)
@@ -199,6 +215,23 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
         // time between fragments, never time queued before server.wait.
         mut observed = initial
         if pressure { observed = time.now(clock) }
+        // Give back reservations held by stale fragments before admitting
+        // new work. The rest of each refused frame must still be drained.
+        if limit > 0 {
+            for id in 0..clients.len {
+                let slot = clients[id].slot
+                if slot < CLIENTS and observed - arrivals[slot] >= budget {
+                    // Preserve a header split across the expiration. Its
+                    // former slot may be reassigned before the next read.
+                    if clients[id].received < HEADER_BYTES {
+                        for i in 0..clients[id].received {
+                            clients[id].header[i] = requests[slot * REQUEST + i]
+                        }
+                    }
+                    release(mut available, mut clients[id])
+                }
+            }
+        }
         if turn.stopping and !stopping {
             stopping = true
             server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
@@ -215,7 +248,7 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
             let id = server.place(event.peer)
             if stopping and clients[id].received < REQUEST { continue }
             mut slot = id
-            if N > CLIENTS {
+            if pooled {
                 if clients[id].received == 0 {
                     if pressure and observed < resume {
                         // Use the ordinary saturated-frame drain. A fragmented
@@ -231,10 +264,10 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
             let start = slot * REQUEST
             let ready = step(ref writer, mut door, event, mut clients[id], mut requests, slot, tail, clock) catch |why| {
                 if why == server.Error.NotReady {
-                    if N > CLIENTS and clients[id].received == 0 { release(mut available, mut clients[id]) }
+                    if pooled and clients[id].received == 0 { release(mut available, mut clients[id]) }
                     continue
                 }
-                if N > CLIENTS { release(mut available, mut clients[id]) }
+                if pooled { release(mut available, mut clients[id]) }
                 if owner == id { owner = PEERS }
                 server.drop(mut door, event.peer)
                 clients[id] = idle
@@ -242,7 +275,7 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
             }
             if owner == id and clients[id].received == 0 { owner = PEERS }
             if ready {
-                if N > CLIENTS and slot == CLIENTS {
+                if pooled and slot == CLIENTS {
                     busy[at] = true
                     continue
                 }
@@ -253,7 +286,7 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
                 }
                 submitted = true
                 replies[at] = try Writer.submit(mut writer, ref folder, requests[start..start + REQUEST], clients[id].length)
-                if N > CLIENTS { release(mut available, mut clients[id]) }
+                if N > CLIENTS or (limit > 0 and !replies[at].accepted) { release(mut available, mut clients[id]) }
                 if replies[at].accepted { continue }
             } else if !stopping or clients[id].received == REQUEST { continue }
             server.drop(mut door, event.peer)
@@ -263,7 +296,11 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
         // All new automatic rows in the readiness set share one publication.
         // On uncertainty the entire session exits before enabling any reply.
         mut publishing = initial
-        if pressure and submitted { publishing = time.now(clock) }
+        if pressure and submitted {
+            publishing = time.now(clock)
+            // An online turn may also sync inside submit at a cutover.
+            if limit > 0 { publishing = observed }
+        }
         let high = try Writer.publish(mut writer, ref folder)
         if pressure and submitted {
             let finished = time.now(clock)
@@ -271,9 +308,18 @@ pub fn run_budgeted(comptime T: Type, comptime N: usize, comptime budget_ms: usi
         }
         for at in 0..turn.count {
             let id = server.place(events[at].peer)
-            if busy[at] {
+            if limit > 0 and replies[at].accepted { release(mut available, mut clients[id]) }
+            if busy[at] and limit == 0 {
                 clients[id].reply = [LONG]u8 { repeat 0 }
             } else {
+                if busy[at] {
+                    // Neither the capacity response (sequence zero) nor
+                    // a CBL1 count of zero means transient backpressure.
+                    mut code: u64 = 18446744073709551615
+                    if clients[id].length == LIVE { code = (CLIENTS + 1) as u64 }
+                    clients[id].length = LONG
+                    replies[at] = Reply { accepted: true, sequence: code }
+                }
                 if !replies[at].accepted { continue }
                 if clients[id].length == LIVE {
                     if owner == PEERS {

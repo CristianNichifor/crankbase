@@ -303,13 +303,19 @@ jobs:
           out="$RUNNER_TEMP/hybrid"
           ../crank-lang/crank build engine/hybrid/admission.crk --target native --release --memory-limit 8MiB -o "$out/admission"
           python3 benchmarks/test_admission.py ../crank-lang "$out/admission/program"
-      - name: Hybrid · refuse delayed frames and retry after slow sync
+      - name: Hybrid · verify online 16/32/64 intake caps, Busy and slow sync recovery
         id: pressure
         run: |
           out="$RUNNER_TEMP/hybrid"
           ../crank-lang/crank build engine/hybrid/pressure.crk --target native --release --memory-limit 8MiB -o "$out/pressure"
           clang -std=gnu11 -O1 "$out/pressure/module.c" benchmarks/slow_sync.c -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$out/pressure/slow"
           python3 benchmarks/test_backpressure.py ../crank-lang "$out/pressure/slow" "$out/pressure/program"
+          for entry in intake16 intake32 intake64; do
+            ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
+          done
+          clang -std=gnu11 -O1 "$out/intake16/module.c" benchmarks/generation_gate.c \
+            -Wl,--wrap=write -Wl,--wrap=renameat -Wl,--wrap=unlinkat -Wl,--wrap=fsync -Wl,--wrap=send -lm -o "$out/intake16/gate"
+          python3 benchmarks/test_intake.py ../crank-lang "$out"
       - name: Hybrid · verify default CBJ2 TCP recovery and sync failures
         id: journal_server
         run: |
