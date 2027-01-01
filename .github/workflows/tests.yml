@@ -350,13 +350,17 @@ jobs:
           out="$RUNNER_TEMP/hybrid"
           ../crank-lang/crank build engine/hybrid/tenants.crk --target native --release --memory-limit 8MiB -o "$out/tenants"
           python3 benchmarks/test_tenants.py ../crank-lang "$out/tenants/program"
-      - name: Hybrid · check journal prefixes, corruption and interrupted commits
+      - name: Hybrid · verify journal recovery, interrupted commits and sparse delta retries
         id: journal
         run: |
           out="$RUNNER_TEMP/hybrid"
           for entry in journal_trial recover journal64_trial recover64; do
             ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
           done
+          ../crank-lang/crank build engine/hybrid/delta_trial.crk --target native --release --memory-limit 1MiB -o "$out/delta"
+          clang -std=gnu11 -O1 "$out/delta/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/delta/gate"
+          python3 benchmarks/test_delta.py "$out/delta/program" "$out/delta/gate"
           python3 benchmarks/test_journal.py "$out/recover/program"
           python3 benchmarks/test_journal_trial.py "$out/journal_trial/program" "$out/recover/program"
           python3 benchmarks/test_journal64.py "$out/journal64_trial/program" "$out/recover64/program" "$out/recover/program"

@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Isolated sparse update trial. One invocation reads the journal and either
+// appends a single conditional update or exports the reconstructed rows.
+module delta_trial
+import "base:mem"
+import "core:bytes"
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import crc32c.{checksum}
+import xxh64.{digest64}
+import journal.{FRAME, LIMIT}
+import versions.{KEYS}
+
+const WIDTH: usize = 1500
+const PREFIX: usize = 16
+const REQUEST: usize = 16
+const HEADER: usize = PREFIX + REQUEST
+const PAIR: usize = 12
+const SEAL: usize = 8
+const MAX_BYTES: usize = HEADER + PAIR * (WIDTH - 2) + SEAL
+
+error DeltaError {
+    include fs.Error,
+    include io.Error,
+    include path.Error,
+    include mem.Error,
+    InvalidDelta,
+    Conflict,
+}
+
+type Update { key: usize, base: u64, count: usize }
+
+fn fields(request: []u8) -> DeltaError!Update {
+    if request.len < REQUEST or request[0..4] != "CDU1" { fail DeltaError.InvalidDelta }
+    let key = bytes.read_le(u16, request, 4) as usize
+    let count = bytes.read_le(u16, request, 6) as usize
+    let base = bytes.read_le(u64, request, 8)
+    if key >= KEYS or count == 0 or count > WIDTH - 2 or base >= LIMIT as u64 { fail DeltaError.InvalidDelta }
+    return Update { key, base, count }
+}
+
+// Strict ordering makes the full patch bytes a canonical retry identity.
+// Columns zero and one are derived from the key and version.
+fn validate(request: []u8) -> DeltaError!Update {
+    let patch = try fields(request)
+    if request.len != REQUEST + PAIR * patch.count { fail DeltaError.InvalidDelta }
+    mut previous: u32 = 1
+    for i in 0..patch.count {
+        let column = bytes.read_le(u32, request, REQUEST + i * PAIR)
+        if column <= previous or column >= WIDTH as u32 { fail DeltaError.InvalidDelta }
+        previous = column
+    }
+    return patch
+}
+
+fn encode(frame: mut []u8, sequence: u64) -> DeltaError!void {
+    if frame.len < HEADER + SEAL or sequence == 0 or sequence > LIMIT as u64 { fail DeltaError.InvalidDelta }
+    let end = frame.len - SEAL
+    let patch = try validate(frame[PREFIX..end])
+    if patch.base >= sequence { fail DeltaError.Conflict }
+    bytes.write_le(u32, mut frame, 0, 0x31444243)
+    bytes.write_le(u64, mut frame, 8, sequence)
+    let crc = checksum(frame[8..HEADER])
+    bytes.write_le(u32, mut frame, 4, crc)
+    let digest = digest64(frame[0..end])
+    bytes.write_le(u64, mut frame, end, digest)
+}
+
+fn length(header: []u8, expected: u64) -> DeltaError!usize {
+    if header.len != HEADER or header[0..4] != "CBD1" { fail DeltaError.InvalidDelta }
+    if bytes.read_le(u32, header, 4) != checksum(header[8..]) { fail DeltaError.InvalidDelta }
+    if bytes.read_le(u64, header, 8) != expected or expected > LIMIT as u64 { fail DeltaError.InvalidDelta }
+    let patch = try fields(header[PREFIX..])
+    return HEADER + PAIR * patch.count + SEAL
+}
+
+// The replay buffer is initially zero. Mutate a row only after checking
+// the entire record, including the last pair and the exact base version.
+fn apply(frame: []u8, latest: mut []u8) -> DeltaError!void {
+    let end = frame.len - SEAL
+    if bytes.read_le(u64, frame, end) != digest64(frame[0..end]) { fail DeltaError.InvalidDelta }
+    let patch = try validate(frame[PREFIX..end])
+    let start = patch.key * FRAME
+    try apply_row(frame, patch, mut latest[start..start + FRAME])
+}
+
+fn apply_row(frame: []u8, patch: Update, row: mut []u8) -> DeltaError!void {
+    if bytes.read_le(u64, row, 28) != patch.base { fail DeltaError.Conflict }
+    bytes.write_le(u32, mut row, 0, 0x31554243)
+    bytes.write_le(u16, mut row, 4, WIDTH as u16)
+    bytes.write_le(u32, mut row, 8, 1)
+    bytes.write_le(u64, mut row, 12, bytes.read_le(u64, frame, 8))
+    bytes.write_le(u64, mut row, 20, patch.key as u64)
+    bytes.write_le(u64, mut row, 28, patch.base + 1)
+    for i in 0..patch.count {
+        let at = HEADER + i * PAIR
+        let column = bytes.read_le(u32, frame, at) as usize
+        bytes.write_le(u64, mut row, 20 + column * 8, bytes.read_le(u64, frame, at + 4))
+    }
+}
+
+type History { high: u64, matched: u64, size: u64, trailing: usize }
+
+fn replay(folder: ref host.DirectoryAccess, name: ref path.Path, request: []u8, latest: mut []u8, scratch: mut []u8) -> DeltaError!History {
+    mut state = History { high: 0, matched: 0, size: 0, trailing: 0 }
+    mut file = dir.open_read(ref folder, ref name) catch |why| {
+        if why == fs.Error.NotFound { return state }
+        fail why
+    }
+    defer fs.discard(move file)
+    state.size = try fs.size(ref file)
+    mut remaining = state.size
+    while remaining > 0 {
+        if state.high == LIMIT as u64 { fail DeltaError.InvalidDelta }
+        if remaining < HEADER as u64 {
+            state.trailing = remaining as usize
+            try fs.read_exact(mut file, mut scratch[0..state.trailing])
+            break
+        }
+        try fs.read_exact(mut file, mut scratch[0..HEADER])
+        let size = try length(scratch[0..HEADER], state.high + 1)
+        if remaining < size as u64 {
+            state.trailing = remaining as usize
+            try fs.read_exact(mut file, mut scratch[HEADER..state.trailing])
+            break
+        }
+        try fs.read_exact(mut file, mut scratch[HEADER..size])
+        try apply(scratch[0..size], mut latest)
+        state.high += 1
+        if scratch[PREFIX..size - SEAL] == request { state.matched = state.high }
+        remaining -= size as u64
+    }
+    return state
+}
+
+fn write_suffix(file: mut host.FileAccess, expected: u64, suffix: []u8) -> DeltaError!void {
+    if try fs.size(ref file) != expected { fail DeltaError.InvalidDelta }
+    if suffix.len > 0 { try fs.write(mut file, suffix) }
+    try fs.sync(mut file)
+}
+
+// A previous process may have failed after writing a whole frame and before
+// its barrier. Re-sync before returning that version, even on an exact retry.
+fn persist(folder: ref host.DirectoryAccess, name: ref path.Path, expected: u64, suffix: []u8) -> DeltaError!void {
+    mut file = try dir.append(ref folder, ref name)
+    let result = write_suffix(mut file, expected, suffix)
+    let closed = fs.close(move file)
+    try result
+    try closed
+    try dir.sync(ref folder)
+}
+
+fn receive(input: ref host.Stream, frame: mut []u8) -> DeltaError!usize {
+    // Leave one spare byte after the largest request to detect excess data.
+    mut end = PREFIX
+    while end <= MAX_BYTES - SEAL {
+        let n = try io.read(ref input, mut frame[end..MAX_BYTES - SEAL + 1])
+        if n == 0 { return end }
+        end += n
+    }
+    fail DeltaError.InvalidDelta
+}
+
+fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream) -> DeltaError!void {
+    mut heap = system_allocator()
+    mut frame = try buffer.fill(mut heap, MAX_BYTES, 0 as u8)
+    let end = try receive(ref input, mut frame)
+    // Reject malformed requests before taking the lock or scanning history.
+    mut patch = Update { key: 0, base: 0, count: 0 }
+    if end > PREFIX { patch = try validate(frame[PREFIX..end]) }
+    let name = try path.parse(mut heap, "DELTA.WAL")
+    let marker = try path.parse(mut heap, "DELTA.WRITER")
+    try file_lock.acquire(ref folder, ref marker)
+    defer file_lock.discard(ref folder, ref marker)
+    mut latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    mut scratch = try buffer.fill(mut heap, MAX_BYTES, 0 as u8)
+    let state = try replay(ref folder, ref name, frame[PREFIX..end], mut latest, mut scratch)
+    if patch.count == 0 {
+        if state.trailing != 0 { fail DeltaError.InvalidDelta }
+        if state.size > 0 { try persist(ref folder, ref name, state.size, "") }
+        for key in 0..KEYS {
+            let at = key * FRAME
+            if bytes.read_le(u64, latest, at + 28) != 0 { try io.write_stream(ref output, latest[at..at + FRAME]) }
+        }
+        return
+    }
+    let version = bytes.read_le(u64, latest, patch.key * FRAME + 28)
+    mut reply = [16]u8 { repeat 0 }
+    if patch.base == version {
+        if state.high >= LIMIT as u64 { fail DeltaError.Conflict }
+        let size = end + SEAL
+        try encode(mut frame[0..size], state.high + 1)
+        // Never truncate. Only extend an incomplete last frame when every
+        // surviving byte is also a prefix of this exact next encoding.
+        if state.trailing >= size or scratch[0..state.trailing] != frame[0..state.trailing] { fail DeltaError.Conflict }
+        try persist(ref folder, ref name, state.size, frame[state.trailing..size])
+        bytes.write_le(u64, mut reply, 0, state.high + 1)
+        bytes.write_le(u64, mut reply, 8, state.high + 1)
+    } else {
+        if state.trailing != 0 or patch.base + 1 != version or state.matched == 0 { fail DeltaError.Conflict }
+        try persist(ref folder, ref name, state.size, "")
+        bytes.write_le(u64, mut reply, 0, state.matched)
+        bytes.write_le(u64, mut reply, 8, state.high)
+    }
+    try io.write_stream(ref output, reply)
+}
+
+fn main(system: host.Host) -> i32 {
+    run(ref system.files, ref system.stdin, ref system.stdout) catch { return 1 }
+    return 0
+}
+
+test "single changed column has a 52 byte independent fixture" {
+    mut frame = [52]u8 { repeat 0 }
+    bytes.write_le(u32, mut frame, 16, 0x31554443)
+    bytes.write_le(u16, mut frame, 20, 63)
+    bytes.write_le(u16, mut frame, 22, 1)
+    bytes.write_le(u32, mut frame, 32, 1499)
+    bytes.write_le(u64, mut frame, 36, int.max_value(u64))
+    try encode(mut frame, 1)
+    assert_equal(try length(frame[0..HEADER], 1), frame.len)
+    assert_equal(bytes.read_le(u32, frame, 4), 0xaa956b3d)
+    assert_equal(bytes.read_le(u64, frame, 44), 0x68a855542270c160)
+}
+
+test "reconstruct a row while preserving untouched columns" {
+    mut heap = system_allocator()
+    mut row = try buffer.fill(mut heap, FRAME, 0 as u8)
+    mut frame = [52]u8 { repeat 0 }
+    bytes.write_le(u32, mut frame, 16, 0x31554443)
+    bytes.write_le(u16, mut frame, 22, 1)
+    for i in 0..2 {
+        bytes.write_le(u64, mut frame, 24, i as u64)
+        bytes.write_le(u32, mut frame, 32, 2 + i as u32)
+        bytes.write_le(u64, mut frame, 36, 90 + i as u64)
+        try encode(mut frame, 1 + i as u64)
+        try apply(frame, mut row)
+    }
+    assert_equal(bytes.read_le(u64, row, 12), 2)
+    assert_equal(bytes.read_le(u64, row, 28), 2)
+    assert_equal(bytes.read_le(u64, row, 36), 90)
+    assert_equal(bytes.read_le(u64, row, 44), 91)
+    assert_equal(bytes.read_le(u64, row, 52), 0)
+}
