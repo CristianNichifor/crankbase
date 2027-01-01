@@ -203,6 +203,9 @@ jobs:
             "$RUNNER_TEMP/freestanding/module.so" "$RUNNER_TEMP/pack/module.so" -o "$out/stages"
           "$out/stages" > "$out/stages.csv"
           test "$(wc -l < "$out/stages.csv")" -eq 13
+      - name: Column · publish and recover typed catalog revisions and validate nullable values
+        id: catalog
+        run: python3 benchmarks/test_catalog.py ../crank-lang engine/column/catalog_tool.crk
       - name: Reopen immutable snapshots and reject corrupt files
         id: snapshots
         run: |

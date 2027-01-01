@@ -41,6 +41,10 @@ beyond generation 128. Keep the online writer and sync policies opt-in.
 | [Hybrid current SQL](hybrid-sql.md#current-state-queries) | SELECT against the online writer after publication | Trusted CQL1 fixture, four visible keys, separate from pgwire |
 | [Row transactions](row.md) | Bounded local atomic mutation batches, conflicts and pinned reads | Separate from SQL and Hybrid writes |
 
+The [typed catalog](catalog.md) persists additive schema revisions and
+validates nullable blocks against a reopened revision. Physical storage
+of typed rows and integration with SQL remain open.
+
 The [sparse directory](sparse.md), [adaptive blocks](codecs.md) and
 [sparse delta journal](hybrid.md#sparse-update-trial) are isolated
 experiments. They do not change the default 1,500-column storage path.

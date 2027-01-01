@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module catalog_store
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+import catalog.{Catalog, CatalogError, MAX_CATALOG_BYTES, decode, empty_catalog}
+
+pub error StoreError {
+    include fs.Error,
+    include path.Error,
+    include CatalogError,
+    RevisionConflict = "catalog must be an exact retry or append new columns",
+}
+
+// Read from one descriptor so a concurrent replace cannot mix revisions.
+// Only a missing directory entry can authorize the first publication.
+pub fn read(folder: ref host.DirectoryAccess, bytes: mut []u8, schema: mut Catalog) -> StoreError!usize {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "CATALOG")
+    mut file = dir.open_read(ref folder, ref name) catch |why| {
+        if why == fs.Error.NotFound { return 0 }
+        fail why
+    }
+    defer fs.discard(move file)
+    let size = try fs.size(ref file)
+    if size == 0 or size > bytes.len as u64 { fail StoreError.InvalidLength }
+    let used = size as usize
+    try fs.read_exact(mut file, mut bytes[0..used])
+    try decode(bytes[0..used], mut schema)
+    return used
+}
+
+fn extends_schema(old: ref Catalog, next: ref Catalog) -> bool {
+    if old.revision == int.max_value(u64) or next.revision != old.revision + 1 { return false }
+    if old.table_id != next.table_id or old.table_name[0..old.table_name_len] != next.table_name[0..next.table_name_len] { return false }
+    if next.column_count <= old.column_count { return false }
+    for i in 0..old.column_count {
+        let a = old.columns[i]
+        let b = next.columns[i]
+        if a.id != b.id or a.kind != b.kind or a.nullable != b.nullable { return false }
+        if a.name[0..a.name_len] != b.name[0..b.name_len] { return false }
+    }
+    return true
+}
+
+pub fn publish(folder: ref host.DirectoryAccess, bytes: []u8, initial: bool) -> StoreError!void {
+    mut proposed = empty_catalog()
+    try decode(bytes, mut proposed)
+    if initial != (proposed.revision == 1) { fail StoreError.RevisionConflict }
+    mut heap = system_allocator()
+    let marker = try path.parse(mut heap, "CATALOG.LOCK")
+    try file_lock.acquire(ref folder, ref marker)
+    defer file_lock.discard(ref folder, ref marker)
+    mut current = empty_catalog()
+    mut stored = [MAX_CATALOG_BYTES]u8 { repeat 0 }
+    let used = try read(ref folder, mut stored, mut current)
+    if used == 0 {
+        if !initial { fail StoreError.RevisionConflict }
+    } else {
+        if stored[0..used] == bytes {
+            // A prior attempt may have renamed but failed its directory sync.
+            try dir.sync(ref folder)
+            return
+        }
+        if initial or !extends_schema(ref current, ref proposed) { fail StoreError.RevisionConflict }
+    }
+    let name = try path.parse(mut heap, "CATALOG")
+    try dir.sync(ref folder)
+    try dir.replace_file(ref folder, ref name, bytes)
+    try dir.sync(ref folder)
+}
