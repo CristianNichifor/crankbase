@@ -57,7 +57,7 @@ class WarmProtocolTests(unittest.TestCase):
         keys = [*range(100), 5, 6, 5]
         data = row_bytes(keys)
         index, state = expected_index(data)
-        requests = [5, 6, 5, 7, 5, (1 << 64) - 1]
+        requests = [5, 6, 5, 7, 5, (1 << 64) - 1] + [42] * 2000
         request = b"Q" + b"".join(realistic_skew.struct.pack("<Q", key) for key in requests)
         with TemporaryDirectory(prefix="cb-warm-protocol-") as directory:
             root = realistic_skew.Path(directory)
@@ -69,7 +69,7 @@ class WarmProtocolTests(unittest.TestCase):
             self.assertEqual(cold.returncode, 0, cold.stderr[:240])
             warm, _, _, _ = realistic_skew._warm_query(binary, root, request, cold.stdout)
             self.assertEqual(warm, cold.stdout)
-            self.assertEqual(realistic_skew._verify_hits(warm, requests, state), 2)
+            self.assertEqual(realistic_skew._verify_hits(warm, requests, state), 2001)
 
 
 if __name__ == "__main__":
@@ -79,4 +79,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve()
-    unittest.main(argv=[__file__])
+    from unit_report import native_main
+    native_main(argv=[__file__, "WarmProtocolTests"])
