@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Compact variant: numeric blocks carry the density wire representation;
+// sparse blocks keep the same u16-offset shape as realistic.crk.
+import "core:host"
+import catalog_values.{MAX_VALUE_BYTES}
+import realistic.{ProfileError, write_packed_profile}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut data = buffer.fill(mut heap, MAX_VALUE_BYTES, 0 as u8) catch { return 1 }
+    write_packed_profile(ref system.stdout, mut data) catch { return 1 }
+    return 0
+}

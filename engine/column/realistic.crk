@@ -7,6 +7,7 @@ import "core:io"
 import "core:random"
 import catalog.{Column, ColumnType}
 import catalog_values.{MAX_VALUE_BYTES, validate}
+import compact_offsets.{decode, encode}
 import density.{cb_density_encode, cb_density_decode}
 import pax.{COLUMNS, PAGE_ROWS}
 
@@ -14,7 +15,7 @@ const PAGES: usize = 4
 const SEED: u64 = 0x4352414e4b424153
 const NULL_BYTES: usize = PAGE_ROWS / 8
 const RAW_BYTES: usize = PAGE_ROWS * 8
-const OFFSET_BYTES: usize = (PAGE_ROWS + 1) * 8
+const OFFSET_BYTES: usize = (PAGE_ROWS + 1) * 2
 const ZIPF_TOTAL: usize = 2283
 
 pub error ProfileError {
@@ -67,7 +68,7 @@ fn numeric_value(rng: mut random.Random, column: usize, row: usize) -> u64 {
     return f64_to_bits(value)
 }
 
-fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize) -> ProfileError!void {
+fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize, packed: bool) -> ProfileError!void {
     mut values = [PAGE_ROWS]u64 { repeat 0 }
     let base_row = page * PAGE_ROWS
     for row in 0..PAGE_ROWS { values[row] = numeric_value(mut rng, column, base_row + row) }
@@ -90,8 +91,17 @@ fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, c
     let no_offsets = [0]u64 { }
     validate(field(column, ColumnType.U64, false), PAGE_ROWS, nulls, no_offsets, raw) catch fail ProfileError.InvalidProfile
     try io.write_stream(ref output, nulls)
-    try io.write_stream(ref output, raw)
-    try io.write_stream(ref output, size)
+    if packed {
+        try io.write_stream(ref output, size)
+        mut encoded_bytes = [(PAGE_ROWS + 2) * 8]u8 { repeat 0 }
+        for i in 0..words {
+            let _written = try binary.write_u64(mut encoded_bytes, i * 8, encoded[i], binary.Endian.Little)
+        }
+        try io.write_stream(ref output, encoded_bytes[0..words * 8])
+    } else {
+        try io.write_stream(ref output, raw)
+        try io.write_stream(ref output, size)
+    }
 }
 
 fn append_category(data: mut []u8, used: mut usize, category: usize) -> ProfileError!void {
@@ -129,29 +139,39 @@ fn write_sparse(output: ref host.Stream, rng: mut random.Random, column: usize, 
         }
         offsets[row + 1] = used as u64
     }
-    let descriptor = field(column, ColumnType.Utf8, true)
-    validate(descriptor, PAGE_ROWS, nulls, offsets, data[0..used]) catch fail ProfileError.InvalidProfile
-
     mut raw_offsets = [OFFSET_BYTES]u8 { repeat 0 }
+    let encoded = encode(offsets, mut raw_offsets) catch fail ProfileError.InvalidProfile
+    mut decoded = [PAGE_ROWS + 1]u64 { repeat 0 }
+    decode(raw_offsets[0..encoded], mut decoded) catch fail ProfileError.InvalidProfile
     for i in 0..PAGE_ROWS + 1 {
-        let _written = try binary.write_u64(mut raw_offsets, i * 8, offsets[i], binary.Endian.Little)
+        if decoded[i] != offsets[i] { fail ProfileError.InvalidProfile }
     }
+    let descriptor = field(column, ColumnType.Utf8, true)
+    validate(descriptor, PAGE_ROWS, nulls, decoded, data[0..used]) catch fail ProfileError.InvalidProfile
     try io.write_stream(ref output, nulls)
     try io.write_stream(ref output, raw_offsets)
     try io.write_stream(ref output, data[0..used])
 }
 
-pub fn write_profile(output: ref host.Stream, data: mut []u8) -> ProfileError!void {
+fn write_profile_mode(output: ref host.Stream, data: mut []u8, packed: bool) -> ProfileError!void {
     mut rng = random.from_seed(SEED)
     for page in 0..PAGES {
         for column in 0..COLUMNS {
             if column < 900 {
-                try write_numeric(ref output, mut rng, page, column)
+                try write_numeric(ref output, mut rng, page, column, packed)
             } else {
                 try write_sparse(ref output, mut rng, column, mut data)
             }
         }
     }
+}
+
+pub fn write_profile(output: ref host.Stream, data: mut []u8) -> ProfileError!void {
+    return try write_profile_mode(ref output, mut data, false)
+}
+
+pub fn write_packed_profile(output: ref host.Stream, data: mut []u8) -> ProfileError!void {
+    return try write_profile_mode(ref output, mut data, true)
 }
 
 fn main(system: host.Host) -> i32 {

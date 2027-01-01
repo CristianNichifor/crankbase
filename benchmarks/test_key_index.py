@@ -106,6 +106,18 @@ class KeyIndex(unittest.TestCase):
         self.invoke(payload, result)
         self.invoke(payload, result)
 
+    def test_readiness_requires_validated_source(self):
+        data = row_bytes([42, 42])
+        self.root.joinpath(ROWS).write_bytes(data)
+        self.build()
+        query, reply, _ = self.query([42, 42, 0], expected_index(data)[1])
+        self.invoke(b"W" + query[1:], b"R" + reply)
+        truncated = subprocess.run([str(binary)], cwd=self.root, input=b"Wx",
+                                   capture_output=True, timeout=60)
+        self.assertEqual((truncated.returncode, truncated.stdout), (1, b"R"))
+        self.root.joinpath(ROWS).write_bytes(data[:-1])
+        self.invoke(b"W")
+
     def test_fifo_eviction_and_reopen(self):
         keys = list(range(1, 130))
         data = row_bytes(keys)

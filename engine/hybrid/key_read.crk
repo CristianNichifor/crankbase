@@ -62,7 +62,7 @@ fn verify(source: mut host.FileAccess, rows: usize, encoded: []u8, frame: mut []
     return index
 }
 
-pub fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream) -> ReadError!void {
+pub fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream, warm: bool) -> ReadError!void {
     mut heap = system_allocator()
     let source_name = try path.parse(mut heap, "ROWS")
     let target = try path.parse(mut heap, "PRIMARY")
@@ -78,6 +78,10 @@ pub fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref
     try fs.read_exact(mut file, mut encoded)
     mut frame = try buffer.fill(mut heap, FRAME, 0 as u8)
     let index = try verify(mut source, length as usize / FRAME, encoded, mut frame)
+    if warm {
+        let ready = [1]u8 { 'R' }
+        try io.write_stream(ref output, ready)
+    }
     // An immutable snapshot makes a one-based slot a stable cache token.
     mut hot = try create(mut heap, CACHE)
     mut queue = [CACHE]u64 { repeat 0 }

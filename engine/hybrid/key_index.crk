@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 // Offline primary-index fixture. B builds from immutable ROWS. Q opens one
-// checked snapshot and consumes little-endian u64 lookups until EOF.
+// checked snapshot and consumes little-endian u64 lookups until EOF. W does
+// the same validation, emits R readiness, then consumes the same query stream.
 import "core:host"
 import "core:io"
 import key_build.{build}
@@ -16,7 +17,13 @@ fn main(system: host.Host) -> i32 {
         build(ref system.files) catch { return 1 }
         return 0
     }
-    if command[0] != 'Q' { return 1 }
-    run(ref system.files, ref system.stdin, ref system.stdout) catch { return 1 }
-    return 0
+    if command[0] == 'Q' {
+        run(ref system.files, ref system.stdin, ref system.stdout, false) catch { return 1 }
+        return 0
+    }
+    if command[0] == 'W' {
+        run(ref system.files, ref system.stdin, ref system.stdout, true) catch { return 1 }
+        return 0
+    }
+    return 1
 }

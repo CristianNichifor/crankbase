@@ -6,6 +6,8 @@ import hashlib
 from functools import lru_cache
 from pathlib import Path
 import random
+import os
+import selectors
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
@@ -111,6 +113,98 @@ def expected() -> dict:
     return result
 
 
+def _read_exact(process, size, timeout, request=None):
+    """Read a bounded amount from native stdout without an unbounded pipe wait."""
+    result = bytearray()
+    deadline = perf_counter_ns() + timeout * 1_000_000_000
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        if request is not None:
+            # Pipes can be smaller than either batch. Drain replies concurrently.
+            selector.register(process.stdin, selectors.EVENT_WRITE)
+        while len(result) < size:
+            remaining = (deadline - perf_counter_ns()) / 1_000_000_000
+            events = selector.select(max(0, remaining))
+            if remaining <= 0 or not events:
+                raise TimeoutError("native key_index exchange timed out")
+            for key, _ in events:
+                if key.fileobj is process.stdin:
+                    sent = os.write(key.fd, request[:4096])
+                    request = request[sent:]
+                    if not request:
+                        selector.unregister(process.stdin)
+                        process.stdin.close()
+                else:
+                    chunk = os.read(key.fd, size - len(result))
+                    if not chunk:
+                        raise ValueError("native key_index closed stdout before the expected response")
+                    result.extend(chunk)
+        if request:
+            raise ValueError("native key_index replied before consuming the batch")
+    return bytes(result)
+
+
+def _warm_query(binary, root, request, answer):
+    """Return verified readiness, warm answer and exit timings for one W process."""
+    started = perf_counter_ns()
+    process = subprocess.Popen([binary], cwd=root, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    try:
+        process.stdin.write(b"W")
+        process.stdin.flush()
+        ready = _read_exact(process, 1, 60)
+        ready_at = perf_counter_ns()
+        open_ns = ready_at - started
+        if ready != b"R":
+            raise ValueError("native key_index returned an invalid warm readiness byte")
+
+        actual = _read_exact(process, len(answer), 60, request[1:])
+        answer_at = perf_counter_ns()
+        warm_lookup_ns = answer_at - ready_at
+
+        return_code = process.wait(timeout=60)
+        exit_ns = perf_counter_ns() - answer_at
+        trailing = process.stdout.read()
+        stderr = process.stderr.read()
+        if return_code != 0:
+            raise ValueError(f"native warm query failed: {stderr[:240]!r}")
+        if trailing:
+            raise ValueError("native key_index emitted extra bytes after its warm answer")
+        if actual != answer:
+            raise ValueError("native key_index warm lookup response differs from model")
+        return actual, open_ns, warm_lookup_ns, exit_ns
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
+    finally:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+
+
+def _verify_hits(actual, lookups, state):
+    """Check every returned value and FIFO hit bit against an independent replay."""
+    cache = OrderedDict()
+    hits = 0
+    for i, key in enumerate(lookups):
+        version, ordinal, digest, hit = struct.unpack_from("<4Q", actual, i * 32)
+        found = state.get(key)
+        if found is None:
+            expected = (0, 0, 0, 0)
+        else:
+            expected = (*found, int(key in cache))
+            hits += expected[3]
+            if key not in cache:
+                cache[key] = None
+                if len(cache) > 64:
+                    cache.popitem(last=False)
+        if (version, ordinal, digest, hit) != expected:
+            raise ValueError(f"native key_index result or FIFO hit differs at lookup {i}")
+    return hits
+
+
 def collect(binary: Path) -> tuple[dict, list]:
     """Time native processes only. Check every index byte and answer outside timing."""
     binary = Path(binary).resolve()
@@ -126,13 +220,20 @@ def collect(binary: Path) -> tuple[dict, list]:
                 root = Path(directory)
                 (root / "ROWS").write_bytes(data)
                 sample = {"trial": trial, "name": name}
-                for stage, payload, expected_bytes in (("build_ns", b"B", b""), ("lookup_ns", request, answer)):
-                    start = perf_counter_ns()
-                    actual = subprocess.check_output([binary], cwd=root, input=payload, timeout=60)
-                    sample[stage] = perf_counter_ns() - start
-                    if actual != expected_bytes:
-                        raise ValueError(f"{name} {stage} response differs from model")
-                    if stage == "build_ns" and (root / "PRIMARY").read_bytes() != index:
-                        raise ValueError(f"{name} primary index differs from model")
+                start = perf_counter_ns()
+                built = subprocess.check_output([binary], cwd=root, input=b"B", timeout=60)
+                sample["build_ns"] = perf_counter_ns() - start
+                if built:
+                    raise ValueError(f"{name} build response differs from model")
+                if (root / "PRIMARY").read_bytes() != index:
+                    raise ValueError(f"{name} primary index differs from model")
+                actual, open_ns, warm_lookup_ns, exit_ns = _warm_query(binary, root, request, answer)
+                fifo_hits = _verify_hits(actual, _profiles()[name][1], _scenario(name)[3])
+                if fifo_hits != _scenario(name)[0]["fifo_hits"]:
+                    raise ValueError(f"{name} FIFO hit counter differs from model")
+                sample["open_ns"] = open_ns
+                sample["warm_lookup_ns"] = warm_lookup_ns
+                sample["exit_ns"] = exit_ns
+                sample["lookup_ns"] = open_ns + warm_lookup_ns + exit_ns
                 samples.append(sample)
     return verified, samples

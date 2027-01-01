@@ -13,22 +13,25 @@ class Receipt(unittest.TestCase):
     def setUp(self):
         mixed = realistic.model.summary()
         access = realistic.skew.expected()
-        self.record = dict(profile="realistic", schema=1, engine="a" * 40, compiler="b" * 40,
+        self.record = dict(profile="realistic", schema=2, engine="a" * 40, compiler="b" * 40,
                            run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
                            dirty={"engine": False, "compiler": False},
-                           heap_limit_bytes=1048576, binaries={"realistic": "c" * 64, "key_index": "d" * 64},
+                           heap_limit_bytes=1048576, binaries={"realistic_packed": "e" * 64, "realistic": "c" * 64, "key_index": "d" * 64},
                            mixed=copy.deepcopy(mixed), access=copy.deepcopy(access),
-                           generation_roundtrip_output_ns=[10] * 4,
-                           trials=[dict(name=name, trial=i, build_ns=5, lookup_ns=10)
+                           packed_roundtrip_output_ns=[10] * 4, generation_roundtrip_output_ns=[10] * 4,
+                           trials=[dict(name=name, trial=i, build_ns=5, lookup_ns=10, open_ns=3, warm_lookup_ns=6, exit_ns=1)
                                    for i in range(4) for name in
                                    (("uniform", "skewed") if i % 2 else ("skewed", "uniform"))])
 
     def test_summary_binds_data_identity_and_timings(self):
         render = lambda: realistic.render(self.record, "a" * 40, "b" * 40)
         text = render()
-        self.assertIn("Modeled total with metadata", text)
+        self.assertIn("Packed stream including metadata", text)
         self.assertIn("skewed", text)
         for obj, key, wrong in [
+                (self.record["mixed"], "packed_sha256", "0" * 64),
+                (self.record["trials"][0], "warm_lookup_ns", 8),
+                (self.record, "packed_roundtrip_output_ns", [0] * 4),
                 (self.record, "engine", "0" * 40),
                 (self.record["mixed"], "density_bytes", 0),
                 (self.record["access"]["scenarios"][0], "fifo_hits", 1_000_000),
@@ -38,6 +41,16 @@ class Receipt(unittest.TestCase):
                 (self.record, "generation_roundtrip_output_ns", [True] * 4)]:
             with self.subTest(key=key), patch.dict(obj, {key: wrong}), self.assertRaises(ValueError):
                 render()
+
+    def test_original_stream_replay(self):
+        record = self.record
+        record["schema"] = 1
+        record["mixed"] = realistic.baseline(record["mixed"])
+        del record["binaries"]["realistic_packed"], record["packed_roundtrip_output_ns"]
+        for trial in record["trials"]:
+            for key in ("open_ns", "warm_lookup_ns", "exit_ns"):
+                del trial[key]
+        self.assertIn("15,181,236", realistic.render(record, "a" * 40, "b" * 40))
 
     def test_block_comparison_rejects_mismatch_and_extra_bytes(self):
         with patch.object(realistic.model, "blocks", return_value=[b"abc", b"d"]):

@@ -112,11 +112,18 @@ def _numeric_block(column, global_row_start, rng):
             random_word = 0
         values.append(_numeric(column, global_row, random_word))
     raw = struct.pack("<256Q", *values)
-    encoded_size = min(len(words) for _, words in candidates(values)) * 8
-    return bytes(32) + raw + struct.pack("<Q", encoded_size), encoded_size
+    # min() keeps the first candidate on ties, matching density.crk's strict
+    # less-than candidate replacement order.
+    words = min(candidates(values), key=lambda candidate: len(candidate[1]))[1]
+    encoded_size = len(words) * 8
+    bitmap = bytes(32)
+    raw_block = bitmap + raw + struct.pack("<Q", encoded_size)
+    packed_block = bitmap + struct.pack("<Q", encoded_size) + struct.pack(
+        f"<{len(words)}Q", *words)
+    return raw_block, packed_block, encoded_size
 
 
-def _sparse_block(column, global_row_start, rng, counts):
+def _sparse_block(rng, counts):
     nulls = bytearray(32)
     offsets = [0]
     data = bytearray()
@@ -139,15 +146,18 @@ def _sparse_block(column, global_row_start, rng, counts):
             counts["variable"] += 1
         data.extend(value)
         offsets.append(len(data))
-    encoded = bytes(nulls) + struct.pack("<257Q", *offsets) + bytes(data)
-    return encoded, len(data)
+    compact = bytes(nulls) + struct.pack("<257H", *offsets) + bytes(data)
+    previous = bytes(nulls) + struct.pack("<257Q", *offsets) + bytes(data)
+    return compact, previous, len(data)
 
 
 @lru_cache(maxsize=1)
 def _model():
     rng = Xoshiro256StarStar(SEED)
     counts = {"null": 0, "categorical": 0, "variable": 0}
-    blocks = []
+    raw_blocks = []
+    packed_blocks = []
+    previous_digest = sha256()
     density_bytes = 0
     numeric_raw_bytes = 0
     sparse_value_bytes = 0
@@ -155,34 +165,46 @@ def _model():
         global_row_start = page * ROWS_PER_PAGE
         for column in range(COLUMNS):
             if column < NUMERIC_COLUMNS:
-                encoded, density_size = _numeric_block(column, global_row_start, rng)
+                raw, packed, density_size = _numeric_block(column, global_row_start, rng)
+                previous_digest.update(raw)
                 density_bytes += density_size
                 numeric_raw_bytes += ROWS_PER_PAGE * 8
             else:
-                encoded, value_bytes = _sparse_block(column, global_row_start, rng, counts)
+                raw, previous, value_bytes = _sparse_block(rng, counts)
+                packed = raw
+                previous_digest.update(previous)
                 sparse_value_bytes += value_bytes
-            blocks.append(encoded)
-    return blocks, counts, density_bytes, numeric_raw_bytes, sparse_value_bytes
+            raw_blocks.append(raw)
+            packed_blocks.append(packed)
+    raw_digest = sha256()
+    packed_digest = sha256()
+    for raw, packed in zip(raw_blocks, packed_blocks, strict=True):
+        raw_digest.update(raw)
+        packed_digest.update(packed)
+    return (raw_blocks, packed_blocks, counts, density_bytes, numeric_raw_bytes,
+            sparse_value_bytes, raw_digest.hexdigest(), packed_digest.hexdigest(),
+            previous_digest.hexdigest())
 
 
-def blocks():
-    """Yield the expected stdout bytes for each page/column block in order."""
-    yield from _model()[0]
+def blocks(packed=False):
+    """Yield the expected stdout bytes per page/column, optionally density packed."""
+    yield from _model()[1 if packed else 0]
 
 
 def summary():
-    """Return deterministic counts, byte accounting and whole-stream SHA-256."""
-    expected, counts, density_bytes, numeric_raw_bytes, sparse_value_bytes = _model()
+    """Return deterministic counts, byte accounting and stream SHA-256 values."""
+    (raw_blocks, packed_blocks, counts, density_bytes, numeric_raw_bytes,
+     sparse_value_bytes, raw_digest, packed_digest, previous_digest) = _model()
     bitmap_bytes = PAGES * COLUMNS * 32
-    offset_bytes = PAGES * SPARSE_COLUMNS * 257 * 8
+    offset_bytes = PAGES * SPARSE_COLUMNS * 257 * 2
+    previous_offset_bytes = PAGES * SPARSE_COLUMNS * 257 * 8
     size_word_bytes = PAGES * NUMERIC_COLUMNS * 8
     logical_bytes = numeric_raw_bytes + sparse_value_bytes
     encoded_payload_bytes = density_bytes + sparse_value_bytes
     metadata_bytes = bitmap_bytes + offset_bytes + size_word_bytes
-    wire_bytes = sum(map(len, expected))
-    digest = sha256()
-    for part in expected:
-        digest.update(part)
+    wire_bytes = sum(map(len, raw_blocks))
+    packed_bytes = sum(map(len, packed_blocks))
+    previous_wire_bytes = wire_bytes + previous_offset_bytes - offset_bytes
     return {
         "seed": SEED,
         "pages": PAGES,
@@ -201,12 +223,17 @@ def summary():
         "logical_bytes": logical_bytes,
         "encoded_payload_bytes": encoded_payload_bytes,
         "wire_bytes": wire_bytes,
+        "packed_bytes": packed_bytes,
         "metadata_bytes": metadata_bytes,
         "bitmap_bytes": bitmap_bytes,
         "offset_bytes": offset_bytes,
+        "previous_offset_bytes": previous_offset_bytes,
         "size_word_bytes": size_word_bytes,
         "density_bytes": density_bytes,
         "numeric_raw_bytes": numeric_raw_bytes,
         "sparse_value_bytes": sparse_value_bytes,
-        "sha256": digest.hexdigest(),
+        "previous_wire_bytes": previous_wire_bytes,
+        "sha256": raw_digest,
+        "packed_sha256": packed_digest,
+        "previous_sha256": previous_digest,
     }

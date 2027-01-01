@@ -209,7 +209,7 @@ def main():
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             engine, compiler = revision(ROOT), revision(args.compiler)
-            for entry in ("column/realistic", "hybrid/key_index"):
+            for entry in ("column/realistic", "column/realistic_packed", "hybrid/key_index"):
                 subprocess.run([sys.executable, args.compiler / "crank", "build", f"engine/{entry}.crk",
                                 "--target", "native", "--release", "--memory-limit", "1MiB",
                                 "-o", folder / Path(entry).name], cwd=ROOT, check=True,

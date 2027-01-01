@@ -2,8 +2,11 @@
 """Pin the independent realistic benchmark model to the Crank PRNG contract."""
 
 import struct
+import sys
+from pathlib import Path
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from density import candidates
 from realistic_model import (COLUMNS, NUMERIC_COLUMNS, PAGES, ROWS_PER_PAGE, SEED,
                              Xoshiro256StarStar, blocks, summary)
@@ -56,12 +59,27 @@ class RealisticModel(unittest.TestCase):
                                    candidates(list(struct.unpack_from("<256Q", drift, 32)))) * 8)
 
         sparse = values[NUMERIC_COLUMNS]
-        self.assertGreaterEqual(len(sparse), 32 + 257 * 8)
-        offsets = struct.unpack_from("<257Q", sparse, 32)
-        raw = sparse[32 + 257 * 8:]
+        self.assertGreaterEqual(len(sparse), 32 + 257 * 2)
+        offsets = struct.unpack_from("<257H", sparse, 32)
+        raw = sparse[32 + 257 * 2:]
         self.assertEqual(offsets[0], 0)
         self.assertEqual(offsets[-1], len(raw))
         self.assertTrue(all(left <= right for left, right in zip(offsets, offsets[1:])))
+
+    def test_packed_density_blocks_and_compact_sparse_offsets(self):
+        raw_blocks = list(blocks())
+        packed_blocks = list(blocks(packed=True))
+        self.assertEqual(len(raw_blocks), len(packed_blocks))
+        for column in (0, 100, 101, 899):
+            raw = raw_blocks[column]
+            packed = packed_blocks[column]
+            values = list(struct.unpack_from("<256Q", raw, 32))
+            words = min(candidates(values), key=lambda candidate: len(candidate[1]))[1]
+            encoded_size = len(words) * 8
+            self.assertEqual(struct.unpack_from("<Q", packed, 32)[0], encoded_size)
+            self.assertEqual(packed[40:], struct.pack(f"<{len(words)}Q", *words))
+        for column in (NUMERIC_COLUMNS, COLUMNS - 1):
+            self.assertEqual(packed_blocks[column], raw_blocks[column])
 
     def test_summary_exact_counts_accounting_and_digest(self):
         result = summary()
@@ -82,18 +100,29 @@ class RealisticModel(unittest.TestCase):
             },
             "logical_bytes": 10026036,
             "encoded_payload_bytes": 6263804,
-            "wire_bytes": 15181236,
-            "metadata_bytes": 5155200,
+            "wire_bytes": 11480436,
+            "packed_bytes": 7718204,
+            "metadata_bytes": 1454400,
             "bitmap_bytes": 192000,
-            "offset_bytes": 4934400,
+            "offset_bytes": 1233600,
+            "previous_offset_bytes": 4934400,
             "size_word_bytes": 28800,
             "density_bytes": 3610568,
             "numeric_raw_bytes": 7372800,
             "sparse_value_bytes": 2653236,
-            "sha256": "8b67e18302bf33253c58d37b28dd118cf8da99eb1c6cd816087910c691c8ff46",
+            "previous_wire_bytes": 15181236,
+            "sha256": "08f8e7dd6ea900e54308cc3afc473b9aaf6f1757f6bd62c1f14a588b3929875e",
+            "packed_sha256": "d5ed896476967fde596ed4951b654d184583a909ac875b64ddd8d2bc7c3cbe86",
+            "previous_sha256": "8b67e18302bf33253c58d37b28dd118cf8da99eb1c6cd816087910c691c8ff46",
         })
         self.assertEqual(result["wire_bytes"], result["metadata_bytes"] + result["numeric_raw_bytes"]
                          + result["sparse_value_bytes"])
+        self.assertEqual(result["packed_bytes"], result["bitmap_bytes"] + result["offset_bytes"]
+                         + result["size_word_bytes"] + result["density_bytes"]
+                         + result["sparse_value_bytes"])
+        self.assertEqual(result["previous_wire_bytes"], result["metadata_bytes"]
+                         + result["previous_offset_bytes"] - result["offset_bytes"]
+                         + result["numeric_raw_bytes"] + result["sparse_value_bytes"])
         self.assertEqual(result["counts"]["null"] + result["counts"]["categorical"]
                          + result["counts"]["variable"], 4 * 600 * ROWS_PER_PAGE)
 
