@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Explicit initialization, once per dedicated store/ containing WINNERS.
+import "core:bytes"
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:path"
+import "core:random"
+import live_runs.{initialize}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "LIVE.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let source = random.access(ref system)
+    mut id = [16]u8 { repeat 0 }
+    random.fill(ref source, mut id) catch { return 3 }
+    initialize(ref folder, bytes.read_le(u64, id, 0), bytes.read_le(u64, id, 8)) catch { return 3 }
+    return 0
+}
