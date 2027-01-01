@@ -38,7 +38,7 @@ CHECKS = {
     "server": "Loopback projection, pinned metadata, simple and extended pgwire with psql, psycopg and pgx",
     "simd": "Vector builds and hosted scan",
     "rle": "Run-length encoding and decoding",
-    "codecs": "Dictionary and bit packing against independent models",
+    "codecs": "Dictionary, packing and adaptive block selection against independent models",
     "tails": "Compact partial pages and round trips",
     "sanitize": "Address and undefined behavior checks across a page boundary",
     "scan": "Generated scan results and throughput",

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module density
+import pax.{PAGE_ROWS}
+import runs.{read_runs, write_runs}
+import packed_words.{value_width, payload_words, width_mask, unpack_value, write_bits}
+import layout.{mix, SEED}
+
+// Experimental single-column block. The low byte selects the encoding.
+// The remaining header bits carry the number of live rows. All blocks
+// end with a word checksum covering both header and payload.
+const ZERO: usize = 0
+const PLAIN: usize = 64
+const CONSTANT: usize = 65
+const RUNS: usize = 66
+const FRAME: usize = 66 // Add the delta width (1..63).
+
+pub error DensityError {
+    BadRows,
+    BadCapacity,
+    BadShape,
+    BadChecksum,
+    BadEncoding,
+}
+
+type Choice { tag: usize, words: usize, base: u64 }
+
+fn choose(values: []u64) -> Choice {
+    mut low = values[0]
+    mut high = low
+    mut runs: usize = 1
+    for i in 1..values.len {
+        let v = values[i]
+        if v < low { low = v }
+        if v > high { high = v }
+        if v != values[i - 1] { runs += 1 }
+    }
+    if high == 0 { return Choice { tag: ZERO, words: 0, base: 0 } }
+    mut best = Choice { tag: PLAIN, words: values.len, base: 0 }
+    if runs == 1 and values.len > 1 { return Choice { tag: CONSTANT, words: 1, base: low } }
+    if runs * 2 < best.words { best = Choice { tag: RUNS, words: runs * 2, base: 0 } }
+    let width = value_width(high)
+    let words = payload_words(values.len, width)
+    if words < best.words { best = Choice { tag: width, words, base: 0 } }
+    if low != 0 and high > low {
+        let delta = value_width(high - low)
+        let cost = 1 + payload_words(values.len, delta)
+        if cost < best.words { best = Choice { tag: FRAME + delta, words: cost, base: low } }
+    }
+    return best
+}
+
+fn checksum(body: []u64) -> u64 {
+    mut state = SEED
+    for word in body { state = mix(state, word) }
+    return state
+}
+
+export extern "C" fn cb_density_encode(values: []u64, output: mut []u64) -> DensityError!usize {
+    if values.len == 0 or values.len > PAGE_ROWS { fail DensityError.BadRows }
+    if output.len < values.len + 2 { fail DensityError.BadCapacity }
+    let mode = choose(values)
+    let end = mode.words + 1
+    output[0] = (values.len * 256 + mode.tag) as u64
+    if mode.tag == PLAIN {
+        for i in 0..values.len { output[i + 1] = values[i] }
+    } else if mode.tag == CONSTANT {
+        output[1] = mode.base
+    } else if mode.tag == RUNS {
+        let used = write_runs(values, mut output[1..end])
+    } else if mode.tag > FRAME {
+        output[1] = mode.base
+        write_bits(values, mode.base, mode.tag - FRAME, mut output[2..end])
+    } else if mode.tag != ZERO {
+        write_bits(values, 0, mode.tag, mut output[1..end])
+    }
+    let seal = checksum(output[0..end])
+    output[end] = seal
+    return end + 1
+}
+
+// Validate every offset before publishing any result. Require an actual
+// minimum in a frame and an actual top bit at the declared width.
+fn read_bits(words: []u64, base: u64, width: usize, output: mut []u64) -> DensityError!void {
+    if width == 0 or width >= 64 or words.len != payload_words(output.len, width) { fail DensityError.BadShape }
+    let live = output.len * width % 64
+    if live != 0 and words[words.len - 1] >> (live as u64) != 0 { fail DensityError.BadEncoding }
+    let mask = width_mask(width)
+    mut minimum = base == 0
+    mut peak: u64 = 0
+    for i in 0..output.len {
+        let delta = unpack_value(words, i, width, mask)
+        if delta == 0 { minimum = true }
+        if delta > peak { peak = delta }
+    }
+    if !minimum or peak > int.max_value(u64) - base or value_width(peak) != width {
+        fail DensityError.BadEncoding
+    }
+    for i in 0..output.len { output[i] = base + unpack_value(words, i, width, mask) }
+}
+
+export extern "C" fn cb_density_decode(encoded: []u64, output: mut []u64) -> DensityError!void {
+    if output.len == 0 or output.len > PAGE_ROWS { fail DensityError.BadRows }
+    if encoded.len < 2 or encoded.len > output.len + 2 { fail DensityError.BadShape }
+    let end = encoded.len - 1
+    if encoded[0] >> 8 != output.len as u64 { fail DensityError.BadShape }
+    if encoded[end] != checksum(encoded[0..end]) { fail DensityError.BadChecksum }
+    let tag = (encoded[0] & 255) as usize
+    let payload = encoded[1..end]
+    if tag == ZERO {
+        if payload.len != 0 { fail DensityError.BadShape }
+        for i in 0..output.len { output[i] = 0 }
+    } else if tag == CONSTANT {
+        if payload.len != 1 or payload[0] == 0 { fail DensityError.BadShape }
+        for i in 0..output.len { output[i] = payload[0] }
+    } else if tag == PLAIN {
+        if payload.len != output.len { fail DensityError.BadShape }
+        for i in 0..output.len { output[i] = payload[i] }
+    } else if tag == RUNS {
+        read_runs(payload, mut output) catch fail DensityError.BadEncoding
+    } else if tag > FRAME {
+        if payload.len < 2 or payload[0] == 0 { fail DensityError.BadShape }
+        try read_bits(payload[1..], payload[0], tag - FRAME, mut output)
+    } else {
+        try read_bits(payload, 0, tag, mut output)
+    }
+}
+
+test "high baselines use frame offsets and validate before publication" {
+    let high = int.max_value(u64)
+    let source = [6]u64 { high, high - 1, high, high - 1, high, high - 1 }
+    mut words = [8]u64 { repeat 33 }
+    let count = try cb_density_encode(source, mut words)
+    assert_equal(count, 4)
+    assert_equal(words[0], 1603)
+    assert_equal(words[1], high - 1)
+    assert_equal(words[2], 21)
+    assert_equal(words[4], 33)
+    mut output = [6]u64 { repeat 0 }
+    try cb_density_decode(words[0..count], mut output)
+    for i in 0..source.len { assert_equal(source[i], output[i]) }
+    words[1] = high
+    let seal = checksum(words[0..3])
+    words[3] = seal
+    mut rejected = false
+    cb_density_decode(words[0..count], mut output) catch { rejected = true }
+    assert(rejected)
+    for i in 0..source.len { assert_equal(source[i], output[i]) }
+}

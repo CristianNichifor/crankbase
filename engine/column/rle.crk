@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 module rle
 import pax.{PAGE_ROWS}
+import runs.{RunError, write_runs, read_runs}
 
 // Experimental in-memory words for one live column. The caller supplies
 // the expected row count as the exact length of the decode destination.
@@ -38,36 +39,7 @@ export extern "C" fn cb_encode(values: []u64, output: mut []u64) -> CodecError!u
     }
 
     output[0] = RUNS
-    mut used: usize = 1
-    mut first: usize = 0
-    while first < values.len {
-        let value = values[first]
-        mut end = first + 1
-        while end < values.len and values[end] == value { end += 1 }
-        output[used] = (end - first) as u64
-        output[used + 1] = value
-        used += 2
-        first = end
-    }
-    return used
-}
-
-// Bound each length by the remaining capacity before adding or casting.
-// Check the entire stream before publishing any decoded value.
-fn validate_runs(payload: []u64, rows: usize) -> CodecError!void {
-    if payload.len == 0 or payload.len >= rows or payload.len % 2 != 0 {
-        fail CodecError.BadShape
-    }
-    mut remaining = rows
-    mut i: usize = 0
-    while i < payload.len {
-        let count = payload[i]
-        if count == 0 or count > remaining as u64 { fail CodecError.BadRun }
-        if i > 0 and payload[i + 1] == payload[i - 1] { fail CodecError.BadRun }
-        remaining -= count as usize
-        i += 2
-    }
-    if remaining != 0 { fail CodecError.BadRun }
+    return 1 + write_runs(values, mut output[1..])
 }
 
 export extern "C" fn cb_decode(encoded: []u64, output: mut []u64) -> CodecError!void {
@@ -80,15 +52,9 @@ export extern "C" fn cb_decode(encoded: []u64, output: mut []u64) -> CodecError!
         return
     }
     if encoded[0] != RUNS { fail CodecError.BadTag }
-    try validate_runs(payload, output.len)
-    mut i: usize = 0
-    mut offset: usize = 0
-    while i < payload.len {
-        let end = offset + (payload[i] as usize)
-        let value = payload[i + 1]
-        for row in offset..end { output[row] = value }
-        offset = end
-        i += 2
+    read_runs(payload, mut output) catch |why| {
+        if why == RunError.BadShape { fail CodecError.BadShape }
+        fail CodecError.BadRun
     }
 }
 

@@ -1,6 +1,6 @@
 # Experimental column codecs
 
-These freestanding modules operate on one column of 1–256 unsigned
+The three standalone codecs operate on one column of 1–256 unsigned
 64-bit values. The exported functions borrow disjoint input and output
 slices. Encoders require at least one word more than the live count and
 return the number of written words. Decoders take exactly that many words
@@ -26,6 +26,73 @@ Bit packing needs 1 + ceil(N × width / 64) words. Zeroes use the
 width word alone. At width 64 the payload is a plain column. The decoder
 checks minimal width, exact length and unused high bits. A narrow value
 can span two words. Neither representation authenticates its contents.
+
+## Adaptive block experiment
+
+[Density](../engine/column/density.crk) provides separate freestanding
+`cb_density_encode` and `cb_density_decode` exports for 1–256 unsigned
+values. One pass counts maximal runs and finds the minimum and maximum.
+The selector compares exact payload lengths in words before writing one
+representation. Plain wins ties, followed by constant, runs, packed
+unsigned values and packed deltas from a frame minimum. A zero constant
+uses no payload. The codec has no null representation.
+
+The first word is the live row count shifted left eight bits plus a tag.
+The last word is the existing [layout word checksum](../engine/column/layout.crk)
+over the header and payload. It detects accidental corruption and provides
+no authentication. These two words add 16 bytes even on plain fallback.
+
+| Tag | Payload | Payload words for N rows |
+| --- | --- | ---: |
+| 0 | All zero | 0 |
+| 1–63 | Unsigned values at width W equal to the tag | ceil(N × W / 64) |
+| 64 | Plain | N |
+| 65 | One nonzero constant | 1 |
+| 66 | Maximal length/value pairs | 2 × runs |
+| 67–129 | Nonzero minimum and packed deltas at width W equal to tag minus 66 | 1 + ceil(N × W / 64) |
+
+Allocate N + 2 output words before encoding. Pass exactly the returned
+prefix to the decoder and supply N output words. Keep source and
+destination disjoint. Both paths use scalar locals without page scratch
+arrays or heap allocation. Caller buffers need at most 2,064 bytes for
+the encoded block and 2,048 bytes for decoded values. This accounting
+excludes stack frames, generated code and the measurement harness.
+
+Before publishing values, the decoder validates the row count, checksum
+and payload shape. Packed blocks require minimal widths and zero high
+padding. A frame needs a zero delta and every reconstructed value must
+fit in u64. Plain remains a valid choice for compressible input. The
+decoder does not repeat the encoder's cost comparison.
+
+The Linux engine workflow archives `density/trial.json`. Its independent
+[Python model](../benchmarks/density.py) enumerates candidates, builds
+exact words using arbitrary-precision integers and records SHA-256 over
+little-endian input and expected output. The [native trial](../benchmarks/density.c)
+checks every round's final encoded and decoded words against this model.
+The two phases alternate order over eight rounds of 256 repeated calls
+after warmup. Timers exclude model construction and result comparison.
+Offline proof replay checks the candidate sizes, selected representation,
+hashes and sample structure before reporting medians.
+
+For example, the high-baseline fixture spans 256 values near the top of
+u64. Its ten-bit deltas take 320 bytes plus an eight-byte minimum and
+16 bytes of framing. The full-width random fixture uses 2,064 bytes
+including framing. These are isolated blocks. No persisted segment tag,
+journal or on-disk compatibility rule changes.
+
+To reproduce the hosted adaptive trial with the pinned compiler, run
+the following commands from the repository root.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+../crank-column/crank build engine/column/density.crk --profile freestanding --target native --release -o "$out"
+clang -shared "$out/module.o" -o "$out/module.so"
+python3 benchmarks/test_density.py "$out"
+clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/density.c "$out/module.so" -o "$out/trial"
+python3 benchmarks/density.py "$out/trial" > "$out/trial.json"
+PYTHONPATH=benchmarks python3 -c 'import density,json,sys; print(density.render(json.load(sys.stdin)))' < "$out/trial.json"
+```
 
 ## Reproduce the comparison
 
