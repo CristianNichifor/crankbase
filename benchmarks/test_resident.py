@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import unittest
 
+import pg_latency
 import resident
 import writers
 
@@ -15,6 +16,18 @@ ARCHIVE = Path(__file__).resolve().parents[1] / "docs/evidence"
 
 def baseline():
     return json.loads((ARCHIVE / "writers-6420e45.json").read_bytes())
+
+
+def sql_fixture(profile):
+    workload, packets = pg_latency.protocol(profile)
+    runs = pg_latency.order(profile)
+    requests, replies = zip(*(packets[key] for key in (*packets, *runs)), strict=True)
+    samples = [[key, (i + 1) * 10_000] for i, key in enumerate(runs)]
+    return dict(workload=workload, samples=samples, latency=pg_latency.percentiles(samples),
+                affinity=dict(client=1, server=0, worker=1, available=[0, 1], siblings={"0": "0", "1": "1"}),
+                masks=[dict(server=[[0]], client=[[1]]) for _ in range(2)],
+                request_sha256=hashlib.sha256(b"".join(requests)).hexdigest(),
+                reply_sha256=hashlib.sha256(b"".join(replies)).hexdigest())
 
 
 def fixture(profile="smoke"):
@@ -32,7 +45,7 @@ def fixture(profile="smoke"):
                    "answer": answer.decode(), "start_to_first_ns": 8000000, "control_start_ns": 12000000,
                    "first_cli_ns": 5000000, "answer_sha256": hashes}
     writer = baseline()
-    return {"profile": profile, "cpu": 0, "host": writer["host"], "engine": writer["engine"],
+    return {"profile": profile, "pgwire": sql_fixture(profile), "cpu": 0, "host": writer["host"], "engine": writer["engine"],
             "compiler": writer["compiler"], "binary_sha256": {
                 name: hashlib.sha256(name.encode()).hexdigest() for name in resident.BINARIES},
             "wide": {"ack_ns": [900000] * 37, "wal_bytes": 37 * 12020},
@@ -124,3 +137,39 @@ class ResidentTests(unittest.TestCase):
 
     def test_quantiles(self):
         self.assertEqual(resident.stats([i * 1000000 for i in range(36, 0, -1)]), [18, 35, 36])
+
+    def test_sql_wire_oracle_order_samples_and_affinity(self):
+        data = fixture()
+        sql = data["pgwire"]
+        report = resident.render(data, require_hashes=True)
+        self.assertIn("verified SUM = 38,790", report)
+        self.assertIn("| Simple Query | 4 | 0.040 | 0.080 | 0.080 | 0.080 | Smoke only |", report)
+        self.assertIn("| Prepared Bind + Execute + Sync | 4 | 0.030", report)
+        for obj, key, wrong in ((data, "pgwire", None),
+                                (data["binary_sha256"], "pg_latency", data["binary_sha256"]["server"]),
+                                (sql, "request_sha256", sql["reply_sha256"]),
+                                (sql, "reply_sha256", "0" * 64),
+                                (sql["workload"], "total", 0), (sql["workload"], "rows", 257.0),
+                                (sql["workload"], "sql", "SELECT COUNT(*) FROM data"),
+                                (sql, "samples", sql["samples"][:-1]),
+                                (sql["samples"][0], 0, "prepared"), (sql["samples"][1], 1, True),
+                                (sql["samples"][2], 1, 0), (sql["samples"][3], 1, 45000),
+                                (sql["latency"]["prepared"], "max_ns", 1),
+                                (sql["masks"][0], "client", [[0]]), (sql["masks"][1], "server", [[1]]),
+                                (sql, "masks", sql["masks"][:1]), (sql["affinity"], "client", 0)):
+            with self.subTest(key=key):
+                original = obj[key]
+                obj[key] = wrong
+                with self.assertRaises(ValueError):
+                    resident.render(data, require_hashes=True)
+                obj[key] = original
+
+    def test_sql_chunk_replay_requires_200_samples_per_path(self):
+        data = fixture("chunk")
+        report = resident.render(data, require_hashes=True)
+        self.assertIn("65,537 rows", report)
+        self.assertIn("| Simple Query | 200 | 2.000 | 3.800 | 3.960 | 4.000 | Missed |", report)
+        self.assertIn("| Prepared Bind + Execute + Sync | 200 | 1.990 | 3.790 | 3.950 | 3.990 | Missed |", report)
+        data["pgwire"] = sql_fixture("smoke")
+        with self.assertRaises(ValueError):
+            resident.render(data, require_hashes=True)

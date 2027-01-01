@@ -99,7 +99,7 @@ with `python3 benchmarks/summary.py DIRECTORY` under their original contract.
 | `checks.json` | Required Linux step outcomes and fault totals checked against the event sequences. Fault cases, Python methods and job steps are different units. |
 | `proof.json` | Selected profile and options, revisions, run attempt, byte sizes and SHA-256 for the expected files. |
 | `service.json` | [4,096-peer admission, 1,024-tenant routing, retained storage, TCP cadence, syscall overlap during reply gaps, paired CVM1 and CBJ2 writers, sustained CBJ2 writes and offline checkpoint recovery, journal barriers, checksum costs, commit stage timings, batch caps, paced history export, checkpoint interference and process recovery](service.md). |
-| `resident.json` | Observed reply hashes for each projection path including warm-up. Row writes use pipes. A four-request send measures time to its final durable reply. Hybrid appends include process startup. |
+| `resident.json` | Projection reply hashes, native SQL transcripts, client and server CPU masks and raw pgwire timings. Row writes use pipes. A four-request send measures time to its final durable reply. Hybrid appends include process startup. |
 
 When comparing latency, first hold the checksum implementation fixed.
 The loopback control changes process lifetime, metadata handling, transport
@@ -217,6 +217,36 @@ After one warm-up per path, six repetitions of all six orders give
 Launch through the first TCP answer is reported separately. An elapsed
 difference includes startup, metadata access, transport and encoding.
 It cannot isolate the cost of file opening.
+
+### Native SQL latency
+
+The [pgwire trial](../benchmarks/pg_latency.py) reuses both indexed
+segments after the binary projection trial. The native release executable
+uses a 4 MiB Crank heap limit. Its fixed read grant covers only c0 and c1499
+of the 1,500-column fixture. The [regular pgwire server](pgwire.md) keeps
+its separate first-three-column grant. Both are isolated loopback fixtures.
+
+The chunk trial runs `SELECT SUM(c1499) FROM data WHERE c0 < 256` over
+65,537 rows. The simple request carries SQL text. The prepared path sends
+a binary BIGINT parameter to a named statement and executes an unnamed
+portal. Both return a text BIGINT. The driver prebuilds the requests and
+times one send through receipt of idle ReadyForQuery. One connection
+alternates simple then prepared and prepared then simple for 200 samples
+per path. Startup, a denied c1 projection, Parse and Describe, a separate
+128 bound check and one warm-up per path are outside those samples.
+
+The receipt includes raw nanoseconds, nearest-rank p50, p95, p99 and max,
+binary SHA-256, and hashes of setup and timed requests and replies through
+the final ReadyForQuery. Replay reconstructs the exact frames from the
+independent row model. The driver and server use separate reported cores
+when available. The receipt checks their thread masks before and after the
+timed requests. The client and listener use TCP_NODELAY. CPU placement,
+socket options, validation and response formats differ from the projection
+controls above. Differences between those results cannot isolate parser
+cost. These are warm single-client round trips with no writes, encryption
+or driver-library work.
+
+### Resident writes
 
 The same receipt reports fresh Hybrid single-row appends and warm Row
 pipe acknowledgements. Measure from sending one or four independent

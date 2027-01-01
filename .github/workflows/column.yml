@@ -138,7 +138,7 @@ jobs:
         if: env.PROFILE == 'chunk'
         run: |
           mkdir -p "$RUNNER_TEMP/row-store"
-          for entry in loader reader selective indexer server; do
+          for entry in loader reader selective indexer server pg_latency; do
             limit=4MiB
             if [[ "$entry" == loader ]]; then limit=8MiB; fi
             ../crank-lang/crank build "engine/column/$entry.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/$entry"
@@ -193,7 +193,7 @@ jobs:
         env:
           APPENDS: ${{ github.event_name == 'workflow_dispatch' && inputs.append_matrix && 'matrix' || 'smoke' }}
         run: python3 benchmarks/appends.py --compiler "$GITHUB_WORKSPACE/crank-lang" --profile "$APPENDS" > "$RUNNER_TEMP/appends.json"
-      - name: Measure warm TCP projections and durable Row replies
+      - name: Measure native SQL, prepared pgwire, warm projections and durable Row replies
         if: env.PROFILE == 'chunk'
         run: |
           python3 benchmarks/resident.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \
