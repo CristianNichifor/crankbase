@@ -20,7 +20,8 @@ from unittest.mock import patch
 SPAN = 8
 SLOTS = 16
 SYNC_UNIT = 128 * 1024
-SYNC_MODES = (4, 8)
+SYNC_MODES = (1, 2, 4, 8)
+SCALED_MODES = (4, 8)
 LIVE = struct.pack("<4sHHIQ", b"CBL1", 1500, 0, 0, 0) + bytes(12000)
 
 
@@ -52,12 +53,12 @@ def build(compiler, out):
         modes = [f"sync{n}_generation" for n in SYNC_MODES]
         for entry in ("online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", *modes):
             compile_entry(entry)
-        # A padded page is smaller than either production interval. Use
-        # smaller intervals to hit multiple syncs within the same page.
+        # The 1 and 2 MiB modes already reach intermediate barriers on
+        # one padded page. Scale only the two longer intervals for faults.
         replace_once(src / "journal_pax.crk", "const MIB: usize = 1048576",
                      f"const MIB: usize = {SYNC_UNIT}")
-        for entry in modes:
-            compile_entry(entry, "_short")
+        for mode in SCALED_MODES:
+            compile_entry(f"sync{mode}_generation", "_short")
 
 
 def rows(high):
@@ -289,13 +290,16 @@ class Generations(unittest.TestCase):
                 with self.writer() as (peer, _):
                     self.retry(peer, SPAN + 2)
 
+    def sync_offsets(self, mode, short):
+        payload = 256 * WIDTH * 8
+        step = mode * (SYNC_UNIT if short else 1024**2)
+        return [*range(step, payload, step), payload]
+
     def sync_trace(self, mode, *, short=False, fault=""):
         name = f"sync{mode}_generation" + ("_short" if short else "")
         result = subprocess.run([out / name / "gate"], cwd=self.root, timeout=30, capture_output=True,
                                 env=dict(os.environ, CB_SEGMENT_TRACE="1", CB_GENERATION_FAULT=fault))
-        payload = 256 * WIDTH * 8
-        step = mode * (SYNC_UNIT if short else 1024**2)
-        offsets = [*range(step, payload, step), payload]
+        offsets = self.sync_offsets(mode, short)
         trace = [struct.pack("=q", 80 + offset) for offset in offsets]
         if fault:
             index = int(fault[0])
@@ -322,7 +326,7 @@ class Generations(unittest.TestCase):
             self.validate_checkpoint(1)
             reference = fingerprints(self.store)
             for mode in SYNC_MODES:
-                for short in (False, True):
+                for short in ((False, True) if mode in SCALED_MODES else (False,)):
                     with self.subTest(mode=mode, short=short):
                         shutil.rmtree(self.store)
                         shutil.copytree(seed, self.store)
@@ -331,17 +335,17 @@ class Generations(unittest.TestCase):
 
     def test_failed_or_interrupted_segment_sync_keeps_acknowledged_history(self):
         for mode in SYNC_MODES:
-            count = (256 * WIDTH * 8 + mode * SYNC_UNIT - 1) // (mode * SYNC_UNIT)
-            for position in (1, 2, count):
+            short = mode in SCALED_MODES
+            for position, offset in enumerate(self.sync_offsets(mode, short), 1):
                 for action in ("B", "A", "E"):
                     fault = f"{position}{action}"
-                    with self.subTest(mode=mode, fault=fault):
+                    with self.subTest(mode=mode, offset=offset, fault=fault):
                         for path in self.store.iterdir():
                             path.unlink()
                         with self.writer() as (peer, _):
                             self.append(peer, 1, SPAN + 1)
                             before = fingerprints(self.store)
-                            self.sync_trace(mode, short=True, fault=fault)
+                            self.sync_trace(mode, short=short, fault=fault)
                             # Only the unpublished segment may have appeared.
                             after = fingerprints(self.store)
                             del after["s0000000000000001"]
@@ -351,7 +355,7 @@ class Generations(unittest.TestCase):
                         with self.writer() as (peer, _):
                             self.verify_view(peer, SPAN + 2)
                             self.retry(peer, SPAN + 2)
-                            self.sync_trace(mode, short=True)
+                            self.sync_trace(mode, short=short)
                             self.assertFalse(self.journal(1).exists())
                         with self.writer() as (peer, _):
                             self.verify_view(peer, SPAN + 2)

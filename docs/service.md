@@ -394,19 +394,26 @@ that the second journal disappears and compare the live response at
 131,073 before and after restart, including its 63 unchanged keys.
 
 For the interference diagnostic, link the same immutable first journal
-into five fresh stores. Warm each instrumented writer with the same retry
+into seven fresh stores. Warm each instrumented writer with the same retry
 and schedule 65,536 new updates. The control runs first without an
 exporter. The other writers each run alongside one exporter. Rotate
-unpaced, paced, paced with 4 MiB syncs and paced with 8 MiB syncs to the
-left by `(GITHUB_RUN_NUMBER - 1) % 4`. Record the workflow number, using 1
-locally when absent. Reruns of a workflow number retain the order. The
-verifier checks that order and the actual writer trace lifetimes.
+the six policies to the left by `(GITHUB_RUN_NUMBER - 1) % 6`. The initial
+order is unpaced, paced, then paced with 1, 2, 4 and 8 MiB sync intervals.
+All paced variants use the same 96 MiB/s payload budget. The 750 MiB
+payload has 749, 374, 187 and 93 intermediate syncs respectively. The
+verifier checks each offset excluding the 80-byte header. The mandatory
+final file sync covers the last 1, 2, 2 or 6 MiB without an extra sync
+when the payload ends exactly on an interval boundary.
+
+Record the workflow number, using 1 locally when absent. Reruns of a
+workflow number retain the order. The verifier checks that order and
+the actual writer trace lifetimes.
 
 Reconstruct the first journal from its original ACK order and seals.
 Require its SHA-256 to match the captured input and the control's
 retained first journal after restart. Each export must reproduce the
 same checkpoint files. Reconstruct each successor from its own ACKs and
-captured seals and verify the live view after restart. The five schedules
+captured seals and verify the live view after restart. The seven schedules
 can produce different commit groups.
 
 Compare scheduled client p99 over each full foreground trial to the

@@ -88,7 +88,7 @@ def verify_export(rows, span, interval_bytes=0):
         if row[-1] != WRITE:
             barriers.append((row[-1], pending))
             pending = 0
-    require(type(interval_bytes) is int and interval_bytes in (0, 4 << 20, 8 << 20),
+    require(type(interval_bytes) is int and interval_bytes in (0, 1 << 20, 2 << 20, 4 << 20, 8 << 20),
             "unknown generation sync interval")
     # Sync offsets count padded payload bytes. The first interval also
     # writes the 80-byte header. Exactly one final sync covers the tail.

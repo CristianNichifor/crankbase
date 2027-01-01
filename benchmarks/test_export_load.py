@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Match a no-export writer with four rotated export policies."""
+"""Match a no-export writer with six rotated export policies."""
 
 from copy import deepcopy
 import unittest
@@ -47,8 +47,15 @@ def sample(parent):
         else:
             worker = [2]
             files.update({k: v for k, v in parent["files"].items() if k.endswith("1")})
-            traces.append(trace([event(20, 21, io.DIRECTORY),
-                                 event(22, 24, io.WRITE, 3072080), event(24, 25, io.FILE),
+            # Even one padded page crosses the new 1 and 2 MiB intervals.
+            lengths = {
+                "sync1_generation": [1048656, 1048576, 974848],
+                "sync2_generation": [2097232, 974848],
+            }.get(mode, [3072080])
+            segment = []
+            for length in lengths:
+                segment.extend([event(22, 22, io.WRITE, length), event(22, 22, io.FILE)])
+            traces.append(trace([event(20, 21, io.DIRECTORY), *segment,
                                  event(26, 27, io.WRITE, 6068), event(27, 30, io.FILE),
                                  event(31, 32, io.DIRECTORY), event(32, 33, io.DIRECTORY),
                                  event(33, 35, io.WRITE, 64), event(35, 40, io.FILE),
@@ -67,10 +74,10 @@ class MatchedExports(unittest.TestCase):
         self.assertEqual(load.targets(16_000_000, 20_000_000), "-20.00% | Missed | Met")
 
     def test_rotation(self):
-        orders = [load.trial_order(i) for i in range(1, 5)]
-        for position in range(1, 5):
+        orders = [load.trial_order(i) for i in range(1, 7)]
+        for position in range(1, 7):
             self.assertEqual({row[position] for row in orders}, set(load.MODES))
-        self.assertEqual(orders[0], load.trial_order(5))
+        self.assertEqual(orders[0], load.trial_order(7))
         for bad in (False, 0, -1, 0.5):
             with self.assertRaises(ValueError):
                 load.trial_order(bad)
@@ -82,7 +89,10 @@ class MatchedExports(unittest.TestCase):
         plan = dict(server=1, client=0, worker=2)
         text = load.render(data, parent, plan)
         self.assertIn("Writer only recorded 1 journal syncs", text)
-        self.assertIn("96 MiB/s + 4 MiB sync", text)
+        for interval in (1, 2, 4, 8):
+            self.assertIn(f"96 MiB/s + {interval} MiB sync", text)
+        self.assertIn("longest of 2 periodic", text)
+        self.assertIn("longest of 1 periodic", text)
         for key in ("seed", "parent_sha256", "workflow_number"):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 load.render(dict(data, **{key: 1}), parent, plan)

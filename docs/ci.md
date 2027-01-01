@@ -252,17 +252,20 @@ with the same workload, storage format and durability rules.
 The Linux suite builds a temporary eight-row generation fixture with
 the same 1,500-column records. It covers interrupted publication, partial
 output, live snapshots, selective reclamation, metadata reuse and
-restart. The 35 selected generation faults are
+restart. The 59 selected generation faults are
 part of native test methods and counted separately from the 612 cases
 in the fixed trace sweeps. The chunk service receipt uses unmodified
 65,536-row generations. It includes the [socket latency pairs and online
 switch measurements](service.md#paired-client-and-server-latency).
 
-Eighteen of the generation faults inject a sync error or terminate the
-exporter before or after a first, interior or final segment barrier.
-The eight-row fixture scales the periodic intervals to 512 KiB and 1 MiB.
-Separate runs with production intervals check that a single padded page
-needs no intermediate barrier. Chunk replay verifies actual offsets.
+The eight-row fixture injects 42 of these faults at segment syncs. At
+each barrier it tests a sync error and termination before and after the
+call. One padded page reaches three barriers at 1 MiB and two at 2 MiB,
+including the final sync. In fault builds, the fixture scales
+the 4 and 8 MiB intervals to 512 KiB and 1 MiB, yielding six and three
+barriers. Separate runs verify that both longer production intervals
+need only the final sync on this page. All modes check checkpoint bytes
+against the unpaced baseline. Chunk replay verifies production offsets.
 
 The separate churn fixture reuses the eight-row binaries for 1,024
 updates through generation 128. It delays export, holds overlapping
