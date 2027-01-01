@@ -21,7 +21,7 @@ import pg_current.{Session, pg_error, pg_bind_error, pg_row, starts, pg_serve, P
 import pg_groups.{complete}
 import transport.{WIDTH, REQUEST, LONG, Writer}
 import versions.{KEYS, journal_high}
-import wide_mutation.{bind, compose}
+import wide_mutation.{bind, compose, Mutation, ASSIGNMENTS}
 
 type Wide {
     query: QueryOnline
@@ -38,7 +38,11 @@ fn refresh(store: mut Wide, key: usize) {
 }
 
 fn mutate(store: mut Wide, folder: ref host.DirectoryAccess, text: []u8, ctx: ref query_context.QueryContext, bound: query_context.Binding, out: mut []u8) -> pgwire.WireError!usize {
-    let change = bind(text) catch |why| { return try pg_bind_error(mut out, why) }
+    mut change = Mutation {
+        key: 0, expected: 0, count: 0,
+        columns: [ASSIGNMENTS]usize { repeat 0 }, values: [ASSIGNMENTS]u64 { repeat 0 },
+    }
+    bind(text, mut change) catch |why| { return try pg_bind_error(mut out, why) }
     let identity = [2]usize { 0, 1 }
     query_context.check_read(ref ctx, bound, identity) catch { return try pg_error(mut out, "42501", "access denied") }
     query_context.check_write(ref ctx, bound, change.key, identity) catch { return try pg_error(mut out, "42501", "access denied") }

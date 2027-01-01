@@ -6,12 +6,16 @@ import "col:sql"
 import transport.{WIDTH, REQUEST, Failure}
 import layout.{HEADER_BYTES}
 
+// Each assignment needs at least five bytes including its separator
+// (c2=0, or c2, plus 0,). Required statement syntax covers the last separator.
+pub const ASSIGNMENTS: usize = sql.MAX_SQL_BYTES / 5
+
 pub type Mutation {
     key: u64
     expected: u64
     count: usize
-    columns: [WIDTH]usize
-    values: [WIDTH]u64
+    columns: [ASSIGNMENTS]usize
+    values: [ASSIGNMENTS]u64
 }
 
 fn require_token(input: []u8, at: mut usize, token: []u8) -> sql.SqlError!void {
@@ -31,7 +35,7 @@ fn payload(word: []u8) -> sql.SqlError!usize {
 
 // The caller checks write access to c0, c1 and columns[0..count] before
 // looking up the row. A valid but inaccessible column must still bind.
-pub fn bind(input: []u8) -> sql.SqlError!Mutation {
+pub fn bind(input: []u8, result: mut Mutation) -> sql.SqlError!void {
     if input.len > sql.MAX_SQL_BYTES { fail sql.SqlError.TooLong }
     mut at: usize = 0
     let command = sql.take(input, mut at)
@@ -48,14 +52,12 @@ pub fn bind(input: []u8) -> sql.SqlError!Mutation {
     } else {
         try require_token(input, mut at, "set")
     }
-    mut result = Mutation {
-        key: 0, expected: 0, count: 0,
-        columns: [WIDTH]usize { repeat 0 }, values: [WIDTH]u64 { repeat 0 },
-    }
+    result.count = 0
+    result.expected = 0
     mut seen = [WIDTH]bool { repeat false }
     while true {
         let column = try payload(sql.take(input, mut at))
-        if seen[column] { fail sql.SqlError.Syntax }
+        if seen[column] or result.count >= ASSIGNMENTS { fail sql.SqlError.Syntax }
         seen[column] = true
         result.columns[result.count] = column
         if !insert {
@@ -93,13 +95,12 @@ pub fn bind(input: []u8) -> sql.SqlError!Mutation {
     mut tail = sql.take(input, mut at)
     if tail == ";" { tail = sql.take(input, mut at) }
     if tail.len != 0 { fail sql.SqlError.Unsupported }
-    return result
 }
 
 // Materialize one complete CBU1 request in scratch. The writer compares
 // versions and handles exact retries before publishing any assignments.
 pub fn compose(mutation: ref Mutation, old: []u8, dest: mut []u8) -> Failure!bool {
-    if dest.len != REQUEST or mutation.count == 0 or mutation.count > WIDTH - 2 { return false }
+    if dest.len != REQUEST or mutation.count == 0 or mutation.count > ASSIGNMENTS { return false }
     if mutation.expected == int.max_value(u64) { return false }
     if mutation.expected != 0 {
         if old.len != REQUEST or bytes.read_le(u64, old, 12) == 0 or bytes.read_le(u64, old, HEADER_BYTES) != mutation.key {
@@ -129,12 +130,20 @@ pub fn compose(mutation: ref Mutation, old: []u8, dest: mut []u8) -> Failure!boo
 }
 
 fn rejected(input: []u8, expected: sql.SqlError) -> bool {
-    let result = bind(input) catch |why| { return why == expected }
+    mut plan = Mutation {
+        key: 0, expected: 0, count: 0,
+        columns: [ASSIGNMENTS]usize { repeat 0 }, values: [ASSIGNMENTS]u64 { repeat 0 },
+    }
+    bind(input, mut plan) catch |why| { return why == expected }
     return false
 }
 
 test "wide SQL writes one version and preserves every unassigned field" {
-    let insert = try bind("INSERT INTO data(c0,c1,c1499,C2,c3) VALUES(7,1,5,6,9);")
+    mut insert = Mutation {
+        key: 0, expected: 0, count: 0,
+        columns: [ASSIGNMENTS]usize { repeat 0 }, values: [ASSIGNMENTS]u64 { repeat 0 },
+    }
+    try bind("INSERT INTO data(c0,c1,c1499,C2,c3) VALUES(7,1,5,6,9);", mut insert)
     assert(insert.count == 3 and insert.columns[0] == 1499 and insert.columns[2] == 3)
     mut heap = system_allocator()
     mut old = try buffer.fill(mut heap, REQUEST, 255 as u8)
@@ -144,9 +153,9 @@ test "wide SQL writes one version and preserves every unassigned field" {
     assert(bytes.read_le(u64, old, 36) == 6 and bytes.read_le(u64, old, REQUEST - 8) == 5)
     for i in 52..REQUEST - 8 { assert(old[i] == 0) }
     bytes.write_le(u64, mut old, 12, 8)
-    let update = try bind("uPdate DATA set C2=0, c1499=18446744073709551615 where c0=7 AND c1=1")
+    try bind("uPdate DATA set C2=0, c1499=18446744073709551615 where c0=7 AND c1=1", mut insert)
     mut row = try buffer.fill(mut heap, REQUEST, 255 as u8)
-    assert(try compose(ref update, old, mut row))
+    assert(try compose(ref insert, old, mut row))
     assert(bytes.read_le(u64, row, 12) == 0 and bytes.read_le(u64, row, 20) == 7)
     assert(bytes.read_le(u64, row, 28) == 2 and bytes.read_le(u64, row, 36) == 0)
     assert(row[44..REQUEST - 8] == old[44..REQUEST - 8])
@@ -154,14 +163,21 @@ test "wide SQL writes one version and preserves every unassigned field" {
     assert(bytes.read_le(u64, old, 36) == 6)
 }
 
-test "wide SQL rejects duplicate and reserved fields before changing scratch" {
+test "wide SQL rejects duplicate and reserved fields" {
     assert(rejected("insert into data(c0,c1,c2,C2) values(1,1,2,2)", sql.SqlError.Syntax))
     assert(rejected("update data set c1499=1,C1499=2 where c0=0 and c1=1", sql.SqlError.Syntax))
     assert(rejected("update data set c0=1 where c0=0 and c1=1", sql.SqlError.Syntax))
     assert(rejected("update data set c1=1 where c0=0 and c1=1", sql.SqlError.Syntax))
     assert(rejected("update data set c02=1 where c0=0 and c1=1", sql.SqlError.UnknownColumn))
     assert(rejected("update data set c1500=1 where c0=0 and c1=1", sql.SqlError.UnknownColumn))
-    mut plan = try bind("insert into data(c0,c1,c2,c3) values(7,1,2,3)")
+}
+
+test "wide SQL refuses damaged plans before changing scratch" {
+    mut plan = Mutation {
+        key: 0, expected: 0, count: 0,
+        columns: [ASSIGNMENTS]usize { repeat 0 }, values: [ASSIGNMENTS]u64 { repeat 0 },
+    }
+    try bind("insert into data(c0,c1,c2,c3) values(7,1,2,3)", mut plan)
     plan.columns[1] = 2
     mut heap = system_allocator()
     mut row = try buffer.fill(mut heap, REQUEST, 99 as u8)
