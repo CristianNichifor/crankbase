@@ -131,7 +131,7 @@ jobs:
           ../crank-lang/crank build engine/row/main.crk --target native --release --memory-limit 1MiB -o "$out"
           wc -c "$out/program"
           python3 benchmarks/test_row.py "$out/program"
-      - name: Recover Row writes across faults and pinned readers
+      - name: Recover Row transactions across conflicts, faults and pinned reads
         id: row_recovery
         run: |
           out="$RUNNER_TEMP/row-store"
@@ -155,6 +155,11 @@ jobs:
           python3 benchmarks/test_row_crashes.py "$out/faults" "$reader" | tee "$out/recovery.txt"
           python3 benchmarks/test_row_schedule.py "$out/faults" "$reader" > "$out/schedule.json"
           python3 -m json.tool "$out/schedule.json" > /dev/null
+          ../crank-lang/crank build engine/row/transaction.crk --target native --release \
+            --memory-limit 1MiB -o "$out/transaction"
+          clang -std=gnu11 -O1 "$out/transaction/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/transaction-faults"
+          python3 benchmarks/test_transactions.py "$out/transaction/program" "$out/transaction-faults"
       - name: Row · coalesce pipelined frames and recover interrupted groups
         id: automatic
         run: |

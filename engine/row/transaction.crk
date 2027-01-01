@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module transaction
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:io"
+import "core:path"
+import frame.{decode, encode, hash_bytes}
+import index.{Change, Lookup, State, empty, apply, changed_after, get}
+import manifest.{Head}
+import publication.{WriteError, initialize, append_group}
+import store.{LOG_BYTES, StoreError, read_head, recover}
+
+// A separate experimental Row store. Retain the original client identity,
+// snapshot and guard in the existing monotonic batch word on disk.
+const MAGIC: u64 = 0x31544243
+const STRIDE: u64 = 1024
+const STRICT: u64 = 512
+const MAX_SNAPSHOT: u64 = 256
+const MAX_KEYS: usize = 16
+const FRAME_BYTES: usize = 440
+const LATEST: u64 = 18446744073709551615
+
+pub error TxError {
+    include WriteError,
+    InvalidRequest,
+    Conflict,
+}
+
+fn word(bytes: []u8, offset: usize) -> TxError!u64 {
+    return try binary.read_u64(bytes, offset, binary.Endian.Little)
+}
+
+pub fn stage(state: mut State, snapshot: u64, strict: bool, changes: []Change) -> TxError!void {
+    if changes.len == 0 or changes.len > MAX_KEYS { fail TxError.BadBatch }
+    if snapshot > state.sequence { fail TxError.FutureSnapshot }
+    if strict and snapshot != state.sequence { fail TxError.Conflict }
+    for change in changes {
+        if try changed_after(ref state, change.key, snapshot) { fail TxError.Conflict }
+    }
+    try apply(mut state, changes)
+}
+
+// recover has already validated lengths, checksums and contiguous order.
+// Compare the whole canonical frame with its original commit sequence,
+// even if later writes have changed every key in the transaction.
+fn retry(log: []u8, identity: u64, changes: []Change) -> TxError!u64 {
+    mut encoded = [FRAME_BYTES]u8 { repeat 0 }
+    mut at: usize = 0
+    while at < log.len {
+        let size = (try word(log, at + 16)) as usize
+        let stored = try word(log, at + 24)
+        if stored == identity {
+            let sequence = try word(log, at + 32)
+            let used = try encode(identity, sequence, changes, mut encoded)
+            if encoded[0..used] == log[at..at + size] { return sequence }
+            fail TxError.Conflict
+        }
+        at += size
+    }
+    fail TxError.Conflict
+}
+
+fn commit(folder: ref host.DirectoryAccess, data: []u8, strict: bool) -> TxError!u64 {
+    let blank = Change { key: 0, value: 0, deleted: false }
+    mut changes = [MAX_KEYS]Change { repeat blank }
+    let request = try decode(data, mut changes)
+    let snapshot = request.sequence - 1
+    if snapshot > MAX_SNAPSHOT or request.batch_id > int.max_value(u64) / STRIDE { fail TxError.InvalidRequest }
+    mut identity = request.batch_id * STRIDE + snapshot
+    if strict { identity += STRICT }
+
+    mut heap = system_allocator()
+    mut bytes = try buffer.fill(mut heap, LOG_BYTES, 0 as u8)
+    let lock = try path.parse(mut heap, "ROW.WRITER")
+    try file_lock.acquire(ref folder, ref lock)
+    defer file_lock.discard(ref folder, ref lock)
+    // Resolve a previous uncertain rename before acknowledging a retry.
+    try dir.sync(ref folder)
+    let head = try current_head(ref folder, snapshot)
+    return try insert(ref folder, head, mut bytes, identity, snapshot, strict, changes[0..request.count])
+}
+
+fn current_head(folder: ref host.DirectoryAccess, snapshot: u64) -> TxError!Head {
+    return read_head(ref folder) catch |why| {
+        if why != StoreError.NotFound { fail why }
+        if snapshot != 0 { fail TxError.FutureSnapshot }
+        return try initialize(ref folder)
+    }
+}
+
+fn insert(folder: ref host.DirectoryAccess, head: Head, bytes: mut []u8, identity: u64, snapshot: u64, strict: bool, changes: []Change) -> TxError!u64 {
+    mut state = empty()
+    let prior = try recover(ref folder, head, mut bytes, mut state, "")
+    if identity / STRIDE <= prior.last / STRIDE {
+        return try retry(bytes[0..head.end], identity, changes)
+    }
+    try stage(mut state, snapshot, strict, changes)
+    mut encoded = [FRAME_BYTES]u8 { repeat 0 }
+    let used = try encode(identity, state.sequence, changes, mut encoded)
+    let next = try append_group(ref folder, head, encoded[0..used], state.sequence)
+    return next.sequence
+}
+
+fn read_points(folder: ref host.DirectoryAccess, data: []u8) -> TxError!void {
+    if data.len < 16 or data.len > 8 * (MAX_KEYS + 1) or data.len % 8 != 0 { fail TxError.InvalidRequest }
+    mut snapshot = try word(data, 0)
+    let count = data.len / 8 - 1
+    let head = try read_head(ref folder)
+    mut heap = system_allocator()
+    mut bytes = try buffer.fill(mut heap, LOG_BYTES, 0 as u8)
+    mut state = empty()
+    let prior = try recover(ref folder, head, mut bytes, mut state, "")
+    if snapshot == LATEST { snapshot = head.sequence }
+    mut results = [MAX_KEYS]Lookup { repeat Lookup { found: false, value: 0 } }
+    for i in 0..count {
+        let key = try word(data, (i + 1) * 8)
+        results[i] = try get(ref state, key, snapshot)
+    }
+    print(snapshot)
+    for result in results[0..count] {
+        if result.found { print(1) } else { print(0) }
+        print(result.value)
+    }
+}
+
+fn run(folder: ref host.DirectoryAccess, input: ref host.Stream) -> TxError!void {
+    mut data = [25 + FRAME_BYTES]u8 { repeat 0 }
+    mut used: usize = 0
+    while used < data.len {
+        let n = try io.read(ref input, mut data[used..])
+        if n == 0 { break }
+        used += n
+    }
+    if used < 24 or used == data.len or try word(data, 0) != MAGIC { fail TxError.InvalidRequest }
+    let end = used - 8
+    if hash_bytes(data[0..end]) != (try word(data, end)) { fail TxError.InvalidRequest }
+    let mode = try word(data, 8)
+    if mode == 0 { return try read_points(ref folder, data[16..end]) }
+    if mode > 2 { fail TxError.InvalidRequest }
+    let sequence = try commit(ref folder, data[16..end], mode == 2)
+    print(sequence)
+}
+
+fn main(system: host.Host) -> i32 {
+    run(ref system.files, ref system.stdin) catch |why| {
+        if why == TxError.Conflict { return 2 }
+        return 1
+    }
+    return 0
+}
+
+test "write conflict rejects the whole batch and strict mode guards disjoint reads" {
+    mut state = empty()
+    let a = Change { key: 4, value: 10, deleted: false }
+    let b = Change { key: 7, value: 3, deleted: false }
+    try stage(mut state, 0, false, [1]Change { a })
+    mut rejected = false
+    stage(mut state, 0, false, [2]Change { b, a }) catch |why| { rejected = why == TxError.Conflict }
+    assert(rejected)
+    assert_equal(state.sequence, 1)
+    assert(!(try get(ref state, 7, 1)).found)
+    mut stale = false
+    stage(mut state, 0, true, [1]Change { b }) catch |why| { stale = why == TxError.Conflict }
+    assert(stale)
+    try stage(mut state, 0, false, [1]Change { b })
+    assert_equal(state.sequence, 2)
+    assert(!(try get(ref state, 7, 1)).found)
+    assert_equal((try get(ref state, 7, 2)).value, 3)
+}

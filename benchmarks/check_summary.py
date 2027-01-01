@@ -11,7 +11,7 @@ import re
 CHECKS = {
     "backends": "Column formatting, types, backend agreement and benchmark tests",
     "row": "Row batch replay and historical reads",
-    "row_recovery": "Row recovery, grouped writes and pinned readers",
+    "row_recovery": "Row recovery, grouped writes, transaction conflicts and pinned reads",
     "automatic": "Automatic Row grouping and recovery",
     "hybrid": "Hybrid wide-row log recovery and replay",
     "row_tcp": "Row loopback inserts and retries",

@@ -259,3 +259,82 @@ can reject a pending group and ends the session. If a reply is lost,
 retry unacknowledged frames in order with the same bytes. This mode has
 one input stream, no collection timer and no cross-connection scheduler.
 The existing fixed limits on keys, versions and WAL length still apply.
+
+## Experimental guarded transactions
+
+The [transaction executable](../engine/row/transaction.crk) accepts a
+single request on stdin in an isolated Row directory. Use only this
+writer in that directory. It shares the Row frame and manifest format
+but reserves part of the batch identifier for transaction metadata.
+The default writer has no knowledge of that convention.
+
+A read opens one manifest and checks its entire committed prefix. It
+returns the values for 1–16 keys at one sequence, in request order. A
+client can pass that sequence to subsequent reads and to a commit. All
+versions remain addressable until the bounded store fills. The prototype
+has no snapshot expiration, compaction, session or transaction spanning
+multiple stores.
+
+A commit carries 1–16 distinct changes. The single writer recovers the
+committed state and checks the requested snapshot before staging any
+changes. Choose one of two conflict rules.
+
+| Mode | Admission rule |
+| --- | --- |
+| 1 · Snapshot | Reject the whole batch if any written key has a version newer than the snapshot. Deletion of an absent key and restoration of an old value both count as changes. Disjoint writers can commit from the same snapshot. |
+| 2 · Strict | Require the snapshot to equal the current sequence. This protects read-dependent writes against intervening changes, including changes to keys outside the write set. It can also reject unrelated work. |
+
+Snapshot mode allows write skew when decisions depend on different keys.
+Use strict mode for every participant in a read-dependent invariant.
+After a conflict, read again and recompute the transaction. The first
+commit in a fresh directory starts at snapshot zero. After initialization
+a read at zero returns misses.
+
+The entire accepted batch occupies one Row WAL frame and advances the
+sequence by one. The writer syncs the WAL, replaces the manifest and
+syncs the directory before acknowledging. A reader racing publication
+can see the new manifest before the writer receives its final sync
+result. Resolve lost acknowledgements with an exact retry. As with the
+original writer, stale writer markers require explicit operator recovery.
+
+### Request and reply
+
+Use little-endian u64 words. Start with magic `0x31544243` (CBT1) and
+the mode. Finish with the existing FNV-1a checksum over every preceding
+byte, including the mode. EOF terminates the request. This detects
+accidental damage and provides no authentication.
+
+- Mode zero takes a snapshot followed by the keys. Use the maximum u64
+  to select the latest committed snapshot. Success prints the actual
+  sequence, then a found flag and a value for each key. Missing keys
+  return two zeros. Every number occupies one line.
+- Modes one and two take a complete checksummed Row frame as the payload.
+  Put a globally increasing client identity in the batch word and the
+  requested snapshot plus one in the sequence word. Identities range
+  from 1 through 2⁵⁴−1. On disk, the batch word becomes
+  `identity × 1024 + snapshot + (512 if strict else 0)`. The sequence word
+  holds the assigned commit sequence. The existing limit of 256 versions
+  bounds the snapshot. A successful response prints the original commit
+  sequence even for an exact retry after later commits.
+- Exit 2 with empty stdout indicates a conflict, including an out-of-order
+  identity or a changed retry. Exit 1 covers invalid input, capacity,
+  lock and I/O errors. An I/O error can leave the outcome uncertain.
+
+### Recovery checks
+
+The [native fixture](../benchmarks/test_transactions.py) compares seeded
+interleaved snapshot histories with a serial model and pauses a reader
+after opening its manifest through two new publications. It injects
+28 separate faults on the second transaction, checks all mutated keys
+before retry and compares the recovered files to an uninterrupted run.
+These cases run within a native method and are separate from the fixed
+CI trace totals.
+
+```bash
+out=$(mktemp -d)
+../crank-column/crank build engine/row/transaction.crk --target native --release \
+  --memory-limit 1MiB -o "$out/transaction"
+clang -std=gnu11 -O1 "$out/transaction/module.c" benchmarks/faults.c \
+  -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/transaction-faults"
+python3 benchmarks/test_transactions.py "$out/transaction/program" "$out/transaction-faults"
+```
