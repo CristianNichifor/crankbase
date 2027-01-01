@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Single-value native oracle adapter for the experimental byte codec.
+import "core:binary"
+import "core:host"
+import "core:io"
+import catalog_values.{MAX_VALUE_BYTES}
+import symbol_table.{MAX_DICTIONARY, MAX_ENCODED, MAX_NEEDLE, dictionary_size, encode, decode, contains}
+
+const MAX_REQUEST: usize = 1 + MAX_DICTIONARY + 4 + MAX_ENCODED + 2 + MAX_NEEDLE
+
+fn run(system: host.Host, request: []u8) -> i32 {
+    if request.len < 6 { return 1 }
+    let command = request[0]
+    let length = dictionary_size(request[1..]) catch { return 1 }
+    let dictionary = request[1..1 + length]
+    let count = binary.read_u32(request, 1 + length, binary.Endian.Little) catch { return 1 }
+    let start = 1 + length + 4
+    if count as usize > request.len - start { return 1 }
+    let end = start + count as usize
+    let data = request[start..end]
+    if command == 'Q' {
+        let size = binary.read_u16(request, end, binary.Endian.Little) catch { return 1 }
+        if end + 2 + size as usize != request.len { return 1 }
+        let found = contains(dictionary, data, request[end + 2..]) catch { return 1 }
+        mut result = [1]u8 { 0 }
+        if found { result[0] = 1 }
+        io.write_stream(ref system.stdout, result) catch { return 1 }
+        return 0
+    }
+    if end != request.len { return 1 }
+    mut heap = system_allocator()
+    if command == 'E' {
+        mut encoded = buffer.fill(mut heap, MAX_ENCODED, 0 as u8) catch { return 1 }
+        let used = encode(dictionary, data, mut encoded) catch { return 1 }
+        io.write_stream(ref system.stdout, encoded[0..used]) catch { return 1 }
+        return 0
+    }
+    if command == 'D' {
+        mut decoded = buffer.fill(mut heap, MAX_VALUE_BYTES, 0 as u8) catch { return 1 }
+        let used = decode(dictionary, data, mut decoded) catch { return 1 }
+        io.write_stream(ref system.stdout, decoded[0..used]) catch { return 1 }
+        return 0
+    }
+    return 1
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut request = buffer.fill(mut heap, MAX_REQUEST + 1, 0 as u8) catch { return 1 }
+    mut used: usize = 0
+    while used < request.len {
+        let count = io.read(ref system.stdin, mut request[used..]) catch { return 1 }
+        if count == 0 { return run(move system, request[0..used]) }
+        used += count
+    }
+    return 1
+}

@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:c1c04854842f3b0a06fcb99840f98923bba7db41378b8a037bc1f9ca731fadf0"
+tree = "sha256:270ea6e97eb5565c4080aa58197ff53546bd7c866a34453d4f7c0df950aa36b9"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["byte_shuffle.crk", "sha256:815e7d896c7310133223398fd67e76eb1ffb6f4affd14d8ee39abed9ba64ceeb"],
@@ -70,6 +70,8 @@ files = [
   ["string_dictionary.crk", "sha256:3b372448a862bcaf45f5d4a92188d1a78bd5cc7a3e7abfa9ca05507b29ac0c5d"],
   ["string_dictionary_tool.crk", "sha256:68452efcae27594bcac4b14c6f301d3a625b33efd9e712f87b7d983822515a4d"],
   ["stripes.crk", "sha256:237f2a1d8e29b9666cc2a5db4a5b21bd61e34d82d0b5f07989fa13c77be95416"],
+  ["symbol_table.crk", "sha256:f6bc8282ab049d29206dc101322bb4029fa1be2efd164cd1890046d98dfefc3d"],
+  ["symbol_table_tool.crk", "sha256:8896d03c024e3e5dd82d5d19af6331b11d639304dce7910bc95e7961bde84535"],
   ["tail.crk", "sha256:dc290b3bd75e5a52d83dcfc34d54a0c2883e6f6b3e55da4268ff84cff71abb72"],
   ["timed.crk", "sha256:85a94d35c1f818892a2caa00d19ee9cc8a40d4dde0b283f52944dba9337235a0"],
   ["transpose.crk", "sha256:9f39d93bb4f746fd603e8898b5dbd98305109480e882698fae90cde997561778"],

@@ -197,3 +197,20 @@ bitmap takes 232 bytes per page. Sharing loses for one page and wins
 for two in this fixture. A separate case with unused global entries
 favors local dictionaries. These are codec bytes only. No MANIFEST
 publication, dictionary file or reclamation policy is implemented.
+
+## Substring symbols
+
+The [symbol experiment](../engine/column/symbol_table.crk) accepts
+one byte string and a caller-supplied dictionary with up to 254
+distinct symbols of two through eight bytes. Longest match wins.
+IDs start at zero. Code 254 is reserved and 255 escapes the next
+literal byte. A value can expand to twice its original size, so a
+storage decision would have to compare both the encoded length
+and the amortized dictionary cost with plain bytes.
+
+A search consumes decoded bytes incrementally with a bounded
+prefix table for needles up to 256 bytes. A match can begin within
+a symbol and end inside another one. The reader still checks the
+remaining codes and canonical token boundaries before returning
+success. Semantics are binary substring containment. SQL pattern
+matching, dictionary training and FSST interchange remain open.

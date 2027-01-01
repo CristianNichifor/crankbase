@@ -229,6 +229,8 @@ jobs:
           python3 benchmarks/test_typed_delta.py ../crank-lang "$out"
           ../crank-lang/crank build engine/column/shared_dictionary_tool.crk --target native --release --memory-limit 1MiB -o "$out/shared_dictionary_tool"
           python3 benchmarks/test_shared_dictionary.py ../crank-lang "$out"
+          ../crank-lang/crank build engine/column/symbol_table_tool.crk --target native --release --memory-limit 1MiB -o "$out/symbol_table_tool"
+          python3 benchmarks/test_symbol_table.py ../crank-lang "$out"
           python3 benchmarks/test_typed_publication.py ../crank-lang "$out"
       - name: Reopen immutable snapshots and reject corrupt files
         id: snapshots
