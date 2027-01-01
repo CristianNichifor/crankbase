@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 // Version 1, one exclusive writer, no rotation. All words are LE u64.
 // WAL = CBIW0001, store ID, epoch, then indexed records.
-// HEAD = CBIH0001, ID, epoch, committed LSN, WAL bytes, prefix digest,
+// HEAD = CBIH0001 (CBIG0001 after grouped upgrade), ID, epoch, committed LSN, WAL bytes, prefix digest,
 // XXH64 of the preceding 48 bytes. The digest starts at XXH64(header).
 module indexed_anchor
 import "core:bytes"
@@ -11,6 +11,7 @@ import "core:host"
 import "core:path"
 import xxh64.{digest64}
 
+pub const BATCH_LIMIT: usize = 32
 pub const RECORD: usize = 40
 pub const LIMIT: u64 = 65536
 pub const HEADER: usize = 24
@@ -18,7 +19,7 @@ const HEAD: usize = 56
 const EPOCH: u64 = 1
 
 pub error AnchorError { include fs.Error, include path.Error, InvalidAnchor }
-pub type Boundary { id: u64, high: u64, digest: u64 }
+pub type Boundary { id: u64, high: u64, digest: u64, grouped: bool }
 pub type Prefix { bound: Boundary, data: Buffer(u8), repair: bool }
 
 fn length(high: u64) -> u64 {
@@ -34,7 +35,8 @@ fn chain(previous: u64, record: []u8) -> u64 {
 
 fn publish_head(folder: ref host.DirectoryAccess, bound: Boundary) -> AnchorError!void {
     mut data = [HEAD]u8 { repeat 0 }
-    let magic: []u8 = "CBIH0001"
+    mut magic: []u8 = "CBIH0001"
+    if bound.grouped { magic = "CBIG0001" }
     for i in 0..8 { data[i] = magic[i] }
     bytes.write_le(u64, mut data, 8, bound.id)
     bytes.write_le(u64, mut data, 16, EPOCH)
@@ -64,7 +66,7 @@ pub fn initialize(folder: ref host.DirectoryAccess, id: u64) -> AnchorError!void
     let name = try path.parse(mut heap, "ANCHORED.WAL")
     try dir.replace_file(ref folder, ref name, data)
     try dir.sync(ref folder)
-    try publish_head(ref folder, Boundary { id, high: 0, digest: digest64(data) })
+    try publish_head(ref folder, Boundary { id, high: 0, digest: digest64(data), grouped: false })
 }
 
 fn read_head(folder: ref host.DirectoryAccess) -> AnchorError!Boundary {
@@ -77,12 +79,13 @@ fn read_head(folder: ref host.DirectoryAccess) -> AnchorError!Boundary {
     try fs.read_exact(mut file, mut data)
     let id = bytes.read_le(u64, data, 8)
     let high = bytes.read_le(u64, data, 24)
-    if data[0..8] != "CBIH0001" or id == 0 or bytes.read_le(u64, data, 16) != EPOCH or
+    let grouped = data[0..8] == "CBIG0001"
+    if (!grouped and data[0..8] != "CBIH0001") or id == 0 or bytes.read_le(u64, data, 16) != EPOCH or
     high > LIMIT or bytes.read_le(u64, data, 32) != length(high) or
     bytes.read_le(u64, data, 48) != digest64(data[0..48]) {
         fail AnchorError.InvalidAnchor
     }
-    return Boundary { id, high, digest: bytes.read_le(u64, data, 40) }
+    return Boundary { id, high, digest: bytes.read_le(u64, data, 40), grouped }
 }
 
 fn check_header(data: []u8, id: u64) -> AnchorError!void {
@@ -92,7 +95,18 @@ fn check_header(data: []u8, id: u64) -> AnchorError!void {
 }
 
 pub fn load_prefix(folder: ref host.DirectoryAccess) -> AnchorError!Prefix {
+    return try load_bounded(ref folder, false)
+}
+
+pub fn load_grouped(folder: ref host.DirectoryAccess) -> AnchorError!Prefix {
+    return try load_bounded(ref folder, true)
+}
+
+fn load_bounded(folder: ref host.DirectoryAccess, allow_grouped: bool) -> AnchorError!Prefix {
     let bound = try read_head(ref folder)
+    if bound.grouped and !allow_grouped { fail AnchorError.InvalidAnchor }
+    mut rows: usize = 1
+    if bound.grouped { rows = BATCH_LIMIT }
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "ANCHORED.WAL")
     mut file = try dir.open_read(ref folder, ref name)
@@ -100,7 +114,7 @@ pub fn load_prefix(folder: ref host.DirectoryAccess) -> AnchorError!Prefix {
     let actual = try fs.size(ref file)
     let committed = length(bound.high)
     // At most one append can be in flight. Never promote it on recovery.
-    if actual < committed or actual > committed + RECORD as u64 or actual > length(LIMIT) {
+    if actual < committed or actual > committed + (rows * RECORD) as u64 or actual > length(LIMIT) {
         fail AnchorError.InvalidAnchor
     }
     mut data = try buffer.fill(mut heap, committed as usize, 0 as u8)
@@ -127,6 +141,16 @@ pub fn stabilize(folder: ref host.DirectoryAccess, prefix: ref Prefix) -> Anchor
     try dir.sync(ref folder)
 }
 
+// Only after normal validation, semantic replay and any tail repair.
+// The checksummed HEAD carries the format distinction across every commit.
+pub fn mark_grouped(folder: ref host.DirectoryAccess, bound: Boundary) -> AnchorError!Boundary {
+    if bound.grouped { return bound }
+    mut next = bound
+    next.grouped = true
+    try publish_head(ref folder, next)
+    return next
+}
+
 fn append_synced(file: mut host.FileAccess, high: u64, record: []u8) -> AnchorError!void {
     if try fs.size(ref file) != length(high) { fail AnchorError.InvalidAnchor }
     try fs.write(mut file, record)
@@ -134,12 +158,30 @@ fn append_synced(file: mut host.FileAccess, high: u64, record: []u8) -> AnchorEr
 }
 
 pub fn commit(folder: ref host.DirectoryAccess, bound: Boundary, record: []u8) -> AnchorError!Boundary {
+    if record.len != RECORD { fail AnchorError.InvalidAnchor }
+    return try commit_group(ref folder, bound, record)
+}
+
+// One contiguous WAL append and one durable HEAD for all admitted records.
+pub fn commit_group(folder: ref host.DirectoryAccess, bound: Boundary, records: []u8) -> AnchorError!Boundary {
+    if records.len == 0 or records.len % RECORD != 0 or records.len > BATCH_LIMIT * RECORD {
+        fail AnchorError.InvalidAnchor
+    }
+    let count = records.len / RECORD
+    if (count > 1 and !bound.grouped) or bound.high > LIMIT - count as u64 { fail AnchorError.InvalidAnchor }
+    mut next = bound
+    for i in 0..count {
+        let row = records[i * RECORD..(i + 1) * RECORD]
+        next.high += 1
+        if bytes.read_le(u64, row, 0) != next.high { fail AnchorError.InvalidAnchor }
+        next.digest = chain(next.digest, row)
+    }
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "ANCHORED.WAL")
     // Both append and replace_file can create missing files. Verify the
     // established pair before advancing under the exclusive writer lock.
     let current = try read_head(ref folder)
-    if current.id != bound.id or current.high != bound.high or current.digest != bound.digest {
+    if current.id != bound.id or current.high != bound.high or current.digest != bound.digest or current.grouped != bound.grouped {
         fail AnchorError.InvalidAnchor
     }
     mut existing = try dir.open_read(ref folder, ref name)
@@ -148,11 +190,10 @@ pub fn commit(folder: ref host.DirectoryAccess, bound: Boundary, record: []u8) -
     try fs.read_exact(mut existing, mut header)
     try check_header(header, bound.id)
     mut file = try dir.append(ref folder, ref name)
-    let written = append_synced(mut file, bound.high, record)
+    let written = append_synced(mut file, bound.high, records)
     let closed = fs.close(move file)
     try written
     try closed
-    let next = Boundary { id: bound.id, high: bound.high + 1, digest: chain(bound.digest, record) }
     try publish_head(ref folder, next)
     return next
 }
