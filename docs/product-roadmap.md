@@ -26,6 +26,23 @@ retry windows, backups and recovery no longer reference it. Count memory
 for active rows, metadata, queues, background work and foreign allocations
 separately. Bound every queue and define its overload behavior.
 
+## Concurrent SQL qualification
+
+[Three-stream workload and limitations](htap.md)
+
+| Step | Evidence gate |
+| --- | --- |
+| P0.1 | Route Simple Query reads and writes through the bounded hot index and recover all 4,096 keys |
+| P0.2 | Reject reads ahead of the published LSN and verify acknowledged values from a second connection |
+| P0.3 | Check grouped SUM, COUNT and exact rounded AVG with overflow and capacity cases |
+| P0.4 | Verify conditional c2 deltas, retries, sync errors and restart in the isolated log |
+| P0.5 | Verify overlapping writes, grouped queries and independent post-acknowledgement reads |
+| P0.6 | Replay the same schedule against PostgreSQL and ClickHouse with explicit storage differences |
+
+The bounded gates precede full qualification. Repeat on the integrated
+CBJ2 and PAX path at 100 million rows, with 32 to 64 writers, background
+export and independent correctness checks before claiming full scale.
+
 ## Implementation queue
 
 Each row is a cohesive PR candidate. The numbers identify the 24 work

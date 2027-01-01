@@ -17,7 +17,7 @@ on:
       profile:
         description: Select a workload. Endurance requires dev and the pinned compiler.
         type: choice
-        options: [chunk, full, scale-sim, realistic, integer, cold, sparse, choice, macos-intel, endurance]
+        options: [chunk, full, scale-sim, realistic, integer, cold, sparse, choice, htap, macos-intel, endurance]
         default: chunk
       databases:
         description: Compare persisted CLI reads with DuckDB and ClickHouse on the chunk profile
@@ -419,8 +419,86 @@ jobs:
           path: ${{ runner.temp }}/integer-proof/
           if-no-files-found: error
           retention-days: 14
+  htap:
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'htap'
+    name: Linux · concurrent SQL visibility on three engines
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: crankbase
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      ENGINE_REV: ${{ needs.check.outputs.engine }}
+      COMPILER_REV: ${{ needs.check.outputs.compiler }}
+      PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chunk' }}
+    steps:
+      - name: Check out the tested engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crankbase
+          ref: ${{ env.ENGINE_REV }}
+          persist-credentials: false
+      - name: Check out the matching Crank compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: CristianNichifor/crank-lang
+          path: crank-lang
+          ref: ${{ env.COMPILER_REV }}
+          persist-credentials: false
+      - name: Verify revisions
+        run: |
+          git log -1 --format=%H
+          git -C ../crank-lang log -1 --format=%H
+          test "$(git rev-parse HEAD)" = "$ENGINE_REV"
+          test "$(git -C ../crank-lang rev-parse HEAD)" = "$COMPILER_REV"
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.14.0'
+      - name: Install LLVM from the compiler's signed repository configuration
+        working-directory: crank-lang
+        run: |
+          bash scripts/ci_llvm_repository.sh
+          sudo apt-get -o Acquire::Retries=6 install --no-install-recommends -y clang-22 lld-22 libclang-rt-22-dev
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Build indexed service and install benchmark-only clients
+        run: |
+          set -euo pipefail
+          ../crank-lang/crank build engine/hybrid/pg_indexed.crk --target native --release --memory-limit 8MiB -o "$RUNNER_TEMP/pg-indexed"
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            sudo apt-get -o Acquire::Retries=6 install --no-install-recommends -y postgresql-16
+          fi
+          bash benchmarks/database_tools.sh "$RUNNER_TEMP/htap-tools"
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes --target "$RUNNER_TEMP/htap-driver" -r benchmarks/pgx/requirements.txt
+      - name: Run concurrent SQL streams on each engine
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/htap-tools:/usr/lib/postgresql/16/bin:$PATH"
+          export PYTHONPATH="$RUNNER_TEMP/htap-driver"
+          out="$RUNNER_TEMP/htap-proof"
+          mkdir "$out"
+          for engine in crankbase postgres clickhouse; do
+            args=()
+            if [[ "$engine" == crankbase ]]; then
+              args=(--compiler ../crank-lang --program "$RUNNER_TEMP/pg-indexed/program")
+            fi
+            python3 benchmarks/htap.py --engine "$engine" --profile hosted --revision "$ENGINE_REV" --compiler-sha "$COMPILER_REV" "${args[@]}" --output "$out/$engine.json"
+          done
+      - name: Validate overlap and visibility across all receipts
+        run: |
+          python3 benchmarks/htap_report.py "$RUNNER_TEMP/htap-proof" --revision "$ENGINE_REV" --compiler-sha "$COMPILER_REV" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive the htap control receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: crankbase-htap-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/htap-proof/
+          if-no-files-found: error
+          retention-days: 14
   measure:
-    if: github.event_name != 'workflow_dispatch' || (inputs.profile != 'macos-intel' && inputs.profile != 'endurance' && inputs.profile != 'realistic' && inputs.profile != 'sparse' && inputs.profile != 'choice' && inputs.profile != 'cold' && inputs.profile != 'integer')
+    if: github.event_name != 'workflow_dispatch' || (inputs.profile != 'macos-intel' && inputs.profile != 'endurance' && inputs.profile != 'realistic' && inputs.profile != 'sparse' && inputs.profile != 'htap' && inputs.profile != 'choice' && inputs.profile != 'cold' && inputs.profile != 'integer')
     name: ${{ format('Linux · {0} measurements', inputs.profile || 'chunk') }}
     needs: check
     runs-on: ubuntu-24.04
