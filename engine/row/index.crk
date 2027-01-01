@@ -235,3 +235,26 @@ test "key limit rejects a whole batch before changing state" {
     }
     assert(!(try get(ref keys, 1000, 8)).found)
 }
+
+// Compare sequence numbers rather than values. A delete of an absent
+// key and a change followed by a restore both invalidate a stale writer.
+pub fn changed_after(state: ref State, key: u64, snapshot: u64) -> RowError!bool {
+    if snapshot > state.sequence { fail RowError.FutureSnapshot }
+    let position = locate(ref state, key)
+    if position == state.key_count or state.keys[position] != key { return false }
+    return state.versions[state.heads[position]].sequence > snapshot
+}
+
+test "point conflict detection includes absent tombstones and restored values" {
+    mut state = empty()
+    let a = Change { key: 12, value: 4, deleted: false }
+    let b = Change { key: 12, value: 5, deleted: false }
+    let gone = Change { key: 3, value: 0, deleted: true }
+    try apply(mut state, [1]Change { a })
+    try apply(mut state, [1]Change { b })
+    try apply(mut state, [2]Change { a, gone })
+    assert(try changed_after(ref state, 12, 1))
+    assert(try changed_after(ref state, 3, 2))
+    assert(!try changed_after(ref state, 4, 0))
+    assert(!try changed_after(ref state, 12, 3))
+}
