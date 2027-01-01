@@ -454,6 +454,8 @@ jobs:
           python3 benchmarks/test_live_groups.py ../crank-lang "$out"
           python3 benchmarks/test_group_publication.py ../crank-lang "$out"
           python3 benchmarks/test_pg_current.py ../crank-lang "$out"
+          ../crank-lang/crank build engine/transactions/pg_txn.crk --target native --release --memory-limit 8MiB -o "$out/pg_txn"
+          python3 benchmarks/test_pg_txn.py ../crank-lang "$out"
           python3 benchmarks/test_pg_indexed.py ../crank-lang "$out"
           python3 benchmarks/test_pg_anchored.py ../crank-lang "$out"
           for entry in backup_anchored restore_anchored; do

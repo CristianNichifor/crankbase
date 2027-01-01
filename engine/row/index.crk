@@ -134,6 +134,25 @@ pub fn get(state: ref State, key: u64, at: u64) -> RowError!Lookup {
     return Lookup { found: false, value: 0 }
 }
 
+// Count committed versions at a pinned sequence, including overwrites
+// with identical values. Zero denotes an absent key.
+pub fn version_at(state: ref State, key: u64, at: u64) -> RowError!u64 {
+    if at > state.sequence { fail RowError.FutureSnapshot }
+    let position = locate(ref state, key)
+    if position == state.key_count or state.keys[position] != key { return 0 }
+    mut version = state.heads[position]
+    mut count: u64 = 0
+    while version != NO_VERSION {
+        let item = state.versions[version]
+        if item.sequence <= at {
+            if item.deleted { break }
+            count += 1
+        }
+        version = item.previous
+    }
+    return count
+}
+
 fn apply_error(state: mut State, changes: []Change, expected: RowError) -> bool {
     apply(mut state, changes) catch |why| { return why == expected }
     return false
@@ -257,4 +276,19 @@ test "point conflict detection includes absent tombstones and restored values" {
     assert(try changed_after(ref state, 3, 2))
     assert(!try changed_after(ref state, 4, 0))
     assert(!try changed_after(ref state, 12, 3))
+}
+
+test "per-key SQL versions count identical writes at a snapshot and reset on deletion" {
+    mut state = empty()
+    let row = Change { key: 3, value: 7, deleted: false }
+    let removed = Change { key: 3, value: 0, deleted: true }
+    try apply(mut state, [1]Change { row })
+    try apply(mut state, [1]Change { row })
+    try apply(mut state, [1]Change { removed })
+    try apply(mut state, [1]Change { row })
+    assert_equal(try version_at(ref state, 3, 0), 0)
+    assert_equal(try version_at(ref state, 3, 1), 1)
+    assert_equal(try version_at(ref state, 3, 2), 2)
+    assert_equal(try version_at(ref state, 3, 3), 0)
+    assert_equal(try version_at(ref state, 3, 4), 1)
 }
