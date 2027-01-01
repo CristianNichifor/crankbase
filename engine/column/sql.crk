@@ -177,6 +177,43 @@ pub fn bind(input: []u8, columns: usize) -> SqlError!Plan {
     return try bind_values(result, empty[0..0])
 }
 
+pub type GroupedPlan {
+    group_column: usize
+    value_column: usize
+    kind: Kind
+}
+
+// The grouped experiment has its own entry point. The executor checks
+// the actual snapshot width and grant. COUNT(*) has no value column.
+pub fn parse_grouped(text: []u8) -> SqlError!GroupedPlan {
+    if text.len > MAX_SQL_BYTES { fail SqlError.TooLong }
+    mut at: usize = 0
+    let command = take(text, mut at)
+    if command.len == 0 { fail SqlError.Syntax }
+    if !matches(command, "select") { fail SqlError.Unsupported }
+    let group_column = try resolve(take(text, mut at), COLUMNS)
+    if take(text, mut at) != "," { fail SqlError.Syntax }
+    let aggregate = take(text, mut at)
+    if !matches(aggregate, "sum") and !matches(aggregate, "count") { fail SqlError.Unsupported }
+    if take(text, mut at) != "(" { fail SqlError.Syntax }
+    let arg = take(text, mut at)
+    mut plan = GroupedPlan { group_column, value_column: 0, kind: Kind.Count }
+    if matches(aggregate, "sum") {
+        plan.kind = Kind.Sum
+        plan.value_column = try resolve(arg, COLUMNS)
+    } else if arg != "*" {
+        fail SqlError.Unsupported
+    }
+    if take(text, mut at) != ")" or !matches(take(text, mut at), "from") { fail SqlError.Syntax }
+    if !matches(take(text, mut at), "data") { fail SqlError.UnknownTable }
+    if !matches(take(text, mut at), "group") or !matches(take(text, mut at), "by") { fail SqlError.Syntax }
+    if try resolve(take(text, mut at), COLUMNS) != group_column { fail SqlError.Unsupported }
+    mut tail = take(text, mut at)
+    if tail == ";" { tail = take(text, mut at) }
+    if tail.len != 0 { fail SqlError.Unsupported }
+    return plan
+}
+
 // Bind only the two row mutations used by the live SQL endpoint. Keeping this
 // separate from SELECT plans prevents partially supported SQL from becoming a
 // write operation.
@@ -351,4 +388,48 @@ test "byte limit includes whitespace and embedded NUL terminates nothing" {
     assert(rejected(raw[0..text.len + 1], 1, SqlError.Unsupported))
     raw[text.len] = 255
     assert(rejected(raw[0..text.len + 1], 1, SqlError.Unsupported))
+}
+
+fn rejected_grouped(text: []u8, expected: SqlError) -> bool {
+    let result = parse_grouped(text) catch |why| { return why == expected }
+    return false
+}
+
+test "grouped SELECT binds exactly one key and one integer aggregate" {
+    let sum = try parse_grouped(" SElect C1499,sUm ( c0 )\r\nfrom DATA group\tby c1499; ")
+    assert(sum.kind == Kind.Sum and sum.group_column == 1499 and sum.value_column == 0)
+    let same = try parse_grouped("select c2,sum(c2) from data group by c2")
+    assert(same.kind == Kind.Sum and same.group_column == 2 and same.value_column == 2)
+    let query: []u8 = "SELECT c7, COUNT(*) FROM data GROUP BY C7"
+    let count = try parse_grouped(query)
+    assert(count.kind == Kind.Count and count.group_column == 7 and count.value_column == 0)
+    assert(rejected(query, COLUMNS, SqlError.Syntax))
+    assert(rejected_mutation(query, SqlError.Unsupported))
+}
+
+test "grouped grammar rejects mismatched keys, unsupported clauses and partial input" {
+    assert(rejected_grouped("", SqlError.Syntax))
+    assert(rejected_grouped("select c1, sum(c2) from data group by c2", SqlError.Unsupported))
+    assert(rejected_grouped("select c1500, count(*) from data group by c1500", SqlError.UnknownColumn))
+    assert(rejected_grouped("select c1, sum(c01) from data group by c1", SqlError.UnknownColumn))
+    assert(rejected_grouped("select c1, sum(c1500) from data group by c1", SqlError.UnknownColumn))
+    assert(rejected_grouped("select c1, sum(c0) from data group by c01", SqlError.UnknownColumn))
+    assert(rejected_grouped("select c1, count(c2) from data group by c1", SqlError.Unsupported))
+    assert(rejected_grouped("select c1, sum(c2) from other group by c1", SqlError.UnknownTable))
+    assert(rejected_grouped("select c1, count(*) from data", SqlError.Syntax))
+    assert(rejected_grouped("select c1 count(*) from data group by c1", SqlError.Syntax))
+    assert(rejected_grouped("select c1, avg(c2) from data group by c1", SqlError.Unsupported))
+    assert(rejected_grouped("select c1, sum(c2) from data group by c1,c2", SqlError.Unsupported))
+    assert(rejected_grouped("select c1, count(*) from data group by c1 limit 1", SqlError.Unsupported))
+    assert(rejected_grouped("select c1, count(*) from data group by c1; select c1 from data", SqlError.Unsupported))
+}
+
+test "grouped grammar observes byte limits and end of input" {
+    mut raw = [MAX_SQL_BYTES + 1]u8 { repeat 32 }
+    let text: []u8 = "select c0, sum(c1499) from data group by c0;"
+    for i in 0..text.len { raw[i] = text[i] }
+    assert_equal((try parse_grouped(raw[0..MAX_SQL_BYTES])).value_column, 1499)
+    assert(rejected_grouped(raw, SqlError.TooLong))
+    raw[text.len] = 0
+    assert(rejected_grouped(raw[0..text.len + 1], SqlError.Unsupported))
 }

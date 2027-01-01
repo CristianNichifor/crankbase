@@ -419,7 +419,7 @@ jobs:
           out="$RUNNER_TEMP/hybrid"
           ../crank-lang/crank build engine/hybrid/tenants.crk --target native --release --memory-limit 8MiB -o "$out/tenants"
           python3 benchmarks/test_tenants.py ../crank-lang "$out/tenants/program"
-      - name: Hybrid · verify current SQL, scoped writes and pgwire history across cutovers
+      - name: Hybrid · verify concurrent SQL, grouped reads and pgwire history across cutovers
         id: mixed
         run: |
           out="$RUNNER_TEMP/hybrid/generations"
@@ -427,6 +427,9 @@ jobs:
           python3 benchmarks/test_current_sql.py ../crank-lang "$out/query_server/program" "$out/query_server/gate"
           python3 benchmarks/test_current_oracle.py ../crank-lang "$out"
           python3 benchmarks/test_sql_mutations.py ../crank-lang "$out"
+          python3 benchmarks/test_live_concurrency.py ../crank-lang "$out"
+          python3 benchmarks/test_live_groups.py ../crank-lang "$out"
+          python3 benchmarks/test_group_publication.py ../crank-lang "$out"
           python3 benchmarks/test_index_snapshot.py ../crank-lang "$out"
           python3 benchmarks/test_indexed_current.py ../crank-lang "$out"
           python3 benchmarks/test_indexed_server.py ../crank-lang "$out"

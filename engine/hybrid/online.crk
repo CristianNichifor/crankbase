@@ -211,15 +211,15 @@ impl Writer for QueryOnline {
     fn response_capacity() -> usize { return CLIENTS * QUERY }
 
     fn reply_size(self: ref QueryOnline, request: []u8) -> usize {
-        if valid_header_for(request, "CQL1") { return QUERY }
+        if valid_header_for(request, "CQL1") or valid_header_for(request, "CGQ1") { return QUERY }
         if valid_header_for(request, "CQM1") { return LONG }
         if valid_update(request) { return LONG }
         return 0
     }
 
     fn submit(self: mut QueryOnline, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
-        if request[0..4] == "CQL1" {
-            if kind != QUERY or !valid_for(request, "CQL1") { return Reply { accepted: false, sequence: 0 } }
+        if request[0..4] == "CQL1" or request[0..4] == "CGQ1" {
+            if kind != QUERY or !valid_for(request, request[0..4]) { return Reply { accepted: false, sequence: 0 } }
             return Reply { accepted: true, sequence: 0 }
         }
         if request[0..4] == "CQM1" {
