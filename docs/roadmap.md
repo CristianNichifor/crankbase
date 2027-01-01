@@ -9,6 +9,8 @@ proceed in parallel without delaying this milestone.
 
 [Architecture, cost model and next experiments](architecture.md)
 
+[Eight-hour plan · 16 PRs for storage, scale, permissions and native SQL](p0-eight-hours.md)
+
 [Single-shard execution and optional adapters](adapters.md)
 
 [Bounded request admission and socket capacity](service.md#bounded-peer-admission)

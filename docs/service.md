@@ -382,3 +382,20 @@ The report separates journal, switch and export calls. It bounds overlap
 when short writes share one trace entry. A long gap between replies can
 include client scheduling, blocked storage and other work. One ordered
 pair cannot distinguish those causes or eliminate cache and host effects.
+
+### Export barrier progress
+
+The verifier derives the backlog from each raw request schedule. A request
+is due at its scheduled time and submitted when the driver has handed the
+entire frame to TCP. Both intervals end when the full reply arrives. At
+equal timestamps the peaks count simultaneous arrivals and completions
+together. Each export file sync reports the state immediately before entry
+and return, counting replies in the half-open interval between them.
+The report distinguishes the segment, index and manifest barriers after
+checking their order and file lengths. Directory syncs remain part of the
+aggregate export sync table.
+
+For example, the [merged control](https://github.com/CristianNichifor/crankbase/actions/runs/53057526523)
+recorded 19,327 due requests awaiting replies at the end of the unpaced
+segment sync. Only 9,407 had been fully submitted. A server admission
+limit alone cannot directly bound the number awaiting submission.
