@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module business_predicate
+import "core:bytes"
+import business_numeric.{NumericError}
+import business_strings.{parse_dictionary, code}
+import density_filter.{density_select_range_stats}
+import front_strings.{FrontError, decode_front}
+import pax.{PAGE_ROWS}
+
+pub enum StringOp { Equal, NotEqual, Prefix, Suffix, IsNull, IsNotNull }
+impl Equal for StringOp from fields
+
+fn matches(value: []u8, op: StringOp, literal: []u8) -> bool {
+    if op == StringOp.IsNull { return false }
+    if op == StringOp.IsNotNull { return true }
+    if op == StringOp.Equal { return value == literal }
+    if op == StringOp.NotEqual { return value != literal }
+    if literal.len > value.len { return false }
+    if op == StringOp.Prefix { return value[0..literal.len] == literal }
+    return value[value.len - literal.len..] == literal
+}
+
+fn bit(row: usize) -> u8 { return (1 as u8) << ((row % 8) as u8) }
+
+// Keep expanded buffers off the dictionary path.
+fn filter_front(encoded: []u8, rows: usize, op: StringOp, literal: []u8, mask: mut []u8, data: mut []u8) -> FrontError!void {
+    mut bitmap = [32]u8 { repeat 0 }
+    mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+    try decode_front(encoded, mut bitmap[0..mask.len], mut offsets[0..rows + 1], mut data)
+    for i in 0..mask.len { mask[i] = 0 }
+    for row in 0..rows {
+        mut hit = op == StringOp.IsNull
+        if bitmap[row / 8] & bit(row) == 0 {
+            hit = matches(data[offsets[row] as usize..offsets[row + 1] as usize], op, literal)
+        }
+        if hit { mask[row / 8] |= bit(row) }
+    }
+}
+
+// SQL WHERE retains true only. A NULL consumes no ID, and even NotEqual
+// skips it. Literals are non-null bytes. Return true for a packed scan.
+pub fn filter_strings(encoded: []u8, rows: usize, op: StringOp, literal: []u8, mask: mut []u8, scratch: mut []u8) -> FrontError!bool {
+    if rows == 0 or rows > PAGE_ROWS or mask.len != (rows + 7) / 8 { fail FrontError.BadShape }
+    if encoded.len == 0 { fail FrontError.BadBlock }
+    if encoded[0] & 128 == 0 {
+        try filter_front(encoded, rows, op, literal, mut mask, mut scratch)
+        return false
+    }
+    let dict = try parse_dictionary(encoded, rows)
+    mut selected = [16]bool { repeat false }
+    for i in 0..dict.count {
+        selected[i] = matches(encoded[dict.starts[i]..dict.ends[i]], op, literal)
+    }
+    for i in 0..mask.len { mask[i] = 0 }
+    mut present: usize = 0
+    for row in 0..rows {
+        mut hit = op == StringOp.IsNull
+        if dict.bitmap[row / 8] & bit(row) == 0 {
+            hit = selected[code(dict.indices, present)]
+            present += 1
+        }
+        if hit { mask[row / 8] |= bit(row) }
+    }
+    return true
+}
+
+// Find the first decoded f64 meeting the cutoff. Multiplying the cutoff
+// then taking ceil can round a representable boundary to the wrong side.
+fn lower_bound(cutoff: f64, factor: f64) -> u64 {
+    mut low: u64 = 0
+    mut high: u64 = 100000
+    while low < high {
+        let mid = (low + high) / 2
+        if (mid as f64) / factor >= cutoff { high = mid }
+        else { low = mid + 1 }
+    }
+    return low
+}
+
+// Mode 4 carries no NULLs. A false result leaves mask untouched and
+// requires the caller to decode a different codec before comparison.
+pub fn filter_scaled_ge(encoded: []u8, cutoff: f64, mask: mut []u8) -> NumericError!bool {
+    if encoded.len == 0 or mask.len != PAGE_ROWS / 8 { fail NumericError.BadShape }
+    if encoded[0] != 4 { return false }
+    if encoded.len < 18 or encoded.len >= 1 + PAGE_ROWS * 8 or (encoded.len - 2) % 8 != 0 { fail NumericError.BadShape }
+    mut factor = 100.0
+    if encoded[1] == 4 { factor = 10000.0 }
+    else if encoded[1] != 2 { fail NumericError.BadBlock }
+    mut words = [PAGE_ROWS]u64 { repeat 0 }
+    let count = (encoded.len - 2) / 8
+    for i in 0..count { words[i] = bytes.read_le(u64, encoded, 2 + i * 8) }
+    let nulls = [32]u8 { repeat 0 }
+    mut staged = [4]u64 { repeat 0 }
+    let result = density_select_range_stats(words[0..count], nulls, lower_bound(cutoff, factor), 99999, mut staged) catch fail NumericError.BadBlock
+    if result.stats.rows != PAGE_ROWS or result.stats.high > 99999 { fail NumericError.BadBlock }
+    for i in 0..4 { bytes.write_le(u64, mut mask, i * 8, staged[i]) }
+    return true
+}
+
+test "packed empty string differs from null and malformed pages preserve mask" {
+    mut block = [10]u8 { 130, 8, 2, 0, 2, 'b', 'b', 16, 16, 0 }
+    mut mask = [1]u8 { 255 }
+    mut scratch = [1]u8 { 0 }
+    assert(try filter_strings(block, 6, StringOp.Equal, "", mut mask, mut scratch))
+    assert_equal(mask[0], 37)
+    assert(try filter_strings(block, 6, StringOp.NotEqual, "", mut mask, mut scratch))
+    assert_equal(mask[0], 18)
+    block[9] = 16
+    filter_strings(block, 6, StringOp.IsNull, "", mut mask, mut scratch) catch |why| {
+        assert(why == FrontError.BadBlock and mask[0] == 18)
+        return
+    }
+    assert(false)
+}

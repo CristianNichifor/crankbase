@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// One request: opcode, u16LE rows, u8 literal length, literal, block.
+// Response: packed/scaled path flag, then LSB-first selection bitmap.
+import "core:bytes"
+import "core:host"
+import "core:io"
+import business_predicate.{filter_strings, filter_scaled_ge, StringOp}
+import front_strings.{MAX_DATA_BYTES, MAX_ENCODED_BYTES}
+
+fn run(system: host.Host, request: []u8) -> i32 {
+    if request.len < 4 { return 1 }
+    let rows = bytes.read_le(u16, request, 1) as usize
+    let at = 4 + request[3] as usize
+    if rows == 0 or rows > 256 or at >= request.len { return 1 }
+    let literal = request[4..at]
+    let block = request[at..]
+    let size = 1 + (rows + 7) / 8
+    mut reply = [33]u8 { repeat 255 }
+    if request[0] == 'G' {
+        if rows != 256 or literal.len != 8 { return 1 }
+        let cutoff = f64_from_bits(bytes.read_le(u64, literal, 0))
+        let scaled = filter_scaled_ge(block, cutoff, mut reply[1..size]) catch { return 1 }
+        if !scaled { return 1 }
+        reply[0] = 1
+    } else {
+        mut op = StringOp.Equal
+        if request[0] == 'N' { op = StringOp.NotEqual }
+        else if request[0] == 'P' { op = StringOp.Prefix }
+        else if request[0] == 'S' { op = StringOp.Suffix }
+        else if request[0] == 'Z' { op = StringOp.IsNull }
+        else if request[0] == 'V' { op = StringOp.IsNotNull }
+        else if request[0] != 'E' { return 1 }
+        mut heap = system_allocator()
+        mut scratch = buffer.fill(mut heap, MAX_DATA_BYTES, 0 as u8) catch { return 1 }
+        let packed = filter_strings(block, rows, op, literal, mut reply[1..size], mut scratch) catch { return 1 }
+        reply[0] = 0
+        if packed { reply[0] = 1 }
+    }
+    io.write_stream(ref system.stdout, reply[0..size]) catch { return 1 }
+    return 0
+}
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut request = buffer.fill(mut heap, MAX_ENCODED_BYTES + 260, 0 as u8) catch { return 1 }
+    mut used: usize = 0
+    while used < request.len {
+        let count = io.read(ref system.stdin, mut request[used..]) catch { return 1 }
+        if count == 0 { return run(move system, request[0..used]) }
+        used += count
+    }
+    return 1
+}

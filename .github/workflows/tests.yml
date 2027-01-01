@@ -237,6 +237,8 @@ jobs:
           python3 benchmarks/test_xor_float.py ../crank-lang "$out"
           ../crank-lang/crank build engine/column/front_strings_tool.crk --target native --release --memory-limit 1MiB -o "$out/front_strings_tool"
           python3 benchmarks/test_front_strings.py ../crank-lang "$out"
+          ../crank-lang/crank build engine/column/business_predicate_tool.crk --target native --release --memory-limit 1MiB -o "$out/business_predicate_tool"
+          python3 benchmarks/test_business_predicate.py "$out/business_predicate_tool/program"
           python3 benchmarks/test_typed_publication.py ../crank-lang "$out"
       - name: Reopen immutable snapshots and reject corrupt files
         id: snapshots
