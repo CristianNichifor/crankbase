@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:b809e2b69a4f38cefa3b0cbe0f28f4aa2e1bb59cfe92c5cbe19495c156def87d"
+tree = "sha256:7d8ab0048c3ec2f25c01cf7cf45bcec93d2b79188c2bd10dbf5e93d7deebb20d"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["byte_shuffle.crk", "sha256:815e7d896c7310133223398fd67e76eb1ffb6f4affd14d8ee39abed9ba64ceeb"],
@@ -49,9 +49,10 @@ files = [
   ["query.crk", "sha256:f274e49f5edde6916c969e2fe75b33c7d90001060ede40882a91f7d641a8b0e0"],
   ["query_context.crk", "sha256:8fae72f40e8101cec0a177f0450f5b15ee8437b7b03961ce6b1341e30d0b8ab1"],
   ["reader.crk", "sha256:9844918b39294ad05b618e4f5c17f22b635631bd817abb19e371c611d733d50b"],
-  ["realistic.crk", "sha256:74b100d0e9c59fcf1d2db62045c08dd8c02c825ba5c5571c257ad6e48018621d"],
+  ["realistic.crk", "sha256:69154d8fcdccbb2cb8c225beec920d80fd17e6ca0837d83817f55880da28deb0"],
   ["realistic_compact.crk", "sha256:99ab56ad25510569e81b0d6ae7f1185d4a8ea32e7907c5445f20f5e71e63d8c1"],
   ["realistic_packed.crk", "sha256:c3c6fd5428289378df83856bf939a2abb061a02756f1e7e8213f07c98bee27bd"],
+  ["realistic_sparse.crk", "sha256:b967308daaefbda4813c4036cd43562402ec24dd7a9379f1788892a51b5fc129"],
   ["report.crk", "sha256:35ba399d8ac4619efff24fe3f9c9f36a44b516d14a8891f6bc4aabe9d66eff4c"],
   ["rle.crk", "sha256:3c1980a5ada7a2c5fc6cf0a490b83aa19327b0e584af4bef8e01d8574d3704a6"],
   ["runs.crk", "sha256:82fa092b85e5a97355e424b4c6427e81c2ffba1564b95dcf5c285ff4a1de3fc6"],
@@ -62,6 +63,8 @@ files = [
   ["shared_dictionary_tool.crk", "sha256:3b36a2821743d93642f467ab842e1eb549cbfe81a2e4ecebec45ddf55d43cfc7"],
   ["sliced.crk", "sha256:1019f8067f05969d898fe9d92bb119ac627447185e275cf223741efef7289ed0"],
   ["sparse.crk", "sha256:320e84f9c09579ba92f3d31c686c323c27346f7e5ab0b183d4a12ef6f0433f21"],
+  ["sparse_dictionary.crk", "sha256:e9c6db7418ab15db4a62ee5387604b7cc426d67f0f21d4b1e5ef1ce0959aa0c5"],
+  ["sparse_dictionary_tool.crk", "sha256:b50aa026946a78488617c3d8650a4cf2a09b86367ca236a04525430847e258f1"],
   ["sparse_stream.crk", "sha256:2df8a2a97e4d10f1652a4716a3115c9f655d4c9b6b4952c4fd20e111e14d7cdc"],
   ["sql.crk", "sha256:97cb63a5629a888a8a4359b9611fe292635aa2b4685c19cce042e80845518086"],
   ["sql_execute.crk", "sha256:fec29b0ab3edeadf17f0dec1316e100db60a52151a298215b99a34b90204f004"],

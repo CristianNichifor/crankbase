@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module sparse_dictionary
+import null_mode.{encode_mode, decode_mode}
+import layout.{mix, SEED}
+import pax.{PAGE_ROWS}
+
+// Row count is external. Bit 7 of the compact null mode signals a
+// dictionary after the optional bitmap: u8 count, then length + bytes
+// for each entry. Present-row tags precede all literal bytes. A tag is
+// either a literal length (0..128) or 129 plus a dictionary index.
+const LIMIT: usize = 32
+pub const MAX_DATA_BYTES: usize = PAGE_ROWS * 128
+pub const MAX_ENCODED_BYTES: usize = 33 + PAGE_ROWS + MAX_DATA_BYTES
+pub error SparseError { BadShape, BadBlock, ShortOutput }
+
+type Span { start: usize, end: usize }
+type Choice {
+    count: usize
+    saved: usize
+    tags: [PAGE_ROWS]u8
+}
+
+fn missing(nulls: []u8, row: usize) -> bool {
+    return (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0
+}
+
+// Spans omit NULLs and point into either raw or encoded bytes. Sharing
+// this selection rule lets the decoder verify canonical tags without
+// materializing another page. Hash matches always compare exact bytes.
+fn choose(source: []u8, spans: []Span) -> Choice {
+    mut first = [PAGE_ROWS]u8 { repeat 0 }
+    mut slots = [512]u16 { repeat 0 }
+    mut avoided = [PAGE_ROWS]usize { repeat 0 }
+    mut result = Choice { count: 0, saved: 0, tags: [PAGE_ROWS]u8 { repeat 0 } }
+    for i in 0..spans.len {
+        let span = spans[i]
+        let value = source[span.start..span.end]
+        result.tags[i] = value.len as u8
+        first[i] = i as u8
+        mut hash = SEED
+        for byte in value { hash = mix(hash, byte as u64) }
+        mut slot = (hash & 511) as usize
+        while slots[slot] != 0 {
+            let prior = (slots[slot] - 1) as usize
+            let candidate = spans[prior]
+            if source[candidate.start..candidate.end] == value {
+                first[i] = prior as u8
+                avoided[prior] += value.len
+                break
+            }
+            slot = (slot + 1) & 511
+        }
+        if slots[slot] == 0 { slots[slot] = (i + 1) as u16 }
+    }
+    // A selected value avoids every duplicate payload, at a cost of
+    // one length byte. Ties favor earliest use. The count costs one more.
+    mut selected = [PAGE_ROWS]bool { repeat false }
+    mut savings: usize = 0
+    for _ in 0..LIMIT {
+        mut best: usize = 1
+        mut winner: usize = 0
+        for i in 0..spans.len {
+            if avoided[i] > best { best = avoided[i]; winner = i }
+        }
+        if best == 1 { break }
+        selected[winner] = true
+        avoided[winner] = 0
+        savings += best - 1
+    }
+    if savings <= 1 { return result }
+    result.saved = savings - 1
+    for i in 0..spans.len {
+        let prior = first[i] as usize
+        if !selected[prior] { continue }
+        if prior == i {
+            result.tags[i] = 129 + result.count as u8
+            result.count += 1
+        } else {
+            result.tags[i] = result.tags[prior]
+        }
+    }
+    return result
+}
+
+fn copy(dest: mut []u8, at: usize, source: []u8) -> usize {
+    for i in 0..source.len { dest[at + i] = source[i] }
+    return at + source.len
+}
+
+pub fn encode(offsets: []u64, data: []u8, nulls: []u8, dest: mut []u8) -> SparseError!usize {
+    if offsets.len < 2 or offsets.len > PAGE_ROWS + 1 or data.len > MAX_DATA_BYTES { fail SparseError.BadShape }
+    let rows = offsets.len - 1
+    if offsets[0] != 0 or offsets[rows] != data.len as u64 { fail SparseError.BadShape }
+    mut mode = [33]u8 { repeat 0 }
+    let header = encode_mode(nulls, rows, mut mode) catch fail SparseError.BadShape
+    mut spans = [PAGE_ROWS]Span { repeat Span { start: 0, end: 0 } }
+    mut count: usize = 0
+    for row in 0..rows {
+        let start = offsets[row]
+        let end = offsets[row + 1]
+        if end < start or end > data.len as u64 or end - start > 128 { fail SparseError.BadShape }
+        if missing(nulls, row) {
+            if start != end { fail SparseError.BadShape }
+            continue
+        }
+        spans[count] = Span { start: start as usize, end: end as usize }
+        count += 1
+    }
+    let choice = choose(data, spans[0..count])
+    let size = header + count + data.len - choice.saved
+    if dest.len < size { fail SparseError.ShortOutput }
+    mut at = copy(mut dest, 0, mode[0..header])
+    if choice.count > 0 {
+        dest[0] |= 128
+        dest[at] = choice.count as u8
+        at += 1
+        mut next: u8 = 129
+        for i in 0..count {
+            if choice.tags[i] != next { continue }
+            let span = spans[i]
+            dest[at] = (span.end - span.start) as u8
+            at = copy(mut dest, at + 1, data[span.start..span.end])
+            next += 1
+        }
+    }
+    at = copy(mut dest, at, choice.tags[0..count])
+    for i in 0..count {
+        if choice.tags[i] > 128 { continue }
+        let span = spans[i]
+        at = copy(mut dest, at, data[span.start..span.end])
+    }
+    return at
+}
+
+pub fn decode(encoded: []u8, nulls: mut []u8, offsets: mut []u64, data: mut []u8) -> SparseError!usize {
+    if offsets.len < 2 or offsets.len > PAGE_ROWS + 1 { fail SparseError.BadShape }
+    let rows = offsets.len - 1
+    if nulls.len != (rows + 7) / 8 { fail SparseError.BadShape }
+    if encoded.len == 0 or encoded.len > MAX_ENCODED_BYTES { fail SparseError.BadBlock }
+    mut mode = [33]u8 { repeat 0 }
+    mut bitmap = [32]u8 { repeat 0 }
+    mode[0] = encoded[0] & 127
+    mut at: usize = 1
+    if mode[0] == 2 {
+        if encoded.len < 1 + nulls.len { fail SparseError.BadBlock }
+        at = copy(mut mode, 1, encoded[1..1 + nulls.len])
+    }
+    decode_mode(mode[0..at], rows, mut bitmap[0..nulls.len]) catch fail SparseError.BadBlock
+    mut entries = [LIMIT]Span { repeat Span { start: 0, end: 0 } }
+    mut size: usize = 0
+    if encoded[0] >= 128 {
+        if at == encoded.len { fail SparseError.BadBlock }
+        size = encoded[at] as usize
+        if size == 0 or size > LIMIT { fail SparseError.BadBlock }
+        at += 1
+        for i in 0..size {
+            if at == encoded.len { fail SparseError.BadBlock }
+            let length = encoded[at] as usize
+            at += 1
+            if length > 128 or length > encoded.len - at { fail SparseError.BadBlock }
+            entries[i] = Span { start: at, end: at + length }
+            at += length
+        }
+    }
+    mut count: usize = 0
+    for row in 0..rows { if !missing(bitmap, row) { count += 1 } }
+    if count > encoded.len - at { fail SparseError.BadBlock }
+    let tags = encoded[at..at + count]
+    at += count
+    mut spans = [PAGE_ROWS]Span { repeat Span { start: 0, end: 0 } }
+    mut expanded: usize = 0
+    for i in 0..count {
+        let tag = tags[i] as usize
+        if tag <= 128 {
+            if tag > encoded.len - at { fail SparseError.BadBlock }
+            spans[i] = Span { start: at, end: at + tag }
+            at += tag
+        } else {
+            if tag - 129 >= size { fail SparseError.BadBlock }
+            spans[i] = entries[tag - 129]
+        }
+        expanded += spans[i].end - spans[i].start
+    }
+    if at != encoded.len { fail SparseError.BadBlock }
+    let choice = choose(encoded, spans[0..count])
+    if choice.count != size or choice.tags[0..count] != tags { fail SparseError.BadBlock }
+    if data.len < expanded { fail SparseError.ShortOutput }
+
+    // Only publish after validating the entire page and all capacities.
+    for i in 0..nulls.len { nulls[i] = bitmap[i] }
+    offsets[0] = 0
+    mut used: usize = 0
+    mut index: usize = 0
+    for row in 0..rows {
+        if !missing(bitmap, row) {
+            let span = spans[index]
+            used = copy(mut data, used, encoded[span.start..span.end])
+            index += 1
+        }
+        offsets[row + 1] = used as u64
+    }
+    return used
+}
+
+test "partial dictionary distinguishes nulls, empty values and arbitrary bytes" {
+    let offsets = [7]u64 { 0, 3, 3, 3, 4, 7, 10 }
+    let raw = [10]u8 { 0, 255, 7, 99, 0, 255, 7, 0, 255, 7 }
+    let nulls = [1]u8 { 2 }
+    mut block = [13]u8 { repeat 0 }
+    let n = try encode(offsets, raw, nulls, mut block)
+    assert_equal(n, 13)
+    let expected = [13]u8 { 130, 2, 1, 3, 0, 255, 7, 129, 0, 1, 129, 129, 99 }
+    assert_equal(block[0..n], expected[0..13])
+    mut bitmap = [1]u8 { 99 }
+    mut restored = [7]u64 { repeat 99 }
+    mut data = [10]u8 { repeat 99 }
+    assert_equal(try decode(block, mut bitmap, mut restored, mut data), 10)
+    assert(bitmap == nulls and restored == offsets and data == raw)
+}
+
+test "equal storage cost retains compact bytes and all-null needs only its mode" {
+    mut block = [7]u8 { repeat 0 }
+    let offsets = [3]u64 { 0, 2, 4 }
+    let n = try encode(offsets, "abab", [1]u8 { 0 }, mut block)
+    let expected = [7]u8 { 0, 2, 2, 97, 98, 97, 98 }
+    assert_equal(block[0..n], expected[0..7])
+    let zeros = [257]u64 { repeat 0 }
+    assert_equal(try encode(zeros, "", [32]u8 { repeat 255 }, mut block), 1)
+    assert_equal(block[0], 1)
+}
+
+test "rank by savings, break ties by first use and assign codes in first-use order" {
+    mut offsets = [67]u64 { repeat 0 }
+    mut raw = [200]u8 { repeat 42 }
+    for i in 0..66 {
+        let start = offsets[i] as usize
+        raw[start] = (i % 33) as u8
+        offsets[i + 1] = offsets[i] + 3
+        if i % 33 == 32 { offsets[i + 1] += 1 }
+    }
+    mut block = [300]u8 { repeat 0 }
+    let n = try encode(offsets, raw, [9]u8 { repeat 0 }, mut block)
+    assert_equal(block[0], 128)
+    assert_equal(block[1], 32)
+    let tags: usize = 2 + 31 * 4 + 5
+    assert_equal(n, tags + 66 + 6)
+    for i in 0..31 { assert_equal(block[tags + i], 129 + i as u8) }
+    assert_equal(block[tags + 31], 3)
+    assert_equal(block[tags + 32], 160)
+    assert_equal(block[tags..tags + 33], block[tags + 33..tags + 66])
+}
+
+fn refused(block: []u8, expected: SparseError) -> bool {
+    mut bitmap = [1]u8 { 77 }
+    mut offsets = [3]u64 { repeat 77 }
+    mut raw = [4]u8 { repeat 77 }
+    decode(block, mut bitmap, mut offsets, mut raw) catch |why| {
+        return why == expected and bitmap[0] == 77 and offsets[0] == 77 and raw[0] == 77
+    }
+    return false
+}
+
+test "reject alternative representations, invalid references, truncation and short output before publishing" {
+    let valid = [8]u8 { 128, 1, 3, 1, 2, 3, 129, 129 }
+    for i in 0..8 { assert(refused(valid[0..i], SparseError.BadBlock)) }
+    assert(refused(valid, SparseError.ShortOutput))
+    assert(refused([9]u8 { 0, 3, 3, 1, 2, 3, 1, 2, 3 }, SparseError.BadBlock))
+    assert(refused([7]u8 { 128, 1, 2, 1, 2, 129, 129 }, SparseError.BadBlock))
+    assert(refused([3]u8 { 0, 129, 129 }, SparseError.BadBlock))
+    assert(refused([8]u8 { 128, 1, 3, 1, 2, 3, 129, 130 }, SparseError.BadBlock))
+    assert(refused([4]u8 { 0, 0, 0, 0 }, SparseError.BadBlock))
+}

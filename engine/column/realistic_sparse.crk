@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Keep numeric blocks identical to the compact stream. Verify each sparse
+// block against its original rows before publishing the chosen encoding.
+import "core:host"
+import "core:io"
+import "core:random"
+import catalog.{ColumnType}
+import catalog_values.{MAX_VALUE_BYTES, validate}
+import pax.{COLUMNS, PAGE_ROWS}
+import realistic.{ProfileError, PAGES, NUMERIC_COLUMNS, NULL_BYTES, SEED, field, sparse_values, write_numeric}
+import sparse_dictionary.{MAX_DATA_BYTES, MAX_ENCODED_BYTES, encode, decode}
+
+fn write_block(output: ref host.Stream, rng: mut random.Random, column: usize, data: mut []u8, encoded: mut []u8, restored: mut []u8) -> ProfileError!void {
+    mut nulls = [NULL_BYTES]u8 { repeat 0 }
+    mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+    let used = try sparse_values(mut rng, mut data, mut nulls, mut offsets)
+    let size = encode(offsets, data[0..used], nulls, mut encoded) catch fail ProfileError.InvalidProfile
+    mut bitmap = [NULL_BYTES]u8 { repeat 0 }
+    mut starts = [PAGE_ROWS + 1]u64 { repeat 0 }
+    let bytes = decode(encoded[0..size], mut bitmap, mut starts, mut restored) catch fail ProfileError.InvalidProfile
+    if bytes != used or bitmap != nulls or starts != offsets or restored[0..bytes] != data[0..used] {
+        fail ProfileError.InvalidProfile
+    }
+    let descriptor = field(column, ColumnType.Utf8, true)
+    validate(descriptor, PAGE_ROWS, bitmap, starts, restored[0..bytes]) catch fail ProfileError.InvalidProfile
+    try io.write_stream(ref output, encoded[0..size])
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut data = buffer.fill(mut heap, MAX_VALUE_BYTES, 0 as u8) catch { return 1 }
+    mut encoded = buffer.fill(mut heap, MAX_ENCODED_BYTES, 0 as u8) catch { return 1 }
+    mut restored = buffer.fill(mut heap, MAX_DATA_BYTES, 0 as u8) catch { return 1 }
+    mut rng = random.from_seed(SEED)
+    for page in 0..PAGES {
+        for column in 0..COLUMNS {
+            if column < NUMERIC_COLUMNS {
+                write_numeric(ref system.stdout, mut rng, page, column, true, true) catch { return 1 }
+            } else {
+                write_block(ref system.stdout, mut rng, column, mut data, mut encoded, mut restored) catch { return 1 }
+            }
+        }
+    }
+    return 0
+}
