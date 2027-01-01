@@ -240,3 +240,26 @@ writer may leave VERSIONS.WRITER. Confirm it has exited before removing
 that lock. The [native tests](../benchmarks/test_pg_indexed.py) exercise
 failed sync, process death, restart, retry and concurrent visibility.
 They do not simulate device power loss.
+
+## Indexed SQL with a durable commit boundary
+
+Use a fresh dedicated store directory. Run init_anchored once, then
+start pg_anchored with the same trusted loopback grant as pg_indexed.
+Initialization refuses a nonempty directory. Opening the service never
+creates missing history. These fixtures have separate formats.
+
+Each mutation syncs ANCHORED.WAL before replacing ANCHORED.HEAD and
+syncing the directory. The head records the random store identifier,
+epoch, committed LSN, exact length and chained checksum. Recovery verifies
+the entire prefix including per-key versions before replacing a WAL
+that has at most one extra uncommitted record. A missing reply leaves
+the outcome uncertain. Only an exact retry of the latest version can
+succeed without another append.
+
+The [fault suite](../benchmarks/test_pg_anchored.py) checks two restarts
+after interrupted commit and repair. It covers process death and I/O
+errors. It cannot establish power-loss safety on a particular device.
+Exclusive directory ownership is required. Coordinated rollback of both
+files, or restoration of a valid head one record behind, requires an
+external trusted generation to detect. Keep this option isolated from
+CBJ2. Its extra publication barrier requires separate latency evidence.
