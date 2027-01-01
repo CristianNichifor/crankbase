@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Match a no-export writer with four rotated export policies."""
+
+from copy import deepcopy
+import unittest
+from unittest.mock import patch
+
+import export_load as load
+import generation_io as io
+import generation_load as g
+from stress import digest
+from sustained import packet
+from test_generation_io import encode, event
+from test_generation_load import fixture
+from test_journal64 import group
+
+
+def trace(rows, offset):
+    for row in rows:
+        row[0] += offset
+        row[1] += offset
+    return io.parse(encode(rows, offset, offset + 40_000_000))
+
+
+def sample(parent):
+    def body(gen):
+        return group((gen-1)*64 + 1, [packet(k, gen, gen*64-k) for k in reversed(range(64))])
+
+    first, second = body(1), body(2)
+    size, seal = g.metadata(parent["seals"][0], [64], 1)
+    seed = g.fingerprint([0x31474243, 1, 64, 2, size, *([0]*15), seal, *([0]*15)])
+    trials = []
+    for position, mode in enumerate(load.trial_order(3)):
+        start = (position + 1) * 100_000_000
+        run = dict(parent["runs"][1], start_ns=start + 100)
+        writer = trace([event(2, 4, io.APPEND), event(4, 6, io.DIRECTORY),
+                        event(110, 150, io.WRITE, len(second)), event(150, 200, io.APPEND),
+                        event(210, 230, io.APPEND), event(230, 240, io.DIRECTORY),
+                        event(240, 260, io.WRITE, 296), event(270, 300, io.FILE),
+                        event(301, 310, io.DIRECTORY), event(310, 315, io.DIRECTORY)], start)
+        traces = [writer]
+        files = {"ACTIVE": parent["files"]["ACTIVE"], "j0000000000000002": digest(second),
+                 "j0000000000000003": digest(b"")}
+        worker = []
+        if mode == load.CONTROL:
+            files["j0000000000000001"] = digest(first)
+        else:
+            worker = [2]
+            files.update({k: v for k, v in parent["files"].items() if k.endswith("1")})
+            traces.append(trace([event(20, 21, io.DIRECTORY),
+                                 event(22, 24, io.WRITE, 3072080), event(24, 25, io.FILE),
+                                 event(26, 27, io.WRITE, 6068), event(27, 30, io.FILE),
+                                 event(31, 32, io.DIRECTORY), event(32, 33, io.DIRECTORY),
+                                 event(33, 35, io.WRITE, 64), event(35, 40, io.FILE),
+                                 *[event(i, i+1, io.DIRECTORY) for i in range(41, 45)]], start))
+        trials.append(dict(run=run, mode=mode, masks=parent["masks"], worker=worker,
+                           warm=[64, 64], traces=traces, files=files, reopened=parent["snapshots"][1],
+                           seals=parent["seals"][1]))
+    return dict(trials=trials, workflow_number=3, seed=seed, parent_sha256=digest(first))
+
+
+class MatchedExports(unittest.TestCase):
+    def test_strict_targets(self):
+        self.assertEqual(load.targets(15_000_000, None), "— | Missed | —")
+        self.assertEqual(load.targets(11_500_000, 10_000_000), "+15.00% | Met | Missed")
+        self.assertEqual(load.targets(11_499_999, 10_000_000), "+15.00% | Met | Met")
+        self.assertEqual(load.targets(16_000_000, 20_000_000), "-20.00% | Missed | Met")
+
+    def test_rotation(self):
+        orders = [load.trial_order(i) for i in range(1, 5)]
+        for position in range(1, 5):
+            self.assertEqual({row[position] for row in orders}, set(load.MODES))
+        self.assertEqual(orders[0], load.trial_order(5))
+        for bad in (False, 0, -1, 0.5):
+            with self.assertRaises(ValueError):
+                load.trial_order(bad)
+
+    @patch.object(g, "SPAN", 64)
+    def test_replay_binds_input_store_and_control(self):
+        parent = fixture()
+        data = sample(parent)
+        plan = dict(server=1, client=0, worker=2)
+        text = load.render(data, parent, plan)
+        self.assertIn("Writer only recorded 1 journal syncs", text)
+        self.assertIn("96 MiB/s + 4 MiB sync", text)
+        for key in ("seed", "parent_sha256", "workflow_number"):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                load.render(dict(data, **{key: 1}), parent, plan)
+        for key in ("worker", "reopened", "files", "traces"):
+            bad = deepcopy(data)
+            bad["trials"][0][key] = bad["trials"][1][key] if key != "reopened" else ""
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                load.render(bad, parent, plan)
+        data["trials"][0]["files"]["j0000000000000001"] = ""
+        with self.assertRaises(ValueError):
+            load.render(data, parent, plan)
+
+    @patch.object(g, "SPAN", 64)
+    def test_replay_rejects_reordered_writers_even_with_rotated_labels(self):
+        data = sample(fixture())
+        data["trials"].append(data["trials"].pop(1))
+        data["workflow_number"] += 1
+        with self.assertRaisesRegex(ValueError, "lifetime"):
+            load.check_order(data)

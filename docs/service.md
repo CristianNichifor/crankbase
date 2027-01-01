@@ -393,13 +393,31 @@ Keep the first journal pinned through the second publication. Verify
 that the second journal disappears and compare the live response at
 131,073 before and after restart, including its 63 unchanged keys.
 
-For the interference diagnostic, reuse the first immutable journal in
-four fresh stores. Warm each writer with the same retry, then schedule
-65,536 new updates while exporting generation one. Run unpaced first
-and paced second, then repeat with 4 and 8 MiB sync intervals. Check
-identical checkpoint files, reconstruct each
-successor from ACK order and captured seals, and verify its live view
-after restart. The schedules may yield different commit groups.
+For the interference diagnostic, link the same immutable first journal
+into five fresh stores. Warm each instrumented writer with the same retry
+and schedule 65,536 new updates. The control runs first without an
+exporter. The other writers each run alongside one exporter. Rotate
+unpaced, paced, paced with 4 MiB syncs and paced with 8 MiB syncs to the
+left by `(GITHUB_RUN_NUMBER - 1) % 4`. Record the workflow number, using 1
+locally when absent. Reruns of a workflow number retain the order. The
+verifier checks that order and the actual writer trace lifetimes.
+
+Reconstruct the first journal from its original ACK order and seals.
+Require its SHA-256 to match the captured input and the control's
+retained first journal after restart. Each export must reproduce the
+same checkpoint files. Reconstruct each successor from its own ACKs and
+captured seals and verify the live view after restart. The five schedules
+can produce different commit groups.
+
+Compare scheduled client p99 over each full foreground trial to the
+writer-only p99. Report the percentage change and test two independent
+targets using integer nanoseconds before rounding for display. The first
+requires p99 below 15 ms. The second requires p99 below 115% of the
+control. A miss remains visible and does not invalidate a correct trace.
+These observations include driver delay. The control always runs first,
+and the exporter may finish before or after the final reply. Check the
+reported overlap before interpreting a change. One window cannot establish
+a sustainable export rate or latency guarantee.
 
 The Linux diagnostic binaries wrap successful writes and syncs, storing
 timestamps outside the Crank heap. Their RSS includes touched trace pages.
