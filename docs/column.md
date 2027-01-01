@@ -1,5 +1,7 @@
 # CrankBase-Col scalar scan
 
+[Experimental paged sparse directory](sparse.md)
+
 The hosted [entry point](../engine/column/main.crk) generates a deterministic
 table one page at a time. It takes one decimal count from 1 through 100000000
 followed by LF and EOF, or the exact preset `scale-sim` followed by LF and EOF.

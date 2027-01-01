@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module sparse
+import "core:binary"
+
+// Experimental CSD1 metadata stream. Every non-final page is 4096 bytes.
+// A trusted caller supplies the schema, entry count and payload extent.
+// The reader accepts a result only after checking the final root and EOF.
+pub const HEADER: usize = 32
+pub const ENTRY: usize = 24
+pub const PAGE: usize = 4096
+const OVERHEAD: usize = HEADER + 8
+const CAPACITY: u32 = 169
+const MAGIC: u32 = 0x31445343
+
+pub error SparseError {
+    include binary.Error,
+    InvalidShape,
+    InvalidPage,
+    InvalidEntry,
+    ChecksumMismatch,
+}
+
+pub type Block {
+    id: u32
+    length: u32
+    offset: u64
+    checksum: u64
+}
+
+pub type Cursor {
+    width: u32
+    count: u32
+    extent: u64
+    target: u32
+    consumed: u32
+    next_id: u32
+    offset: u64
+    root: u64
+    done: bool
+    selected: Block
+}
+
+// CRC-64/ECMA-182, most significant bit first, initial and final XOR zero.
+// Each table entry advances the corresponding high nibble by four bits.
+pub fn crc64(data: []u8) -> u64 {
+    let table = [16]u64 {
+        0x0000000000000000, 0x42f0e1eba9ea3693, 0x85e1c3d753d46d26, 0xc711223cfa3e5bb5,
+        0x493366450e42ecdf, 0x0bc387aea7a8da4c, 0xccd2a5925d9681f9, 0x8e224479f47cb76a,
+        0x9266cc8a1c85d9be, 0xd0962d61b56fef2d, 0x17870f5d4f51b498, 0x5577eeb6e6bb820b,
+        0xdb55aacf12c73561, 0x99a54b24bb2d03f2, 0x5eb4691841135847, 0x1c4488f3e8f96ed4,
+    }
+    mut h: u64 = 0
+    for byte in data {
+        h = h ^ (byte as u64 << 56)
+        h = ((h & 0x0fffffffffffffff) << 4) ^ table[(h >> 60) as usize]
+        h = ((h & 0x0fffffffffffffff) << 4) ^ table[(h >> 60) as usize]
+    }
+    return h
+}
+
+pub fn begin(width: u32, count: u32, extent: u64, target: u32) -> SparseError!Cursor {
+    if target >= width or count > width or extent < count as u64 or extent > count as u64 * 0xffffffff {
+        fail SparseError.InvalidShape
+    }
+    let absent = Block { id: 0, length: 0, offset: 0, checksum: 0 }
+    return Cursor {
+        width, count, extent, target, consumed: 0, next_id: 0,
+        offset: 0, root: 0, done: false, selected: absent,
+    }
+}
+
+pub fn page_size(state: Cursor) -> SparseError!usize {
+    if state.done or state.consumed > state.count { fail SparseError.InvalidShape }
+    mut n = state.count - state.consumed
+    if n > CAPACITY { n = CAPACITY }
+    return OVERHEAD + ENTRY * n as usize
+}
+
+pub fn put_block(dest: mut []u8, block: Block) -> SparseError!void {
+    if dest.len != ENTRY { fail SparseError.InvalidEntry }
+    let a = try binary.write_u32(mut dest, 0, block.id, binary.Endian.Little)
+    let b = try binary.write_u32(mut dest, a, block.length, binary.Endian.Little)
+    let c = try binary.write_u64(mut dest, b, block.offset, binary.Endian.Little)
+    let end = try binary.write_u64(mut dest, c, block.checksum, binary.Endian.Little)
+}
+
+// Both paths validate every descriptor, even after finding the target.
+// A failed page never advances the caller's cursor.
+fn advance(state: Cursor, entries: []u8, digest: u64) -> SparseError!Cursor {
+    mut next = state
+    for i in 0..entries.len / ENTRY {
+        let at = i * ENTRY
+        let id = try binary.read_u32(entries, at, binary.Endian.Little)
+        let length = try binary.read_u32(entries, at + 4, binary.Endian.Little)
+        let offset = try binary.read_u64(entries, at + 8, binary.Endian.Little)
+        if id < next.next_id or id >= state.width or length == 0 or offset != next.offset {
+            fail SparseError.InvalidEntry
+        }
+        if offset > state.extent or length as u64 > state.extent - offset { fail SparseError.InvalidEntry }
+        if id == state.target {
+            let checksum = try binary.read_u64(entries, at + 16, binary.Endian.Little)
+            next.selected = Block { id, length, offset, checksum }
+        }
+        next.next_id = id + 1
+        next.offset += length as u64
+        next.consumed += 1
+    }
+    next.done = next.consumed == state.count
+    if next.done and next.offset != state.extent { fail SparseError.InvalidEntry }
+    next.root = digest
+    return next
+}
+
+fn header(state: Cursor, dest: mut []u8) -> SparseError!void {
+    let a = try binary.write_u32(mut dest, 0, MAGIC, binary.Endian.Little)
+    let b = try binary.write_u32(mut dest, a, state.width, binary.Endian.Little)
+    let c = try binary.write_u32(mut dest, b, state.count, binary.Endian.Little)
+    let d = try binary.write_u32(mut dest, c, state.consumed, binary.Endian.Little)
+    let e = try binary.write_u64(mut dest, d, state.extent, binary.Endian.Little)
+    let end = try binary.write_u64(mut dest, e, state.root, binary.Endian.Little)
+}
+
+// The caller stages packed descriptors between the header and trailer.
+pub fn seal_page(state: Cursor, page: mut []u8) -> SparseError!Cursor {
+    let size = try page_size(state)
+    if page.len != size { fail SparseError.InvalidPage }
+    let end = size - 8
+    try header(state, mut page[0..HEADER])
+    let digest = crc64(page[0..end])
+    let next = try advance(state, page[HEADER..end], digest)
+    let written = try binary.write_u64(mut page, end, digest, binary.Endian.Little)
+    return next
+}
+
+pub fn read_page(state: Cursor, page: []u8) -> SparseError!Cursor {
+    let size = try page_size(state)
+    if page.len != size { fail SparseError.InvalidPage }
+    mut expected = [HEADER]u8 { repeat 0 }
+    try header(state, mut expected)
+    if page[0..HEADER] != expected { fail SparseError.InvalidPage }
+    let end = size - 8
+    let digest = try binary.read_u64(page, end, binary.Endian.Little)
+    if digest != crc64(page[0..end]) { fail SparseError.ChecksumMismatch }
+    return try advance(state, page[HEADER..end], digest)
+}
+
+// A zero-length result means the target is absent.
+pub fn finish(state: Cursor, expected_root: u64) -> SparseError!Block {
+    if !state.done { fail SparseError.InvalidShape }
+    if state.root != expected_root { fail SparseError.ChecksumMismatch }
+    return state.selected
+}
+
+pub fn verify_block(block: Block, data: []u8) -> SparseError!void {
+    if block.length == 0 or data.len != block.length as usize { fail SparseError.InvalidEntry }
+    if crc64(data) != block.checksum { fail SparseError.ChecksumMismatch }
+}
+
+test "CRC-64 standard check and sparse lookup with an absent column" {
+    let digest = crc64("123456789")
+    assert_equal(digest, 0x6c40df5f0b497347)
+    let first = try begin(100000, 1, 9, 99999)
+    let block = Block { id: 99999, length: 9, offset: 0, checksum: digest }
+    mut page = [64]u8 { repeat 0 }
+    try put_block(mut page[32..56], block)
+    let written = try seal_page(first, mut page)
+    let read = try read_page(first, page)
+    let found = try finish(read, written.root)
+    assert_equal(found.id, 99999)
+    try verify_block(found, "123456789")
+    let other = try begin(100000, 1, 9, 0)
+    let missing = try finish(try read_page(other, page), written.root)
+    assert_equal(missing.length, 0)
+}
+
+test "a zero-entry directory still seals the schema" {
+    let first = try begin(10, 0, 0, 0)
+    mut page = [40]u8 { repeat 0 }
+    let written = try seal_page(first, mut page)
+    let missing = try finish(try read_page(first, page), written.root)
+    assert_equal(missing.length, 0)
+}
+
+fn reject_block(block: Block, data: []u8, expected: SparseError) -> bool {
+    verify_block(block, data) catch |why| { return why == expected }
+    return false
+}
+
+fn reject_page(first: Cursor, page: []u8, expected: SparseError) -> bool {
+    let bad = read_page(first, page) catch |why| { return why == expected }
+    return false
+}
+
+test "metadata, selected payload and extent failures are distinct" {
+    let first = try begin(10, 1, 3, 5)
+    let block = Block { id: 5, length: 3, offset: 0, checksum: crc64("abc") }
+    mut page = [64]u8 { repeat 0 }
+    try put_block(mut page[32..56], block)
+    let last = try seal_page(first, mut page)
+    assert(reject_block(block, "ab", SparseError.InvalidEntry))
+    assert(reject_block(block, "bad", SparseError.ChecksumMismatch))
+    assert(reject_page(first, page[0..63], SparseError.InvalidPage))
+    assert(reject_page(last, page, SparseError.InvalidShape))
+    page[32] = 4
+    assert(reject_page(first, page, SparseError.ChecksumMismatch))
+    page[32] = 10
+    let end = try binary.write_u64(mut page, 56, crc64(page[0..56]), binary.Endian.Little)
+    assert(reject_page(first, page, SparseError.InvalidEntry))
+}
