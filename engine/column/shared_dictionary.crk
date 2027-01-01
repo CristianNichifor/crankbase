@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module shared_dictionary
+import "core:binary"
+import catalog_values.{MAX_VALUE_BYTES}
+import layout.{mix, SEED}
+import pax.{PAGE_ROWS}
+import string_dictionary.{DictError, MAX_ENCODED_BYTES, inspect_strings}
+
+// The owner supplies immutable dictionary bytes and an expected identity
+// on every call. The dictionary is a count, count+1 relative u16 offsets
+// and unique values in ID order. All integers here are little-endian.
+pub type Identity { table: u64, column: u64, generation: u64 }
+
+pub error SharedError {
+    include DictError,
+    BadIdentity,
+    BadChecksum,
+    UnknownValue,
+}
+
+pub const MAX_DICTIONARY: usize = 4 + PAGE_ROWS * 2 + MAX_VALUE_BYTES
+pub const MAX_LOCAL: usize = 8 + PAGE_ROWS / 8 + MAX_ENCODED_BYTES
+const HEADER: usize = 38
+pub const MAX_PAGE: usize = HEADER + PAGE_ROWS / 8 + PAGE_ROWS + 8
+
+type Table {
+    count: usize
+    width: usize
+    at: [257]usize
+    slots: [512]u16
+}
+
+fn hash(data: []u8) -> u64 {
+    mut state = SEED
+    for byte in data { state = mix(state, byte as u64) }
+    return state
+}
+
+fn code_width(count: usize) -> usize {
+    if count < 2 { return 0 }
+    return (16 - int.leading_zeros((count - 1) as u16)) as usize
+}
+
+// At most 256 of 512 slots are occupied. Store id+1, including for an
+// empty byte value. Colliding entries always require a byte comparison.
+fn locate(table: ref Table, dictionary: []u8, value: []u8) -> usize {
+    mut slot = (hash(value) & 511) as usize
+    while table.slots[slot] != 0 {
+        let id = (table.slots[slot] - 1) as usize
+        if dictionary[table.at[id]..table.at[id + 1]] == value { break }
+        slot = (slot + 1) & 511
+    }
+    return slot
+}
+
+fn open_table(key: Identity, data: []u8) -> SharedError!Table {
+    if key.table == 0 or key.generation == 0 { fail SharedError.BadIdentity }
+    if data.len < 4 or data.len > MAX_DICTIONARY { fail SharedError.BadDictionary }
+    let count = (try binary.read_u16(data, 0, binary.Endian.Little)) as usize
+    let base = 4 + count * 2
+    if count > PAGE_ROWS or base > data.len { fail SharedError.BadDictionary }
+    mut table = Table { count, width: code_width(count), at: [257]usize { repeat 0 }, slots: [512]u16 { repeat 0 } }
+    for i in 0..count + 1 {
+        let offset = try binary.read_u16(data, 2 + i * 2, binary.Endian.Little)
+        let end = base + offset as usize
+        table.at[i] = end
+        if i == 0 {
+            if offset != 0 { fail SharedError.BadOffsets }
+            continue
+        }
+        let start = table.at[i - 1]
+        if start > end or end > data.len { fail SharedError.BadOffsets }
+        let slot = locate(ref table, data, data[start..end])
+        if table.slots[slot] != 0 { fail SharedError.BadDictionary }
+        table.slots[slot] = i as u16
+    }
+    if table.at[count] != data.len { fail SharedError.BadOffsets }
+    return table
+}
+
+fn absent(bitmap: []u8, row: usize) -> bool {
+    return (bitmap[row / 8] >> ((row % 8) as u8)) & 1 != 0
+}
+
+fn code(data: []u8, width: usize, row: usize) -> usize {
+    if width == 0 { return 0 }
+    let start = row * width
+    let at = start / 8
+    let shift = start % 8
+    mut pair = data[at] as u16
+    if width + shift > 8 { pair |= (data[at + 1] as u16) << 8 }
+    return ((pair >> (shift as u16)) & (((1 as u16) << (width as u16)) - 1)) as usize
+}
+
+fn pack(ids: []u8, width: usize, output: mut []u8) {
+    if width == 0 { return }
+    for i in 0..output.len { output[i] = 0 }
+    for row in 0..ids.len {
+        let start = row * width
+        let shift = start % 8
+        let pair = (ids[row] as u16) << (shift as u16)
+        output[start / 8] |= int.truncate(u8, pair)
+        if width + shift > 8 { output[start / 8 + 1] = (pair >> 8) as u8 }
+    }
+}
+
+// Local input and decode output share a shape: u64 rows, null bitmap,
+// canonical first-use string_dictionary. Map distinct values once.
+// UnknownValue lets the caller retain the local page unchanged.
+pub fn encode(key: Identity, dictionary: []u8, local: []u8, output: mut []u8) -> SharedError!usize {
+    let table = try open_table(key, dictionary)
+    let n = try binary.read_u64(local, 0, binary.Endian.Little)
+    if n == 0 or n > PAGE_ROWS as u64 { fail SharedError.BadRows }
+    let rows = n as usize
+    let bitmap = (rows + 7) / 8
+    if local.len < 8 + bitmap or local.len > MAX_LOCAL { fail SharedError.BadRows }
+    let nulls = local[8..8 + bitmap]
+    let data = local[8 + bitmap..]
+    let view = try inspect_strings(data, nulls, rows, "", false)
+    let count = (view.header - 4) / 2
+    mut mapping = [PAGE_ROWS]u8 { repeat 0 }
+    mut start = view.header
+    for i in 0..count {
+        let offset = try binary.read_u16(data, 4 + i * 2, binary.Endian.Little)
+        let end = view.header + offset as usize
+        let slot = locate(ref table, dictionary, data[start..end])
+        if table.slots[slot] == 0 { fail SharedError.UnknownValue }
+        mapping[i] = (table.slots[slot] - 1) as u8
+        start = end
+    }
+    mut ids = [PAGE_ROWS]u8 { repeat 0 }
+    for row in 0..rows {
+        if !absent(nulls, row) { ids[row] = mapping[code(data[view.codes_at..], view.width, row)] }
+    }
+    let end = HEADER + bitmap + (rows * table.width + 7) / 8
+    if output.len < end + 8 { fail SharedError.ShortOutput }
+    let magic: []u8 = "CSD1"
+    for i in 0..4 { output[i] = magic[i] }
+    let fields = [4]u64 { key.table, key.column, key.generation, hash(dictionary) }
+    for i in 0..4 { try binary.write_u64(mut output, 4 + i * 8, fields[i], binary.Endian.Little) }
+    try binary.write_u16(mut output, 36, rows as u16, binary.Endian.Little)
+    for i in 0..bitmap { output[HEADER + i] = nulls[i] }
+    pack(ids[0..rows], table.width, mut output[HEADER + bitmap..end])
+    let checksum = hash(output[0..end])
+    return try binary.write_u64(mut output, end, checksum, binary.Endian.Little)
+}
+
+type Scan { rows: usize, bitmap: usize, hits: usize, mask: [4]u64 }
+
+// A valid page can use any subset of the table IDs. Validate all codes
+// and the total expanded length, even when the needle is absent.
+fn scan(key: Identity, table: ref Table, dictionary: []u8, page: []u8, target: usize) -> SharedError!Scan {
+    if page.len < HEADER + 9 or page.len > MAX_PAGE or page[0..4] != "CSD1" { fail SharedError.BadDictionary }
+    let end = page.len - 8
+    if try binary.read_u64(page, end, binary.Endian.Little) != hash(page[0..end]) { fail SharedError.BadChecksum }
+    let fields = [4]u64 { key.table, key.column, key.generation, hash(dictionary) }
+    for i in 0..4 {
+        if try binary.read_u64(page, 4 + i * 8, binary.Endian.Little) != fields[i] { fail SharedError.BadIdentity }
+    }
+    let rows = (try binary.read_u16(page, 36, binary.Endian.Little)) as usize
+    if rows == 0 or rows > PAGE_ROWS { fail SharedError.BadRows }
+    let bitmap = (rows + 7) / 8
+    let bits = rows * table.width
+    if end != HEADER + bitmap + (bits + 7) / 8 { fail SharedError.BadCodes }
+    let nulls = page[HEADER..HEADER + bitmap]
+    let codes = page[HEADER + bitmap..end]
+    if rows % 8 != 0 and nulls[bitmap - 1] >> ((rows % 8) as u8) != 0 { fail SharedError.BadNulls }
+    if bits % 8 != 0 and codes[codes.len - 1] >> ((bits % 8) as u8) != 0 { fail SharedError.BadCodes }
+    mut result = Scan { rows, bitmap, hits: 0, mask: [4]u64 { repeat 0 } }
+    mut expanded: usize = 0
+    for row in 0..rows {
+        let id = code(codes, table.width, row)
+        if absent(nulls, row) {
+            if id != 0 { fail SharedError.BadNulls }
+            continue
+        }
+        if id >= table.count { fail SharedError.BadCodes }
+        expanded += table.at[id + 1] - table.at[id]
+        if expanded > MAX_VALUE_BYTES { fail SharedError.TooLarge }
+        if id == target {
+            result.hits += 1
+            result.mask[row / 64] |= (1 as u64) << ((row % 64) as u64)
+        }
+    }
+    return result
+}
+
+pub fn equal_mask(key: Identity, dictionary: []u8, page: []u8, needle: []u8, mask: mut []u64) -> SharedError!usize {
+    if mask.len < 4 { fail SharedError.ShortOutput }
+    if needle.len > MAX_VALUE_BYTES { fail SharedError.TooLarge }
+    let table = try open_table(key, dictionary)
+    let slot = locate(ref table, dictionary, needle)
+    mut target = table.count
+    if table.slots[slot] != 0 { target = (table.slots[slot] - 1) as usize }
+    let result = try scan(key, ref table, dictionary, page, target)
+    for i in 0..4 { mask[i] = result.mask[i] }
+    return result.hits
+}
+
+// Reconstruct the local dictionary in first-use order without expanding
+// row strings. Reserve the entire destination before publishing any bytes.
+pub fn decode(key: Identity, dictionary: []u8, page: []u8, output: mut []u8) -> SharedError!usize {
+    let table = try open_table(key, dictionary)
+    let view = try scan(key, ref table, dictionary, page, table.count)
+    let nulls = page[HEADER..HEADER + view.bitmap]
+    let codes = page[HEADER + view.bitmap..page.len - 8]
+    mut seen = [PAGE_ROWS]u16 { repeat 0 }
+    mut order = [PAGE_ROWS]u8 { repeat 0 }
+    mut ids = [PAGE_ROWS]u8 { repeat 0 }
+    mut count: usize = 0
+    mut unique: usize = 0
+    for row in 0..view.rows {
+        if absent(nulls, row) { continue }
+        let id = code(codes, table.width, row)
+        if seen[id] == 0 {
+            order[count] = id as u8
+            count += 1
+            seen[id] = count as u16
+            unique += table.at[id + 1] - table.at[id]
+        }
+        ids[row] = (seen[id] - 1) as u8
+    }
+    let width = code_width(count)
+    let at = 8 + view.bitmap
+    let base = at + 4 + 2 * count
+    let end = base + unique + (view.rows * width + 7) / 8
+    if output.len < end { fail SharedError.ShortOutput }
+    try binary.write_u64(mut output, 0, view.rows as u64, binary.Endian.Little)
+    for i in 0..view.bitmap { output[8 + i] = nulls[i] }
+    try binary.write_u16(mut output, at, count as u16, binary.Endian.Little)
+    try binary.write_u16(mut output, at + 2, 0, binary.Endian.Little)
+    mut pos = base
+    for i in 0..count {
+        let id = order[i] as usize
+        for byte in dictionary[table.at[id]..table.at[id + 1]] { output[pos] = byte; pos += 1 }
+        try binary.write_u16(mut output, at + 4 + i * 2, (pos - base) as u16, binary.Endian.Little)
+    }
+    pack(ids[0..view.rows], width, mut output[pos..end])
+    return end
+}
+
+const TEST_KEY: Identity = Identity { table: 5, column: 0, generation: 9 }
+const TEST_DICT: [18]u8 = [18]u8 { 5, 0, 0, 0, 1, 0, 2, 0, 3, 0, 3, 0, 4, 0, 'c', 'd', 'b', 'a' }
+const TEST_LOCAL: [25]u8 = [25]u8 {
+    9, 0, 0, 0, 0, 0, 0, 0, 130, 0, 3, 0, 0, 0, 1, 0, 1, 0, 2, 0, 'b', 'a', 144, 18, 2,
+}
+
+test "table order differs from first use and null never matches an empty value" {
+    mut page = [53]u8 { repeat 77 }
+    let size = try encode(TEST_KEY, TEST_DICT, TEST_LOCAL, mut page)
+    assert_equal(size, 52)
+    assert_equal(page[52], 77)
+    assert(page[40..44] == [4]u8 { 194, 72, 13, 4 })
+    mut local = [26]u8 { repeat 88 }
+    assert_equal(try decode(TEST_KEY, TEST_DICT, page[0..size], mut local), 25)
+    assert(local[0..25] == TEST_LOCAL[0..])
+    assert_equal(local[25], 88)
+    mut mask = [5]u64 { repeat 99 }
+    assert_equal(try equal_mask(TEST_KEY, TEST_DICT, page[0..size], "a", mut mask), 3)
+    assert_equal(mask[0], 280)
+    assert_equal(try equal_mask(TEST_KEY, TEST_DICT, page[0..size], "", mut mask), 2)
+    assert_equal(mask[0], 68)
+    assert_equal(try equal_mask(TEST_KEY, TEST_DICT, page[0..size], "unknown", mut mask), 0)
+    for i in 0..4 { assert_equal(mask[i], 0) }
+    assert_equal(mask[4], 99)
+}
+
+test "no table entries are needed for all-null pages" {
+    let dictionary = [4]u8 { repeat 0 }
+    let local = [13]u8 { 3, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0 }
+    mut page = [47]u8 { repeat 0 }
+    assert_equal(try encode(TEST_KEY, dictionary, local, mut page), 47)
+    mut restored = [13]u8 { repeat 77 }
+    assert_equal(try decode(TEST_KEY, dictionary, page, mut restored), 13)
+    assert(local[0..] == restored[0..])
+}
+
+fn rejects(key: Identity, dictionary: []u8, page: []u8) -> bool {
+    mut local = [32]u8 { repeat 77 }
+    mut mask = [4]u64 { repeat 88 }
+    let size = decode(key, dictionary, page, mut local) catch int.max_value(usize)
+    let hits = equal_mask(key, dictionary, page, "z", mut mask) catch int.max_value(usize)
+    for byte in local { if byte != 77 { return false } }
+    for word in mask { if word != 88 { return false } }
+    return size == int.max_value(usize) and hits == int.max_value(usize)
+}
+
+test "reject wrong generation, corrupt table or page, and resealed invalid codes" {
+    mut page = [52]u8 { repeat 0 }
+    assert_equal(try encode(TEST_KEY, TEST_DICT, TEST_LOCAL, mut page), 52)
+    assert(rejects(Identity { table: 5, column: 0, generation: 10 }, TEST_DICT, page))
+    mut changed = TEST_DICT
+    changed[14] = 'z'
+    assert(rejects(TEST_KEY, changed, page))
+    page[44] ^= 1
+    assert(rejects(TEST_KEY, TEST_DICT, page))
+    // Nonzero null padding, unknown ID, nonzero null ID and code padding.
+    let positions = [4]usize { 39, 40, 40, 43 }
+    let changes = [4]u8 { 2, 5, 8, 8 }
+    for i in 0..4 {
+        mut bad = page
+        bad[positions[i]] ^= changes[i]
+        let checksum = hash(bad[0..44])
+        try binary.write_u64(mut bad, 44, checksum, binary.Endian.Little)
+        assert(rejects(TEST_KEY, TEST_DICT, bad))
+    }
+}
+
+fn missing_value(changed: []u8, output: mut []u8) -> bool {
+    let n = encode(TEST_KEY, TEST_DICT, changed, mut output) catch |why| { return why == SharedError.UnknownValue }
+    return false
+}
+
+test "unknown value, duplicate table and short outputs never publish prefixes" {
+    mut changed = TEST_LOCAL
+    changed[21] = 'z'
+    mut output = [52]u8 { repeat 77 }
+    assert(missing_value(changed, mut output))
+    mut duplicate = TEST_DICT
+    duplicate[14] = 'a'
+    let invalid = encode(TEST_KEY, duplicate, TEST_LOCAL, mut output) catch 0
+    assert_equal(invalid, 0)
+    let short = encode(TEST_KEY, TEST_DICT, TEST_LOCAL, mut output[0..51]) catch 0
+    assert_equal(short, 0)
+    for byte in output { assert_equal(byte, 77) }
+    mut page = [52]u8 { repeat 0 }
+    assert_equal(try encode(TEST_KEY, TEST_DICT, TEST_LOCAL, mut page), 52)
+    let missing = decode(TEST_KEY, TEST_DICT, page, mut output[0..24]) catch 0
+    assert_equal(missing, 0)
+    for byte in output { assert_equal(byte, 77) }
+}
