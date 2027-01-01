@@ -24,7 +24,8 @@ fn decode_stripe(block: []u8, rows: usize, dest: mut []u64) -> StoreError!void {
 }
 
 // Include all padding bytes in the running checksum, even for one live row.
-fn read_stripe(file: mut host.FileAccess, offset: usize, rows: usize, dest: mut []u64, previous: u32, table: []u32) -> StoreError!u32 {
+pub fn read_stripe(file: mut host.FileAccess, offset: usize, rows: usize, dest: mut []u64, previous: u32, table: []u32) -> StoreError!u32 {
+    if rows > PAGE_ROWS or dest.len < rows { fail StoreError.InvalidLength }
     mut block = [STRIPE_BYTES]u8 { repeat 0 }
     try fs.read_exact_at(mut file, mut block, offset as u64)
     try decode_stripe(block, rows, mut dest)

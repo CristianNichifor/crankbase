@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module sql_execute
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import layout.{HEADER_BYTES, MAX_SEGMENTS, Manifest, Segment, check_header}
+import pax.{PAGE_ROWS, CHUNK_ROWS}
+import projection.{read_stripe}
+import query_context.{Binding, QueryContext, check_read, visible, issue}
+import sql.{Kind, Op, Plan, bind}
+import store.{StoreError, segment_name}
+
+pub error ExecError { Denied, Storage, Capacity, Overflow }
+
+pub type Result {
+    rows: usize
+    is_null: bool
+}
+
+// Stage output until every selected stripe has passed its CRC, including
+// pages after LIMIT. No partial values escape on failure.
+pub const MAX_OUTPUT: usize = 1024
+const STRIPE: usize = PAGE_ROWS * 8
+
+type Columns {
+    ids: [2]usize
+    count: usize
+    predicate: usize
+}
+
+// Slot zero holds the projected or summed column. COUNT(*) has no value
+// column. When a predicate reuses the value, read just one stripe.
+fn referenced(plan: Plan) -> Columns {
+    mut selected = Columns { ids: [2]usize { 0, 0 }, count: 0, predicate: 0 }
+    if plan.kind != Kind.Count {
+        selected.ids[0] = plan.column
+        selected.count = 1
+    }
+    if plan.op != Op.Always and (selected.count == 0 or plan.filter != plan.column) {
+        selected.predicate = selected.count
+        selected.ids[selected.count] = plan.filter
+        selected.count += 1
+    }
+    return selected
+}
+
+// The trusted session pins a catalog and supplies the binding on *each*
+// execution. Prepared statements cannot retain an earlier authorization.
+pub fn authorize(manifest: Manifest, ctx: ref QueryContext, binding: Binding, plan: Plan) -> ExecError!void {
+    if manifest.width != binding.width or manifest.count as u64 != binding.snapshot or manifest.count > MAX_SEGMENTS {
+        fail ExecError.Denied
+    }
+    let columns = referenced(plan)
+    check_read(ref ctx, binding, columns.ids[0..columns.count]) catch fail ExecError.Denied
+}
+
+fn matches(plan: Plan, value: u64) -> bool {
+    if plan.op == Op.Always { return true }
+    if plan.op == Op.Eq { return value == plan.value }
+    if plan.op == Op.Ne { return value != plan.value }
+    if plan.op == Op.Lt { return value < plan.value }
+    if plan.op == Op.Le { return value <= plan.value }
+    if plan.op == Op.Gt { return value > plan.value }
+    return plan.op == Op.Ge and value >= plan.value
+}
+
+type State {
+    ordinal: u64
+    count: usize
+    total: u64
+    overflow: bool
+}
+
+fn consume(plan: Plan, page: []u64, predicate: usize, live: usize, ctx: ref QueryContext, binding: Binding, state: mut State, staged: mut []u64) {
+    for lane in 0..live {
+        if !visible(ref ctx, binding, state.ordinal + lane as u64) { continue }
+        if plan.op != Op.Always and !matches(plan, page[predicate * PAGE_ROWS + lane]) { continue }
+        if plan.kind == Kind.Project {
+            if state.count as u64 >= plan.limit { break }
+            if state.count < staged.len { staged[state.count] = page[lane] }
+        } else if plan.kind == Kind.Sum {
+            if page[lane] > int.max_value(u64) - state.total {
+                state.overflow = true
+            } else {
+                state.total += page[lane]
+            }
+        }
+        state.count += 1
+    }
+    state.ordinal += live as u64
+}
+
+fn scan(folder: ref host.DirectoryAccess, entry: Segment, checks: []u32, table: []u32, ctx: ref QueryContext, binding: Binding, plan: Plan, columns: Columns, state: mut State, staged: mut []u64) -> StoreError!void {
+    if entry.rows == 0 or entry.rows > CHUNK_ROWS { fail StoreError.InvalidEntry }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, segment_name(entry.segment_id))
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    mut header = [HEADER_BYTES]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut header)
+    let _ = try check_header(header, binding.width, entry)
+    let pages = 1 + (entry.rows - 1) / PAGE_ROWS
+    let stride = binding.width * STRIPE
+    if try fs.size(ref file) != (HEADER_BYTES + pages * stride) as u64 { fail StoreError.WrongFileLength }
+
+    mut page = [2 * PAGE_ROWS]u64 { repeat 0 }
+    mut sums = [2]u32 { 0, 0 }
+    for i in 0..pages {
+        mut live = entry.rows - i * PAGE_ROWS
+        if live > PAGE_ROWS { live = PAGE_ROWS }
+        for j in 0..columns.count {
+            let at = HEADER_BYTES + i * stride + columns.ids[j] * STRIPE
+            sums[j] = try read_stripe(mut file, at, live, mut page[j * PAGE_ROWS..], sums[j], table)
+        }
+        consume(plan, page, columns.predicate, live, ref ctx, binding, mut state, mut staged)
+    }
+    for j in 0..columns.count {
+        if sums[j] != checks[columns.ids[j]] { fail StoreError.SegmentMismatch }
+    }
+}
+
+// Use one validated projection.open_snapshot catalog throughout this call.
+// A single aggregate produces one row, even on an empty match set. SUM of
+// an empty set is NULL. LIMIT applies after aggregation.
+pub fn execute(folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32, ctx: ref QueryContext, binding: Binding, plan: Plan, output: mut []u64) -> ExecError!Result {
+    try authorize(manifest, ref ctx, binding, plan)
+    if entries.len < manifest.count or checks.len < manifest.count * manifest.width { fail ExecError.Storage }
+    if plan.limit == 0 { return Result { rows: 0, is_null: false } }
+    let columns = referenced(plan)
+    mut staged = [MAX_OUTPUT]u64 { repeat 0 }
+    mut state = State { ordinal: 0, count: 0, total: 0, overflow: false }
+    for i in 0..manifest.count {
+        let start = i * manifest.width
+        scan(ref folder, entries[i], checks[start..start + manifest.width], table, ref ctx, binding, plan, columns, mut state, mut staged) catch fail ExecError.Storage
+    }
+    if state.overflow { fail ExecError.Overflow }
+    if plan.kind == Kind.Project {
+        if state.count > staged.len or state.count > output.len { fail ExecError.Capacity }
+        for i in 0..state.count { output[i] = staged[i] }
+        return Result { rows: state.count, is_null: false }
+    }
+    if output.len == 0 { fail ExecError.Capacity }
+    output[0] = state.total
+    if plan.kind == Kind.Count { output[0] = state.count as u64 }
+    return Result { rows: 1, is_null: plan.kind == Kind.Sum and state.count == 0 }
+}
+
+fn denied(manifest: Manifest, ctx: ref QueryContext, binding: Binding, plan: Plan) -> bool {
+    authorize(manifest, ref ctx, binding, plan) catch |why| { return why == ExecError.Denied }
+    return false
+}
+
+test "prepared statements must still match grants and the current snapshot" {
+    let binding = Binding { tenant: 4, subject: 33, epoch: 5, snapshot: 7, width: 3 }
+    let columns = [1]usize { 1 }
+    let ctx = try issue(binding, columns, columns[0..0], 0, 100)
+    let manifest = Manifest { width: 3, count: 7 }
+    let plan = try bind("select c1 from data where c1 >= 1", 3)
+    try authorize(manifest, ref ctx, binding, plan)
+    try authorize(manifest, ref ctx, binding, try bind("select count(*) from data", 3))
+    assert(denied(manifest, ref ctx, binding, try bind("select count(*) from data where c0 < 5", 3)))
+    assert(denied(manifest, ref ctx, binding, try bind("select c2 from data limit 0", 3)))
+    assert(denied(Manifest { width: 3, count: 8 }, ref ctx, binding, plan))
+    assert(denied(Manifest { width: 2, count: 7 }, ref ctx, binding, plan))
+    mut current = binding
+    current.epoch += 1
+    assert(denied(manifest, ref ctx, current, plan))
+}

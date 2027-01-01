@@ -209,7 +209,7 @@ jobs:
           out="$RUNNER_TEMP/reader"
           ../crank-lang/crank build engine/column/reader.crk --target native --release --memory-limit 4MiB -o "$out"
           python3 benchmarks/test_store.py "$out/program"
-      - name: Verify sparse directories, indexed projections and corruption boundaries
+      - name: Verify sparse directories, indexed projections, authorized SQL and corruption boundaries
         id: index
         run: |
           ../crank-lang/crank build engine/column/sparse_stream.crk --target native --release \
@@ -219,6 +219,11 @@ jobs:
             ../crank-lang/crank build "engine/column/$entry.crk" --target native --release --memory-limit 4MiB -o "$RUNNER_TEMP/$entry"
           done
           python3 benchmarks/test_selective.py "$RUNNER_TEMP/indexer/program" "$RUNNER_TEMP/selective/program" "$RUNNER_TEMP/reader/program"
+          out="$RUNNER_TEMP/sql-fixture"
+          ../crank-lang/crank build engine/column/sql_fixture.crk --target native --release --memory-limit 4MiB -o "$out"
+          clang -std=gnu11 -O2 "$out/module.c" benchmarks/read_trace.c \
+            -Wl,--wrap=read,--wrap=pread,--wrap=pread64 -lm -o "$out/trace"
+          python3 benchmarks/test_sql_execute.py "$out/program" "$out/trace"
           out="$RUNNER_TEMP/indexer"
           clang -std=gnu11 -O1 "$out/module.c" benchmarks/faults.c \
             -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/faults"
