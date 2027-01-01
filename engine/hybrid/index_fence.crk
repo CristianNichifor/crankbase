@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module index_fence
+import "col:sql"
+
+pub type Fence { length: usize, high: u64, watermark: bool }
+
+fn finish(text: []u8, at: mut usize) -> sql.SqlError!void {
+    mut tail = sql.take(text, mut at)
+    if tail == ";" { tail = sql.take(text, mut at) }
+    if tail.len != 0 { fail sql.SqlError.Syntax }
+}
+
+// Only split the indexed read extension. The ordinary SELECT binder still
+// validates the entire prefix and checks its columns before execution.
+pub fn parse(text: []u8) -> sql.SqlError!Fence {
+    if text.len > sql.MAX_SQL_BYTES { fail sql.SqlError.TooLong }
+    mut at: usize = 0
+    if !sql.matches(sql.take(text, mut at), "select") { fail sql.SqlError.Unsupported }
+    let expr = sql.take(text, mut at)
+    if sql.matches(expr, "crank_lsn") {
+        if sql.take(text, mut at) != "(" or sql.take(text, mut at) != ")" { fail sql.SqlError.Syntax }
+        try finish(text, mut at)
+        return Fence { length: text.len, high: 0, watermark: true }
+    }
+    if expr.len == 0 or expr == ";" { fail sql.SqlError.Syntax }
+    while at < text.len {
+        let length = at
+        let word = sql.take(text, mut at)
+        if word == ";" {
+            if sql.take(text, mut at).len != 0 { fail sql.SqlError.Syntax }
+            break
+        }
+        if !sql.matches(word, "at") { continue }
+        if !sql.matches(sql.take(text, mut at), "least") { fail sql.SqlError.Syntax }
+        if !sql.matches(sql.take(text, mut at), "lsn") { fail sql.SqlError.Syntax }
+        let high = try sql.number(sql.take(text, mut at))
+        try finish(text, mut at)
+        return Fence { length, high, watermark: false }
+    }
+    return Fence { length: text.len, high: 0, watermark: false }
+}
+
+fn rejected(text: []u8, expected: sql.SqlError) -> bool {
+    let result = parse(text) catch |why| { return why == expected }
+    return false
+}
+
+test "indexed SQL leaves plain SELECT intact and splits a complete minimum LSN" {
+    let plain: []u8 = "SELECT c2 FROM data; "
+    let read = try parse(plain)
+    assert(read.length == plain.len and read.high == 0 and !read.watermark)
+    let query: []u8 = "SELECT c2 FROM data WHERE c0=7\tAt LEAST\nlsn 18446744073709551615; "
+    let fence = try parse(query)
+    assert(query[0..fence.length] == "SELECT c2 FROM data WHERE c0=7")
+    assert(fence.high == int.max_value(u64) and !fence.watermark)
+    let mark = try parse(" select CrAnK_LsN ( ) ;\r\n")
+    assert(mark.watermark and mark.high == 0)
+}
+
+test "indexed SQL rejects incomplete, overflowing and chained fences" {
+    assert(rejected("select crank_lsn(0)", sql.SqlError.Syntax))
+    assert(rejected("select crank_lsn(); select c2 from data", sql.SqlError.Syntax))
+    assert(rejected("select c2 from data; at least lsn 1", sql.SqlError.Syntax))
+    assert(rejected("select c2 from data at least lsn", sql.SqlError.Syntax))
+    assert(rejected("select c2 from data at least lsn -1", sql.SqlError.Syntax))
+    assert(rejected("select c2 from data at least lsn 1x", sql.SqlError.Syntax))
+    assert(rejected("select c2 from data at least lsn 1 at least lsn 2", sql.SqlError.Syntax))
+    assert(rejected("select c2 from data at least lsn 18446744073709551616", sql.SqlError.Overflow))
+    let oversized = [sql.MAX_SQL_BYTES + 1]u8 { repeat 32 }
+    assert(rejected(oversized, sql.SqlError.TooLong))
+}

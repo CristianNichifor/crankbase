@@ -14,7 +14,7 @@ pub error SqlError {
     Parameter = "invalid or missing parameter",
 }
 
-pub enum Kind { Project, Count, Sum }
+pub enum Kind { Project, Count, Sum, Avg }
 pub enum Op { Always, Eq, Ne, Lt, Le, Gt, Ge }
 impl Equal for Kind from fields
 impl Equal for Op from fields
@@ -40,7 +40,7 @@ fn fold(byte: u8) -> u8 {
     return byte
 }
 
-fn matches(word: []u8, lower: []u8) -> bool {
+pub fn matches(word: []u8, lower: []u8) -> bool {
     if word.len != lower.len { return false }
     for i in 0..word.len {
         if fold(word[i]) != lower[i] { return false }
@@ -55,7 +55,7 @@ fn word_byte(byte: u8) -> bool {
 
 // Consume complete words, including numeric suffixes. For example, 1LIMIT
 // cannot become the two tokens 1 and LIMIT. Empty means end of input.
-fn take(input: []u8, at: mut usize) -> []u8 {
+pub fn take(input: []u8, at: mut usize) -> []u8 {
     while at < input.len {
         let c = input[at]
         if c != 32 and c != 9 and c != 10 and c != 13 { break }
@@ -74,7 +74,7 @@ fn take(input: []u8, at: mut usize) -> []u8 {
     return input[start..at]
 }
 
-fn number(word: []u8) -> SqlError!u64 {
+pub fn number(word: []u8) -> SqlError!u64 {
     if word.len == 0 { fail SqlError.Syntax }
     mut result: u64 = 0
     for byte in word {
@@ -186,6 +186,15 @@ pub type GroupedPlan {
 // The grouped experiment has its own entry point. The executor checks
 // the actual snapshot width and grant. COUNT(*) has no value column.
 pub fn parse_grouped(text: []u8) -> SqlError!GroupedPlan {
+    return try grouped_plan(text, false)
+}
+
+// Only the indexed endpoint supports a NUMERIC aggregate result.
+pub fn parse_indexed_grouped(text: []u8) -> SqlError!GroupedPlan {
+    return try grouped_plan(text, true)
+}
+
+fn grouped_plan(text: []u8, averages: bool) -> SqlError!GroupedPlan {
     if text.len > MAX_SQL_BYTES { fail SqlError.TooLong }
     mut at: usize = 0
     let command = take(text, mut at)
@@ -194,12 +203,14 @@ pub fn parse_grouped(text: []u8) -> SqlError!GroupedPlan {
     let group_column = try resolve(take(text, mut at), COLUMNS)
     if take(text, mut at) != "," { fail SqlError.Syntax }
     let aggregate = take(text, mut at)
-    if !matches(aggregate, "sum") and !matches(aggregate, "count") { fail SqlError.Unsupported }
+    let average = averages and matches(aggregate, "avg")
+    if !average and !matches(aggregate, "sum") and !matches(aggregate, "count") { fail SqlError.Unsupported }
     if take(text, mut at) != "(" { fail SqlError.Syntax }
     let arg = take(text, mut at)
     mut plan = GroupedPlan { group_column, value_column: 0, kind: Kind.Count }
-    if matches(aggregate, "sum") {
+    if average or matches(aggregate, "sum") {
         plan.kind = Kind.Sum
+        if average { plan.kind = Kind.Avg }
         plan.value_column = try resolve(arg, COLUMNS)
     } else if arg != "*" {
         fail SqlError.Unsupported
@@ -432,4 +443,10 @@ test "grouped grammar observes byte limits and end of input" {
     assert(rejected_grouped(raw, SqlError.TooLong))
     raw[text.len] = 0
     assert(rejected_grouped(raw[0..text.len + 1], SqlError.Unsupported))
+}
+
+test "indexed grouped grammar alone enables average" {
+    let plan = try parse_indexed_grouped("select c0,AvG(c1499) from data group by c0;")
+    assert(plan.kind == Kind.Avg and plan.group_column == 0 and plan.value_column == 1499)
+    assert(rejected_grouped("select c0,avg(c1499) from data group by c0", SqlError.Unsupported))
 }

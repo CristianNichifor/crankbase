@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Trusted loopback fixture. The event loop finishes each SQL statement
+// against one published LSN before dispatching the next client request.
+import "core:bytes"
+import "core:dir"
+import "core:file_lock"
+import "core:format_digits"
+import "core:host"
+import "core:path"
+import "core:server"
+import "col:pgwire"
+import "col:query_context"
+import "col:sql"
+import hot_index.{size}
+import index_fence.{parse}
+import index_groups.{respond}
+import indexed_store.{Store, Outcome, STRIDE, recover, locate, write}
+import pg_current.{Session, pg_error, pg_bind_error, pg_row, starts, pg_serve, PG_CLIENTS}
+import transport.{WIDTH}
+
+fn single(out: mut []u8, name: []u8, found: bool, value: u64) -> pgwire.WireError!usize {
+    if value > 9223372036854775807 { return try pg_error(mut out, "22003", "out of BIGINT range") }
+    mut pos = try pgwire.describe(mut out, 0, name, 20, 0)
+    if found {
+        pos = try pg_row(mut out, pos, value, false)
+        pos = try pgwire.message(mut out, pos, 'C', "SELECT 1\x00")
+    } else {
+        pos = try pgwire.message(mut out, pos, 'C', "SELECT 0\x00")
+    }
+    return try pgwire.ready(mut out, pos)
+}
+
+fn read_current(store: ref Store, text: []u8, out: mut []u8) -> pgwire.WireError!usize {
+    let fence = parse(text) catch |why| { return try pg_bind_error(mut out, why) }
+    if fence.watermark { return try single(mut out, "crank_lsn", true, store.high) }
+    if fence.high > store.high { return try pg_error(mut out, "40001", "requested LSN not yet published") }
+    let statement = text[0..fence.length]
+    let plan = sql.bind(statement, WIDTH) catch |why| {
+        let group = sql.parse_indexed_grouped(statement) catch { return try pg_bind_error(mut out, why) }
+        let length = size(ref store.slots) * STRIDE
+        return try respond(store.latest[0..length], store.high, group, mut out)
+    }
+    if plan.kind != sql.Kind.Project or plan.filter != 0 or plan.op != sql.Op.Eq {
+        return try pg_error(mut out, "0A000", "expected a primary key lookup")
+    }
+    let columns = [2]usize { 0, plan.column }
+    query_context.check_read(ref store.grant, store.binding, columns) catch {
+        return try pg_error(mut out, "42501", "access denied")
+    }
+    if !query_context.visible(ref store.grant, store.binding, plan.value) {
+        return try pg_error(mut out, "42501", "access denied")
+    }
+    let slot = locate(ref store, plan.value)
+    let found = slot > 0 and plan.limit > 0
+    mut value: u64 = 0
+    if found and plan.column <= 2 {
+        value = bytes.read_le(u64, store.latest, (slot - 1) * STRIDE + 20 + plan.column * 8)
+    }
+    mut name = [21]u8 { repeat 0 }
+    name[0] = 'c'
+    let digits = format_digits.decimal_u64(mut name, 1, plan.column as u64) catch fail pgwire.WireError.Full
+    return try single(mut out, name[0..1 + digits], found, value)
+}
+
+type Indexed { store: Store }
+
+impl Session for Indexed {
+    fn failed(self: ref Indexed) -> bool { return self.store.fatal }
+
+    fn execute_sql(self: mut Indexed, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+        if input.len == 0 or input[input.len - 1] != 0 { return try pg_error(mut out, "08P01", "invalid query frame") }
+        let text = input[0..input.len - 1]
+        for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
+        if !starts(text, "insert") and !starts(text, "update") { return try read_current(ref self.store, text, mut out) }
+        let mutation = sql.bind_mutation(text) catch |why| { return try pg_bind_error(mut out, why) }
+        let result = write(mut self.store, ref folder, mutation) catch {
+            self.store.fatal = true
+            fail pgwire.WireError.Full
+        }
+        if result == Outcome.Denied { return try pg_error(mut out, "42501", "access denied") }
+        if result == Outcome.Conflict { return try pg_error(mut out, "40001", "row version conflict") }
+        if result == Outcome.Full { return try pg_error(mut out, "53300", "write capacity is full") }
+        mut tag: []u8 = "UPDATE 1\x00"
+        if mutation.expected == 0 { tag = "INSERT 0 1\x00" }
+        let end = try pgwire.message(mut out, 0, 'C', tag)
+        return try pgwire.ready(mut out, end)
+    }
+}
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let store = recover(ref folder) catch { return 3 }
+    mut query = Indexed { store: move store }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { return 2 }
+    pg_serve(Indexed, mut door, clock, ref folder, mut query) catch { return 3 }
+    return 0
+}

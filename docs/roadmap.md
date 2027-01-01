@@ -39,6 +39,7 @@ beyond generation 128. Keep the online writer and sync policies opt-in.
 | [PostgreSQL wire](pg-extended.md) | Loopback psql, psycopg and pgx over a pinned indexed snapshot | Fixed grants, no login or TLS, one statement and portal, 256 output values |
 | [Hybrid history](hybrid-sql.md) | SQL over a published prefix while the same store accepts authorized writes | Active journal updates require the separate live reader |
 | [Hybrid current SQL](hybrid-sql.md#current-state-queries) | SELECT, grouped SUM and COUNT, INSERT and version-conditional UPDATE | Trusted CQL1/CGQ1/CQM1 and [Simple Query pgwire](hybrid-sql.md#live-simple-query-over-pgwire) fixtures, four visible keys |
+| [Indexed current SQL](hybrid-sql.md#indexed-current-sql) | Sparse c2 mutations, key lookups, LSN floor and grouped SUM, COUNT, AVG | 4,096 live keys, 128 groups, independent log with 65,536 changes |
 | [Immutable primary index](hybrid.md#immutable-primary-index) | Lookup over 4,096 keys with 64 FIFO slots | Full validation on open, separate from online updates |
 | [Checkpoint index](hybrid.md#checkpoint-index-and-journal-replay) | Opt-in current SQL recovery from a checked winner image plus later sealed and active records | Offline rebuild, full prefix validation, 64 live keys |
 | [Row transactions](row.md) | Bounded local atomic mutation batches, conflicts and pinned reads | Separate from SQL and Hybrid writes |

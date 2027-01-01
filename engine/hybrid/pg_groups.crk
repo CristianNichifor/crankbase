@@ -9,38 +9,45 @@ import layout.{HEADER_BYTES}
 import transport.{WIDTH, REQUEST}
 import versions.{KEYS}
 
-fn field(body: mut []u8, at: usize, name: []u8) -> pgwire.WireError!usize {
+fn field(body: mut []u8, at: usize, name: []u8, numeric: bool) -> pgwire.WireError!usize {
     mut pos = try pgwire.copy_bytes(mut body, at, name)
     // Name terminator, anonymous relation and attribute.
     pos = try pgwire.copy_bytes(mut body, pos, "\x00\x00\x00\x00\x00\x00\x00")
-    pos = try pgwire.put32(mut body, pos, 20)
-    pos = try pgwire.put16(mut body, pos, 8)
+    if numeric {
+        pos = try pgwire.put32(mut body, pos, 1700)
+        pos = try pgwire.put16(mut body, pos, int.max_value(u16))
+    } else {
+        pos = try pgwire.put32(mut body, pos, 20)
+        pos = try pgwire.put16(mut body, pos, 8)
+    }
     pos = try pgwire.put32(mut body, pos, int.max_value(u32))
     return try pgwire.put16(mut body, pos, 0)
 }
 
-fn description(out: mut []u8, column: usize, sum: bool) -> pgwire.WireError!usize {
+pub fn description(out: mut []u8, column: usize, kind: sql.Kind) -> pgwire.WireError!usize {
     mut name = [21]u8 { repeat 0 }
     name[0] = 'c'
     let digits = format_digits.decimal_u64(mut name, 1, column as u64) catch fail pgwire.WireError.Full
     mut body = [80]u8 { repeat 0 }
     mut pos = try pgwire.put16(mut body, 0, 2)
-    pos = try field(mut body, pos, name[0..1 + digits])
-    if sum {
-        pos = try field(mut body, pos, "sum")
+    pos = try field(mut body, pos, name[0..1 + digits], false)
+    if kind == sql.Kind.Avg {
+        pos = try field(mut body, pos, "avg", true)
+    } else if kind == sql.Kind.Sum {
+        pos = try field(mut body, pos, "sum", false)
     } else {
-        pos = try field(mut body, pos, "count")
+        pos = try field(mut body, pos, "count", false)
     }
     return try pgwire.message(mut out, 0, 'T', body[0..pos])
 }
 
-fn number(body: mut []u8, at: usize, value: u64) -> pgwire.WireError!usize {
+pub fn number(body: mut []u8, at: usize, value: u64) -> pgwire.WireError!usize {
     let digits = format_digits.decimal_u64(mut body, at + 4, value) catch fail pgwire.WireError.Full
     let pos = try pgwire.put32(mut body, at, digits as u32)
     return pos + digits
 }
 
-fn problem(out: mut []u8, code: []u8, detail: []u8) -> pgwire.WireError!usize {
+pub fn problem(out: mut []u8, code: []u8, detail: []u8) -> pgwire.WireError!usize {
     let end = try pgwire.notice(mut out, 0, code, detail)
     return try pgwire.ready(mut out, end)
 }
@@ -51,7 +58,7 @@ fn run(latest: []u8, high: u64, plan: sql.GroupedPlan) -> GroupError!Groups {
 }
 
 pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) -> pgwire.WireError!usize {
-    if plan.kind == sql.Kind.Project { fail pgwire.WireError.BadFrame }
+    if plan.kind != sql.Kind.Count and plan.kind != sql.Kind.Sum { fail pgwire.WireError.BadFrame }
     let result = run(latest, high, plan) catch |why| {
         if why == GroupError.Denied { return try problem(mut out, "42501", "access denied") }
         if why == GroupError.Overflow { return try problem(mut out, "22003", "aggregate overflow") }
@@ -66,7 +73,7 @@ pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) ->
             return try problem(mut out, "22003", "out of BIGINT range")
         }
     }
-    mut pos = try description(mut out, plan.group_column, sum)
+    mut pos = try description(mut out, plan.group_column, plan.kind)
     for i in 0..result.len {
         let item = result.items[i]
         mut value = item.count
@@ -77,10 +84,14 @@ pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) ->
         at = try number(mut body, at, value)
         pos = try pgwire.message(mut out, pos, 'D', body[0..at])
     }
+    return try complete(mut out, pos, result.len)
+}
+
+pub fn complete(out: mut []u8, start: usize, count: usize) -> pgwire.WireError!usize {
     mut command = [28]u8 { repeat 0 }
     let at = try pgwire.copy_bytes(mut command, 0, "SELECT ")
-    let digits = format_digits.decimal_u64(mut command, at, result.len as u64) catch fail pgwire.WireError.Full
-    pos = try pgwire.message(mut out, pos, 'C', command[0..at + digits + 1])
+    let digits = format_digits.decimal_u64(mut command, at, count as u64) catch fail pgwire.WireError.Full
+    let pos = try pgwire.message(mut out, start, 'C', command[0..at + digits + 1])
     return try pgwire.ready(mut out, pos)
 }
 

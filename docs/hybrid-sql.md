@@ -194,3 +194,49 @@ and restart. Driver checks use psql and psycopg with preparation disabled.
 This fixture serializes statements, including sync. It has no extended
 protocol, explicit transactions, general SQL planner or large-scale
 HTAP latency qualification.
+
+## Indexed current SQL
+
+Use [pg_indexed](../engine/hybrid/pg_indexed.crk) only on an isolated
+loopback host with a fresh, dedicated `store` directory. It shares the
+Simple Query protocol loop with pg_current. It owns a different log and
+cannot read or advance CBJ2. Eight peer slots share one synchronous
+writer. No password, TLS or tenant authentication is provided.
+
+Each of up to 4,096 distinct keys in [0, 1000000) maps through hot_index
+to a compact 44-byte winner. Only c0 (key), c1 (version) and c2 (value)
+are stored. The other 1,497 columns are implicitly zero, and only c1499
+of those is readable. SUM and COUNT return BIGINT. AVG uses integer
+quotients and remainders and rounds half up to 16 fractional places as
+NUMERIC text. Queries may return up to 128 groups. Too many groups
+reject the entire query. Send one statement per message.
+
+```sql
+INSERT INTO data (c0,c1,c2) VALUES (800001,1,7)
+UPDATE data SET c2=9 WHERE c0=800001 AND c1=1
+SELECT crank_lsn()
+SELECT c2 FROM data WHERE c0=800001 AT LEAST LSN 2
+SELECT c2, AVG(c1) FROM data GROUP BY c2 AT LEAST LSN 2
+```
+
+The example assumes an empty log. The watermark is the latest published
+sequence when that SELECT runs. Other writers can advance it after an
+acknowledgement. A minimum LSN checks freshness and returns SQLSTATE
+40001 if ahead of publication. A successful read can see later commits.
+The fence does not select a historical snapshot.
+
+Each accepted change appends 40 bytes to INDEXED.WAL. Four little-endian
+u64 words hold the sequence, key, version and c2, followed by XXH64 of
+the preceding bytes. The writer syncs before publishing the winner and
+answering. A failed operation may have reached disk. Retry the identical
+latest mutation to converge. Capacity returns 53300. After 65,536 records
+this fixture has no further write capacity or rotation path.
+
+Startup syncs the file and directory, verifies record integrity and
+replays contiguous sequences and versions. A partial tail or damaged
+record prevents startup. Deletion or truncation exactly at a record
+boundary cannot be detected without a separate durable anchor. A killed
+writer may leave VERSIONS.WRITER. Confirm it has exited before removing
+that lock. The [native tests](../benchmarks/test_pg_indexed.py) exercise
+failed sync, process death, restart, retry and concurrent visibility.
+They do not simulate device power loss.
