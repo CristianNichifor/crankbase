@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module integer_scan
+import delta_pack.{encode, delta_range}
+import density.{cb_density_encode}
+import density_filter.{select_range}
+import pax.{PAGE_ROWS}
+
+// Experimental matched benchmark. The caller supplies one non-null block
+// and four mask words. The return value counts matches, including duplicates.
+const MASK_WORDS: usize = PAGE_ROWS / 64
+const NULL_BYTES: usize = PAGE_ROWS / 8
+
+pub error ScanError { BadMode, BadRows, BadCapacity, BadBlock }
+
+export extern "C" fn cb_integer_density(input: []u64, dest: mut []u64) -> ScanError!usize {
+    if input.len == 0 or input.len > PAGE_ROWS { fail ScanError.BadRows }
+    if dest.len < input.len + 2 { fail ScanError.BadCapacity }
+    return cb_density_encode(input, mut dest) catch fail ScanError.BadBlock
+}
+
+export extern "C" fn cb_integer_delta(input: []u64, dest: mut []u64) -> ScanError!usize {
+    if input.len == 0 or input.len > PAGE_ROWS { fail ScanError.BadRows }
+    if dest.len < input.len + 2 { fail ScanError.BadCapacity }
+    return encode(input, mut dest) catch fail ScanError.BadBlock
+}
+
+export extern "C" fn cb_integer_scan(mode: usize, input: []u64, lower: u64, upper: u64, mask: mut []u64) -> ScanError!usize {
+    if mask.len != MASK_WORDS { fail ScanError.BadCapacity }
+    if mode > 2 { fail ScanError.BadMode }
+    if input.len == 0 { fail ScanError.BadRows }
+    if mode != 0 {
+        // Check the full word before narrowing or slicing the NULL bitmap.
+        let rows = input[0] >> 8
+        if rows == 0 or rows > PAGE_ROWS as u64 { fail ScanError.BadRows }
+        if mode == 2 { return delta_range(input, lower, upper, mut mask) catch fail ScanError.BadBlock }
+        let nulls = [NULL_BYTES]u8 { repeat 0 }
+        return select_range(input, nulls[0..(rows as usize + 7) / 8], lower, upper, mut mask) catch fail ScanError.BadBlock
+    }
+    if input.len > PAGE_ROWS { fail ScanError.BadRows }
+    mut staged = [MASK_WORDS]u64 { repeat 0 }
+    mut count: usize = 0
+    for i in 0..input.len {
+        if lower <= input[i] and input[i] <= upper {
+            staged[i / 64] |= (1 as u64) << ((i % 64) as u64)
+            count += 1
+        }
+    }
+    for i in 0..MASK_WORDS { mask[i] = staged[i] }
+    return count
+}
+
+fn check_scan(mode: usize, input: []u64) -> ScanError!void {
+    mut mask = [4]u64 { repeat 99 }
+    let count = try cb_integer_scan(mode, input, 31, 64, mut mask)
+    assert_equal(count, 68)
+    assert(mask == [4]u64 { 0xc000000000000000, int.max_value(u64), 3, 0 })
+    assert_equal(try cb_integer_scan(mode, input, 64, 31, mut mask), 0)
+    assert(mask == [4]u64 { repeat 0 })
+}
+
+test "all paths select duplicates at inclusive endpoints and clear tail bits" {
+    mut values = [130]u64 { repeat 0 }
+    for i in 0..values.len { values[i] = (i / 2) as u64 }
+    try check_scan(0, values)
+    mut encoded = [132]u64 { repeat 0 }
+    let density_size = try cb_integer_density(values, mut encoded)
+    try check_scan(1, encoded[0..density_size])
+    let delta_size = try cb_integer_delta(values, mut encoded)
+    try check_scan(2, encoded[0..delta_size])
+}
+
+fn rejected(mode: usize, input: []u64, capacity: usize, expected: ScanError) -> bool {
+    mut mask = [5]u64 { repeat 99 }
+    let count = cb_integer_scan(mode, input, 0, int.max_value(u64), mut mask[0..capacity]) catch |why| {
+        return why == expected and mask == [5]u64 { repeat 99 }
+    }
+    return false
+}
+
+test "reject invalid modes, counts and masks before publication" {
+    let source = [1]u64 { 1 }
+    assert(rejected(3, source, 4, ScanError.BadMode))
+    assert(rejected(0, [257]u64 { repeat 0 }, 4, ScanError.BadRows))
+    for mode in 0..3 {
+        assert(rejected(mode, [0]u64 { }, 4, ScanError.BadRows))
+        assert(rejected(mode, source, 3, ScanError.BadCapacity))
+        assert(rejected(mode, source, 5, ScanError.BadCapacity))
+    }
+    for mode in 1..3 {
+        assert(rejected(mode, [3]u64 { 0, 0, 0 }, 4, ScanError.BadRows))
+        assert(rejected(mode, [3]u64 { 65792, 0, 0 }, 4, ScanError.BadRows))
+        assert(rejected(mode, [3]u64 { 0x10000000100, 0, 0 }, 4, ScanError.BadRows))
+        assert(rejected(mode, [3]u64 { 256, 1, 0 }, 4, ScanError.BadBlock))
+    }
+}
