@@ -415,6 +415,8 @@ jobs:
           python3 benchmarks/test_winner.py ../crank-lang "$out"
           ../crank-lang/crank build engine/hybrid/winner_index.crk --target native --release --memory-limit 1MiB -o "$out/winner_index"
           python3 benchmarks/test_winner_runs.py "$out/winner_index/program"
+          ../crank-lang/crank build engine/hybrid/run_overlay_tool.crk --target native --release --memory-limit 8MiB -o "$out/run_overlay_tool"
+          python3 benchmarks/test_run_overlay.py "$out/run_overlay_tool/program" "$out/winner_index/program"
           python3 benchmarks/test_realistic_skew.py "$out/key_index/program"
       - name: Hybrid · verify live reads, pin churn and crash recovery through generation 128
         id: generations

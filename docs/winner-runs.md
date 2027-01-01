@@ -62,3 +62,13 @@ key ranges increase both reopen and lookup work.
 The [native oracle](../benchmarks/test_winner_runs.py) compares the
 entire file and reopened results with a Python replay. Run it with
 `python3 benchmarks/test_winner_runs.py /path/to/winner_index/program`.
+
+## Overlay and reader lifetime
+
+The [overlay](../engine/hybrid/run_overlay.crk) retains an open snapshot
+descriptor across atomic replacements. A volatile tail holds at most 256
+later changes. Refresh checks history continuity and displaced winners
+before discarding covered mutations. The [tests](../benchmarks/test_run_overlay.py)
+include divergent history with the same final winner. Untouched keys
+still depend on the integrity of derived metadata. This fixture has no
+durable tail, and a process restart loses unpublished changes.

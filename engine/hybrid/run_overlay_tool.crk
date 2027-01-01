@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// One pin per process. Q + LE u64 returns a row. A + row replays a
+// mutation. R reopens the published snapshot. S reads status. All three
+// return base LSN, high LSN, live keys, tail length, capacity as LE u64s.
+import "core:bytes"
+import "core:fs"
+import "core:host"
+import "core:io"
+import run_overlay.{Tail, OverlayError, BUDGET, initial, start, replay, resolve, rebase}
+import winner_runs.{Snapshot, open_file, open_snapshot, encode_row, decode_row}
+
+error DriverError { include OverlayError, include io.Error, BadInput }
+
+fn receive(input: ref host.Stream, data: mut []u8) -> DriverError!void {
+    mut at: usize = 0
+    while at < data.len {
+        let n = try io.read(ref input, mut data[at..])
+        if n == 0 { fail DriverError.BadInput }
+        at += n
+    }
+}
+
+fn status(output: ref host.Stream, snapshot: ref Snapshot, tail: ref Tail) -> DriverError!void {
+    mut data = [40]u8 { repeat 0 }
+    bytes.write_le(u64, mut data, 0, snapshot.lsn)
+    bytes.write_le(u64, mut data, 8, tail.high)
+    bytes.write_le(u64, mut data, 16, tail.live_keys)
+    bytes.write_le(u64, mut data, 24, tail.count as u64)
+    bytes.write_le(u64, mut data, 32, BUDGET as u64)
+    try io.write_stream(ref output, data)
+}
+
+fn serve(file: mut host.FileAccess, snapshot: ref Snapshot, tail: mut Tail, input: ref host.Stream, output: ref host.Stream) -> DriverError!bool {
+    mut command = [1]u8 { 0 }
+    mut data = [40]u8 { repeat 0 }
+    while try io.read(ref input, mut command) != 0 {
+        if command[0] == 'R' { return true }
+        if command[0] == 'Q' {
+            try receive(ref input, mut data[0..8])
+            let row = try resolve(mut file, ref snapshot, ref tail, bytes.read_le(u64, data, 0))
+            try encode_row(row, mut data)
+            try io.write_stream(ref output, data)
+            continue
+        }
+        if command[0] == 'A' {
+            try receive(ref input, mut data)
+            let row = try decode_row(data)
+            try replay(mut file, ref snapshot, mut tail, row)
+        } else if command[0] != 'S' { fail DriverError.BadInput }
+        try status(ref output, ref snapshot, ref tail)
+    }
+    return false
+}
+
+fn main(system: host.Host) -> i32 {
+    mut first = true
+    mut tail = initial()
+    while true {
+        mut file = open_file(ref system.files) catch { return 1 }
+        defer fs.discard(move file)
+        let snapshot = open_snapshot(mut file) catch { return 1 }
+        if first {
+            tail = start(ref snapshot)
+            first = false
+        } else {
+            rebase(mut file, mut tail, ref snapshot) catch { return 1 }
+            status(ref system.stdout, ref snapshot, ref tail) catch { return 1 }
+        }
+        let again = serve(mut file, ref snapshot, mut tail, ref system.stdin, ref system.stdout) catch { return 1 }
+        if !again { return 0 }
+    }
+}
