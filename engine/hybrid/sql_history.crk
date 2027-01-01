@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Loopback fixture for the contiguous published history of an online
+// Hybrid store. A session never reads a journal or follows a new manifest.
+import "core:dir"
+import "core:host"
+import "core:path"
+import "core:server"
+import "col:layout" as column_layout
+import "col:pax"
+import "col:pg_server"
+import "col:query_context"
+import "col:stripes"
+import generations.{MAX, SPAN, active, checkpoint}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let store = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    let folder = dir.read_only(ref store) catch {
+        dir.discard(move store)
+        return 1
+    }
+    dir.discard(move store)
+    defer dir.discard(move folder)
+
+    // Snapshot one ACTIVE pointer. Checkpoint manifests and PAX segments
+    // are immutable once published and have no reclamation path today.
+    let head = active(ref folder) catch { return 1 }
+    let empty = column_layout.Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX]column_layout.Segment { repeat empty }
+    mut checks = buffer.fill(mut heap, (head.gen - 1) * pax.COLUMNS, 0 as u32) catch { return 1 }
+    mut count: usize = 0
+    for gen in 1..head.gen {
+        let digest = checkpoint(ref folder, ref head, gen) catch { return 1 }
+        if digest == 0 { continue }
+        // Never skip an unpublished predecessor in the history. A racing
+        // publication that reveals a gap also requires a fresh open.
+        if gen != count + 1 { return 1 }
+        let entry = column_layout.Segment {
+            batch_id: (gen * SPAN) as u64, segment_id: gen as u64, rows: SPAN, checksum: digest,
+        }
+        let offset = count * pax.COLUMNS
+        stripes.read_checks(ref folder, entry, pax.COLUMNS, mut checks[offset..offset + pax.COLUMNS]) catch { return 1 }
+        entries[count] = entry
+        count += 1
+    }
+    if count == 0 { return 1 }
+    let manifest = column_layout.Manifest { width: pax.COLUMNS, count }
+    let binding = query_context.Binding { tenant: 1, subject: 2, epoch: 1, snapshot: count as u64, width: pax.COLUMNS }
+    // Grant key and version only. Exclude the first and last history rows
+    // so the qualification oracle exercises both ends of a row filter.
+    let columns = [2]usize { 0, 1 }
+    let ctx = query_context.issue(binding, columns, columns[0..0], 1, (count * SPAN - 1) as u64) catch { return 1 }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    pg_server.serve(mut door, clock, ref folder, manifest, entries, checks, ref ctx, binding) catch { return 3 }
+    return 0
+}

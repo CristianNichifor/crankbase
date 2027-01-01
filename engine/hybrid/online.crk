@@ -3,6 +3,8 @@
 // entry and ACTIVE publication run synchronously on the foreground thread.
 // The exporter and pinned readers run in separate processes.
 module online
+import "col:query_context"
+import "core:binary"
 import "core:dir"
 import "core:file_lock"
 import "core:fs"
@@ -14,7 +16,7 @@ import journal.{CBJ2, HEADER, FOOTER64, LIMIT, seal_after}
 import layout.{SEED, hash_from}
 import pins.{PinError, acquire_pin, pin_name, release_pin}
 import live_current.{valid_live, encode_live}
-import transport.{REQUEST, CLIENTS, LONG, LIVE, Failure, Reply, Writer, run, run_intake}
+import transport.{WIDTH, REQUEST, CLIENTS, LONG, LIVE, Failure, Reply, Writer, run, run_intake}
 import versions.{KEYS, GROUP, VersionError, Versions, from_generation, journal_high, mark_synced, stage_bounded, valid_update}
 
 error OpenError { include VersionError, include GenError, include PinError, include Failure }
@@ -196,12 +198,50 @@ fn reopen(folder: ref host.DirectoryAccess, clock: time.Clock) -> OpenError!Onli
     return move writer
 }
 
-fn serve(comptime limit: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+// Separate fixture scope. The session pins one key namespace. Ordinals
+// are keys here. Check all columns before staging a new CBU1 or returning
+// an earlier acknowledgement on an exact retry.
+type Scoped {
+    writer: Online
+    binding: query_context.Binding
+    grant: query_context.QueryContext
+    columns: [WIDTH]usize
+}
+
+impl Writer for Scoped {
+    fn reply_size(self: ref Scoped, request: []u8) -> usize {
+        if valid_update(request) { return LONG }
+        return 0
+    }
+
+    fn submit(self: mut Scoped, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
+        let key = try binary.read_u64(request, 20, binary.Endian.Little)
+        query_context.check_write(ref self.grant, self.binding, key, self.columns) catch {
+            return Reply { accepted: false, sequence: 0 }
+        }
+        return try Writer.submit(mut self.writer, ref folder, request, kind)
+    }
+
+    fn publish(self: mut Scoped, folder: ref host.DirectoryAccess) -> Failure!u64 {
+        return try Writer.publish(mut self.writer, ref folder)
+    }
+}
+
+fn serve(comptime limit: usize, comptime scoped_keys: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
     mut heap = system_allocator()
     let lock = try path.parse(mut heap, "VERSIONS.WRITER")
     try file_lock.acquire(ref folder, ref lock)
     defer file_lock.discard(ref folder, ref lock)
     mut writer = try reopen(ref folder, clock)
+    if scoped_keys > 0 {
+        let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
+        mut columns = [WIDTH]usize { repeat 0 }
+        for i in 0..WIDTH { columns[i] = i }
+        let grant = query_context.issue(binding, columns[0..0], columns, 0, scoped_keys as u64) catch fail OpenError.Storage
+        mut restricted = Scoped { writer: move writer, binding, grant, columns }
+        try run(Scoped, CLIENTS, mut restricted, mut door, clock, ref folder)
+        return
+    }
     if limit > 0 {
         try run_intake(Online, limit, mut writer, mut door, clock, ref folder)
     } else {
@@ -215,7 +255,7 @@ fn serve(comptime limit: usize, door: mut server.Server, clock: time.Clock, fold
     }
 }
 
-pub fn launch(comptime limit: usize, system: host.Host) -> i32 {
+fn start(comptime limit: usize, comptime scoped_keys: usize, system: host.Host) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -224,8 +264,16 @@ pub fn launch(comptime limit: usize, system: host.Host) -> i32 {
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if SPAN == 0 or SPAN > LIMIT or server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
-    serve(limit, mut door, clock, ref folder) catch { return 3 }
+    serve(limit, scoped_keys, mut door, clock, ref folder) catch { return 3 }
     return 0
+}
+
+pub fn launch(comptime limit: usize, system: host.Host) -> i32 {
+    return start(limit, 0, move system)
+}
+
+pub fn launch_scoped(system: host.Host) -> i32 {
+    return start(0, 4, move system)
 }
 
 fn main(system: host.Host) -> i32 {

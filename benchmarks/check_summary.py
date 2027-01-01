@@ -23,6 +23,7 @@ CHECKS = {
     "admission": "Hybrid admission, Busy retries and slot reuse",
     "tenants": "Tenant selection, checkpoint routing and snapshot pinning",
     "journal": "Journal recovery, corruption, interruption and sparse delta retries",
+    "mixed": "Scoped writes, pgwire history and retry across three eight-row cutovers",
     "updates": "CVM1 control writes, current values and history export",
     "paced": "Paced and blocked history export, sliced loads and retries",
     "hybrid_tcp": "Hybrid loopback wide writes and replay",

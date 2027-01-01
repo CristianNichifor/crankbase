@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// A trusted fixture identity with write access to keys 0 through 3.
+// This loopback endpoint never serves live snapshots.
+import "core:host"
+import online.{launch_scoped}
+
+fn main(system: host.Host) -> i32 {
+    return launch_scoped(move system)
+}
