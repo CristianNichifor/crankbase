@@ -326,3 +326,57 @@ when needed and include sync time in its budget. The final file sync
 covers the last interval even when the file ends exactly on a boundary.
 A complete 750 MiB payload therefore has 187 or 93 intermediate syncs.
 Neither mode changes checkpoint bytes or removes publication barriers.
+
+## Sparse update trial
+
+[delta_trial.crk](../engine/hybrid/delta_trial.crk) is a standalone
+single-writer experiment. Run in a dedicated directory. It uses
+`DELTA.WAL` and does not change the CBJ2 store or live server. Linux CI
+builds the native executable with a 1 MiB tracked heap limit. This limit
+does not measure process RSS. Each invocation replays the complete history,
+bounded at 65,536 records, with a row cache for 64 keys of 1,500 u64
+columns each. Missing values start at zero.
+
+Send one request and EOF. All integers use little-endian byte order.
+
+| Bytes | Meaning |
+| --- | --- |
+| 0–3 | `CDU1` |
+| 4–5 | u16 key, 0 through 63 |
+| 6–7 | u16 pair count, 1 through 1,498 |
+| 8–15 | u64 expected current version of this key, initially zero |
+| 16 onward | Strictly increasing pairs of u32 column ID and u64 replacement value, IDs 2 through 1,499 |
+
+A successful update increments the key version and returns its assigned
+global sequence and the journal high sequence as two u64 values. The
+first sequence is 1. An exact retry of the latest patch for that key
+returns its original assignment even after other keys advance or the
+journal fills. An older version, version gap or different pair list for
+the same version fails. Empty stdin exports the latest full
+`CBU1` records in ascending key order. Columns 0 and 1 hold the key
+and version. Require a zero process exit status before accepting output.
+
+A record stores `CBD1`, a u32 CRC32C over the following 24 bytes, a u64
+sequence, the original request and a seed-zero XXH64 of all preceding
+record bytes. Replay checks the header before using the pair count, then
+validates each complete record before applying its changes. The encoded
+size is 40 fixed bytes plus 12 bytes per changed column.
+One replacement uses 52 bytes. Replacing all 1,498 data columns uses
+18,016 bytes, more than the 12,020-byte CBU1 frame. These are encoded
+lengths, with no inference about device I/O, throughput or latency.
+
+The process holds `DELTA.WRITER` through replay, acknowledgement or
+export. It syncs the journal and directory before reporting a sequence,
+including on retries. After a crash confirm the process has exited before
+removing a stale marker. Retry an uncertain operation with the original
+bytes. Export fails on a short final record. The writer only appends the
+missing suffix if the entire surviving partial record matches the next
+encoded prefix. A short common prefix cannot establish the caller's
+original intent. A conflicting tail or corrupt complete record stops
+recovery without truncation. No independent watermark protects against
+loss of a complete suffix.
+
+The [Linux oracle](../benchmarks/test_delta.py) reconstructs rows and
+journal bytes independently, checks every cut of a two-pair frame and
+injects 10 write and sync faults. These process-level checks are separate
+from the fixed fault sweeps and cannot demonstrate power-loss behavior.

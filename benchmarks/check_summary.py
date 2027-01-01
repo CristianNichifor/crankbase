@@ -22,7 +22,7 @@ CHECKS = {
     "journal_server": "Hybrid CBJ2 TCP durability and restart",
     "admission": "Hybrid admission, Busy retries and slot reuse",
     "tenants": "Tenant selection, checkpoint routing and snapshot pinning",
-    "journal": "Experimental journal recovery, corruption and interruption",
+    "journal": "Journal recovery, corruption, interruption and sparse delta retries",
     "updates": "CVM1 control writes, current values and history export",
     "paced": "Paced and blocked history export, sliced loads and retries",
     "hybrid_tcp": "Hybrid loopback wide writes and replay",
