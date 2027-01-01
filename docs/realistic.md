@@ -84,3 +84,29 @@ ready marker, the 2,000-query batch including pipe I/O, and process exit.
 The FIFO starts empty. All requested keys exist by construction. A FIFO
 miss can still resolve through the index. Compare batch times separately
 from hit counts and avoid inferring individual request percentiles.
+
+## Compact metadata experiment
+
+Receipt schema 3 adds a third stream and replays both prior schemas.
+The native compact stream emits one byte per block for all valid, all
+NULL or mixed values. Only mixed blocks carry a bitmap. All-NULL blocks
+have no further bytes. For sparse strings, one byte per present value
+stores its length. This fits the generator's 128-byte maximum. Locating
+a value requires summing earlier lengths within the 256-row block.
+This sequential format trades direct offset lookup for smaller metadata.
+
+| Compact component | Bytes |
+| --- | ---: |
+| Mode tags | 6,000 |
+| Mixed bitmaps | 76,800 |
+| Non-NULL lengths | 122,558 |
+| Numeric size fields | 28,800 |
+| Total metadata | 234,158 |
+| Encoded values | 6,263,804 |
+| Total stream | 6,497,962 |
+
+The three output programs run in all six orders. Each additional RSS
+sample uses GNU time with a separately verified native process. The
+reported memory includes native output generation. It excludes Python
+verification and the independent offline index workload. Elapsed time
+includes process I/O. It cannot establish compressed scan speed.

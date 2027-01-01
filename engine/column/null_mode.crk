@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module null_mode
+
+pub error ModeError {
+    BadRows,
+    BadShape,
+    BadPadding,
+    BadMode,
+    NonCanonical,
+}
+
+fn null_bytes(rows: usize) -> usize { return (rows + 7) / 8 }
+
+fn padding_ok(bitmap: []u8, rows: usize) -> bool {
+    let remainder = rows % 8
+    if remainder == 0 { return true }
+    let allowed = ((1 as u8) << (remainder as u8)) - 1
+    return (bitmap[bitmap.len - 1] & ~allowed) == 0
+}
+
+fn all_null(bitmap: []u8, rows: usize) -> bool {
+    let full = rows / 8
+    for i in 0..full { if bitmap[i] != 255 { return false } }
+    let remainder = rows % 8
+    if remainder == 0 { return true }
+    let expected = ((1 as u8) << (remainder as u8)) - 1
+    return bitmap[full] == expected
+}
+
+pub fn encode_mode(bitmap: []u8, rows: usize, output: mut []u8) -> ModeError!usize {
+    if rows == 0 or rows > 256 { fail ModeError.BadRows }
+    if bitmap.len != null_bytes(rows) { fail ModeError.BadShape }
+    if !padding_ok(bitmap, rows) { fail ModeError.BadPadding }
+    mut any_null = false
+    for byte in bitmap { if byte != 0 { any_null = true } }
+    mut mode: u8 = 0
+    mut size: usize = 1
+    if any_null {
+        if all_null(bitmap, rows) {
+            mode = 1
+        } else {
+            mode = 2
+            size += bitmap.len
+        }
+    }
+    if output.len < size { fail ModeError.BadShape }
+    output[0] = mode
+    if mode == 2 {
+        for i in 0..bitmap.len { output[i + 1] = bitmap[i] }
+    }
+    return size
+}
+
+// Decode is atomic with respect to the output: all framing and canonical
+// checks complete before any bit is published into caller storage.
+pub fn decode_mode(encoded: []u8, rows: usize, output: mut []u8) -> ModeError!void {
+    if rows == 0 or rows > 256 { fail ModeError.BadRows }
+    let bytes = null_bytes(rows)
+    if output.len != bytes or encoded.len == 0 { fail ModeError.BadShape }
+    let mode = encoded[0]
+    if mode == 0 {
+        if encoded.len != 1 { fail ModeError.NonCanonical }
+        for i in 0..bytes { output[i] = 0 }
+        return
+    }
+    if mode == 1 {
+        if encoded.len != 1 { fail ModeError.NonCanonical }
+        let full = rows / 8
+        for i in 0..full { output[i] = 255 }
+        let remainder = rows % 8
+        if remainder != 0 { output[full] = ((1 as u8) << (remainder as u8)) - 1 }
+        return
+    }
+    if mode != 2 { fail ModeError.BadMode }
+    if encoded.len != 1 + bytes { fail ModeError.BadShape }
+    let bitmap = encoded[1..]
+    if !padding_ok(bitmap, rows) { fail ModeError.BadPadding }
+    mut any_null = false
+    for byte in bitmap { if byte != 0 { any_null = true } }
+    if !any_null or all_null(bitmap, rows) { fail ModeError.NonCanonical }
+    for i in 0..bytes { output[i] = bitmap[i] }
+}
+
+fn encode_rejected(bitmap: []u8, rows: usize, output: mut []u8, expected: ModeError) -> bool {
+    encode_mode(bitmap, rows, mut output) catch |why| { return why == expected }
+    return false
+}
+
+fn decode_rejected(encoded: []u8, rows: usize, output: mut []u8, expected: ModeError) -> bool {
+    decode_mode(encoded, rows, mut output) catch |why| { return why == expected }
+    return false
+}
+
+test "no-null, all-null and mixed modes round trip canonically" {
+    let none = [2]u8 { 0, 0 }
+    mut wire = [33]u8 { repeat 77 }
+    let zero_size = try encode_mode(none, 9, mut wire)
+    assert(zero_size == 1 and wire[0] == 0)
+    mut decoded = [2]u8 { 9, 9 }
+    try decode_mode(wire[0..zero_size], 9, mut decoded)
+    assert(decoded[0] == 0 and decoded[1] == 0)
+
+    let all = [2]u8 { 255, 1 }
+    let all_size = try encode_mode(all, 9, mut wire)
+    assert(all_size == 1 and wire[0] == 1)
+    try decode_mode(wire[0..all_size], 9, mut decoded)
+    assert(decoded[0] == 255 and decoded[1] == 1)
+
+    let mixed = [2]u8 { 1, 0 }
+    let mixed_size = try encode_mode(mixed, 9, mut wire)
+    assert(mixed_size == 3 and wire[0] == 2 and wire[1] == 1 and wire[2] == 0)
+    try decode_mode(wire[0..mixed_size], 9, mut decoded)
+    assert(decoded[0] == 1 and decoded[1] == 0)
+}
+
+test "reject malformed shapes, padding, mode and noncanonical mixed forms atomically" {
+    mut wire = [33]u8 { repeat 0 }
+    assert(encode_rejected([2]u8 { 0, 0 }, 0, mut wire, ModeError.BadRows))
+    assert(encode_rejected([2]u8 { 0, 0 }, 9, mut wire[0..0], ModeError.BadShape))
+    assert(encode_rejected([2]u8 { 0, 0x80 }, 9, mut wire, ModeError.BadPadding))
+    mut output = [2]u8 { 17, 18 }
+    assert(decode_rejected([1]u8 { 3 }, 9, mut output, ModeError.BadMode))
+    assert(output[0] == 17 and output[1] == 18)
+    assert(decode_rejected([2]u8 { 0, 0 }, 9, mut output, ModeError.NonCanonical))
+    assert(decode_rejected([3]u8 { 1, 0, 0 }, 9, mut output, ModeError.NonCanonical))
+    assert(decode_rejected([3]u8 { 2, 0, 0x80 }, 9, mut output, ModeError.BadPadding))
+    assert(decode_rejected([2]u8 { 2, 1 }, 9, mut output, ModeError.BadShape))
+    assert(output[0] == 17 and output[1] == 18)
+}

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Mode byte distinguishes all-valid, all-NULL, and mixed-null blocks.
+import "core:host"
+import catalog_values.{MAX_VALUE_BYTES}
+import realistic.{write_compact_profile}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut data = buffer.fill(mut heap, MAX_VALUE_BYTES, 0 as u8) catch { return 1 }
+    write_compact_profile(ref system.stdout, mut data) catch { return 1 }
+    return 0
+}

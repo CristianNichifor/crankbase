@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:95b83d5107152409ebc3ecbe3e3a15b7fecb3797d851fdc1da8beed25afa1beb"
+tree = "sha256:32b13ab292296db46812af37db3035daf9168bb68e14a77a64f03436dd5fdd6b"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["catalog.crk", "sha256:4f5a2cfa5ee08c40261d0c3048f60c312ff630baf295f4982a7484a3012e9586"],
@@ -25,6 +25,7 @@ files = [
   ["loader.crk", "sha256:414e39ae169e4f047e9ba90f377d91c61f9751cf38f5a7130fb0a4afbff22871"],
   ["main.crk", "sha256:33bbf8b4165ead58eb03021d6951885613fa1d1e84df5bae36b79ce434a49924"],
   ["masked.crk", "sha256:aa376c5c032d58c19a03c7eba039b7f0e36c1f237079981f17c7622dddf26aa2"],
+  ["null_mode.crk", "sha256:09ea36da835418ef6549a2b795ad1a63cb7bf408c5afc509df75606e118dc3ac"],
   ["pack.crk", "sha256:bef387116603399a7046dc3836bf821335139fe79985b5da95942491b8502312"],
   ["packed_words.crk", "sha256:f6e846fcec94fa881cfa3567575652e7799a9c620d5cbd6c1210e823bd9fe400"],
   ["pax.crk", "sha256:598f3e6c4e4e8a91b8bdbdbf17092397196aa9142ca65506ccee8cbab384bb9f"],
@@ -39,7 +40,8 @@ files = [
   ["query.crk", "sha256:f274e49f5edde6916c969e2fe75b33c7d90001060ede40882a91f7d641a8b0e0"],
   ["query_context.crk", "sha256:8fae72f40e8101cec0a177f0450f5b15ee8437b7b03961ce6b1341e30d0b8ab1"],
   ["reader.crk", "sha256:9844918b39294ad05b618e4f5c17f22b635631bd817abb19e371c611d733d50b"],
-  ["realistic.crk", "sha256:6b7ad35a9bbaebe3eccd3222b032228e4790b7ccac4e3b53060fd7a89cdd5c14"],
+  ["realistic.crk", "sha256:74b100d0e9c59fcf1d2db62045c08dd8c02c825ba5c5571c257ad6e48018621d"],
+  ["realistic_compact.crk", "sha256:99ab56ad25510569e81b0d6ae7f1185d4a8ea32e7907c5445f20f5e71e63d8c1"],
   ["realistic_packed.crk", "sha256:c3c6fd5428289378df83856bf939a2abb061a02756f1e7e8213f07c98bee27bd"],
   ["report.crk", "sha256:35ba399d8ac4619efff24fe3f9c9f36a44b516d14a8891f6bc4aabe9d66eff4c"],
   ["rle.crk", "sha256:3c1980a5ada7a2c5fc6cf0a490b83aa19327b0e584af4bef8e01d8574d3704a6"],

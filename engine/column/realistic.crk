@@ -9,6 +9,7 @@ import catalog.{Column, ColumnType}
 import catalog_values.{MAX_VALUE_BYTES, validate}
 import compact_offsets.{decode, encode}
 import density.{cb_density_encode, cb_density_decode}
+import null_mode.{decode_mode, encode_mode}
 import pax.{COLUMNS, PAGE_ROWS}
 
 const PAGES: usize = 4
@@ -68,7 +69,7 @@ fn numeric_value(rng: mut random.Random, column: usize, row: usize) -> u64 {
     return f64_to_bits(value)
 }
 
-fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize, packed: bool) -> ProfileError!void {
+fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize, packed: bool, compact: bool) -> ProfileError!void {
     mut values = [PAGE_ROWS]u64 { repeat 0 }
     let base_row = page * PAGE_ROWS
     for row in 0..PAGE_ROWS { values[row] = numeric_value(mut rng, column, base_row + row) }
@@ -90,18 +91,32 @@ fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, c
     let _size_written = try binary.write_u64(mut size, 0, (words * 8) as u64, binary.Endian.Little)
     let no_offsets = [0]u64 { }
     validate(field(column, ColumnType.U64, false), PAGE_ROWS, nulls, no_offsets, raw) catch fail ProfileError.InvalidProfile
-    try io.write_stream(ref output, nulls)
-    if packed {
-        try io.write_stream(ref output, size)
-        mut encoded_bytes = [(PAGE_ROWS + 2) * 8]u8 { repeat 0 }
-        for i in 0..words {
-            let _written = try binary.write_u64(mut encoded_bytes, i * 8, encoded[i], binary.Endian.Little)
-        }
-        try io.write_stream(ref output, encoded_bytes[0..words * 8])
+    if compact {
+        mut mode_wire = [1 + NULL_BYTES]u8 { repeat 0 }
+        let mode_size = encode_mode(nulls, PAGE_ROWS, mut mode_wire) catch fail ProfileError.InvalidProfile
+        mut checked_nulls = [NULL_BYTES]u8 { repeat 0 }
+        decode_mode(mode_wire[0..mode_size], PAGE_ROWS, mut checked_nulls) catch fail ProfileError.InvalidProfile
+        if checked_nulls != nulls { fail ProfileError.InvalidProfile }
+        try io.write_stream(ref output, mode_wire[0..1])
+        if mode_wire[0] == 2 { try io.write_stream(ref output, checked_nulls) }
+        try write_density(output, encoded, words, size)
+    } else if packed {
+        try io.write_stream(ref output, nulls)
+        try write_density(output, encoded, words, size)
     } else {
+        try io.write_stream(ref output, nulls)
         try io.write_stream(ref output, raw)
         try io.write_stream(ref output, size)
     }
+}
+
+fn write_density(output: ref host.Stream, encoded: []u64, words: usize, size: []u8) -> ProfileError!void {
+    try io.write_stream(ref output, size)
+    mut encoded_bytes = [(PAGE_ROWS + 2) * 8]u8 { repeat 0 }
+    for i in 0..words {
+        let _written = try binary.write_u64(mut encoded_bytes, i * 8, encoded[i], binary.Endian.Little)
+    }
+    try io.write_stream(ref output, encoded_bytes[0..words * 8])
 }
 
 fn append_category(data: mut []u8, used: mut usize, category: usize) -> ProfileError!void {
@@ -114,7 +129,7 @@ fn append_category(data: mut []u8, used: mut usize, category: usize) -> ProfileE
     used += 5
 }
 
-fn write_sparse(output: ref host.Stream, rng: mut random.Random, column: usize, data: mut []u8) -> ProfileError!void {
+fn write_sparse(output: ref host.Stream, rng: mut random.Random, column: usize, data: mut []u8, compact: bool) -> ProfileError!void {
     if data.len < MAX_VALUE_BYTES { fail ProfileError.InvalidProfile }
     mut nulls = [NULL_BYTES]u8 { repeat 0 }
     mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
@@ -140,38 +155,79 @@ fn write_sparse(output: ref host.Stream, rng: mut random.Random, column: usize, 
         offsets[row + 1] = used as u64
     }
     mut raw_offsets = [OFFSET_BYTES]u8 { repeat 0 }
-    let encoded = encode(offsets, mut raw_offsets) catch fail ProfileError.InvalidProfile
-    mut decoded = [PAGE_ROWS + 1]u64 { repeat 0 }
-    decode(raw_offsets[0..encoded], mut decoded) catch fail ProfileError.InvalidProfile
+    let encoded_offsets = encode(offsets, mut raw_offsets) catch fail ProfileError.InvalidProfile
+    mut decoded_offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+    decode(raw_offsets[0..encoded_offsets], mut decoded_offsets) catch fail ProfileError.InvalidProfile
     for i in 0..PAGE_ROWS + 1 {
-        if decoded[i] != offsets[i] { fail ProfileError.InvalidProfile }
+        if decoded_offsets[i] != offsets[i] { fail ProfileError.InvalidProfile }
     }
     let descriptor = field(column, ColumnType.Utf8, true)
-    validate(descriptor, PAGE_ROWS, nulls, decoded, data[0..used]) catch fail ProfileError.InvalidProfile
-    try io.write_stream(ref output, nulls)
-    try io.write_stream(ref output, raw_offsets)
-    try io.write_stream(ref output, data[0..used])
+    if compact {
+        mut mode_wire = [1 + NULL_BYTES]u8 { repeat 0 }
+        let mode_size = encode_mode(nulls, PAGE_ROWS, mut mode_wire) catch fail ProfileError.InvalidProfile
+        mut checked_nulls = [NULL_BYTES]u8 { repeat 0 }
+        decode_mode(mode_wire[0..mode_size], PAGE_ROWS, mut checked_nulls) catch fail ProfileError.InvalidProfile
+        if checked_nulls != nulls { fail ProfileError.InvalidProfile }
+        mut lengths = [PAGE_ROWS]u8 { repeat 0 }
+        mut length_count: usize = 0
+        for row in 0..PAGE_ROWS {
+            if null_at(checked_nulls, row) { continue }
+            let length = decoded_offsets[row + 1] - decoded_offsets[row]
+            if length > 255 { fail ProfileError.InvalidProfile }
+            lengths[length_count] = length as u8
+            length_count += 1
+        }
+        mut roundtrip_offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+        mut length_at: usize = 0
+        for row in 0..PAGE_ROWS {
+            mut length: u64 = 0
+            if !null_at(checked_nulls, row) {
+                length = lengths[length_at] as u64
+                length_at += 1
+            }
+            roundtrip_offsets[row + 1] = roundtrip_offsets[row] + length
+        }
+        if length_at != length_count or roundtrip_offsets[PAGE_ROWS] != used as u64 { fail ProfileError.InvalidProfile }
+        validate(descriptor, PAGE_ROWS, checked_nulls, roundtrip_offsets, data[0..used]) catch fail ProfileError.InvalidProfile
+        try io.write_stream(ref output, mode_wire[0..1])
+        if mode_wire[0] == 2 { try io.write_stream(ref output, checked_nulls) }
+        try io.write_stream(ref output, lengths[0..length_count])
+        try io.write_stream(ref output, data[0..used])
+    } else {
+        validate(descriptor, PAGE_ROWS, nulls, decoded_offsets, data[0..used]) catch fail ProfileError.InvalidProfile
+        try io.write_stream(ref output, nulls)
+        try io.write_stream(ref output, raw_offsets)
+        try io.write_stream(ref output, data[0..used])
+    }
 }
 
-fn write_profile_mode(output: ref host.Stream, data: mut []u8, packed: bool) -> ProfileError!void {
+fn null_at(nulls: []u8, row: usize) -> bool {
+    return (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0
+}
+
+fn write_profile_mode(output: ref host.Stream, data: mut []u8, packed: bool, compact: bool) -> ProfileError!void {
     mut rng = random.from_seed(SEED)
     for page in 0..PAGES {
         for column in 0..COLUMNS {
             if column < 900 {
-                try write_numeric(ref output, mut rng, page, column, packed)
+                try write_numeric(ref output, mut rng, page, column, packed, compact)
             } else {
-                try write_sparse(ref output, mut rng, column, mut data)
+                try write_sparse(ref output, mut rng, column, mut data, compact)
             }
         }
     }
 }
 
 pub fn write_profile(output: ref host.Stream, data: mut []u8) -> ProfileError!void {
-    return try write_profile_mode(ref output, mut data, false)
+    return try write_profile_mode(ref output, mut data, false, false)
 }
 
 pub fn write_packed_profile(output: ref host.Stream, data: mut []u8) -> ProfileError!void {
-    return try write_profile_mode(ref output, mut data, true)
+    return try write_profile_mode(ref output, mut data, true, false)
+}
+
+pub fn write_compact_profile(output: ref host.Stream, data: mut []u8) -> ProfileError!void {
+    return try write_profile_mode(ref output, mut data, true, true)
 }
 
 fn main(system: host.Host) -> i32 {
