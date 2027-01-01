@@ -295,6 +295,14 @@ jobs:
               ../crank-lang/crank test "$file" --backend all --steps 50000000
             fi
           done
+          # Check the generated benchmark servers against the actual transport.
+          PYTHONPATH=benchmarks python3 - <<'PYTHON'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import caps
+          with TemporaryDirectory() as work:
+              caps.build(Path("../crank-lang"), Path(work), check_only=True)
+          PYTHON
           out="$RUNNER_TEMP/hybrid"
           for entry in main reader seal; do
             ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"

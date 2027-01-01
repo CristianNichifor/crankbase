@@ -112,10 +112,7 @@ class RowServer(unittest.TestCase):
         # directory, and wait() established that its writer has exited.
         marker = self.store / "ROW.WRITER"
         self.assertTrue(marker.exists())
-        with self.assertRaisesRegex(RuntimeError, "server exited with [1-9]"):
-            with serve(compiler, server, self.root) as (peer, _):
-                peer.sendall(insert(*rows[1]))
-                self.assertEqual(peer.recv(1), b"")
+        self.expect_refusal()
         self.verify(rows[:1])
         marker.unlink()
         # A torn, unpublished suffix cannot make the next insert a retry.
@@ -144,6 +141,13 @@ class RowServer(unittest.TestCase):
             self.assertEqual(receive(peer), (1, 128))
             self.verify(rows)
 
+    def expect_refusal(self):
+        # The listener may close before the kernel exposes the exit status.
+        # Wait for the startup refusal before the fixture sends SIGTERM.
+        with self.assertRaisesRegex(RuntimeError, "server exited with 3$"):
+            with serve(compiler, server, self.root, on_start=lambda child: child.wait(timeout=10)):
+                pass
+
     def test_reject_incompatible_row_histories_before_serving(self):
         first = frame(1, 1, [(3, 4, False)])
         for records in ([frame(7, 1, [(3, 4, False)])],
@@ -154,10 +158,8 @@ class RowServer(unittest.TestCase):
             head = manifest(wal, len(records))
             self.wal.write_bytes(wal)
             self.head.write_bytes(head)
-            with self.subTest(wal=wal), self.assertRaisesRegex(RuntimeError, "server exited with [1-9]"):
-                with serve(compiler, server, self.root) as (peer, _):
-                    peer.sendall(insert(1, 2))
-                    self.assertEqual(peer.recv(1), b"")
+            with self.subTest(wal=wal):
+                self.expect_refusal()
             self.assertEqual(self.wal.read_bytes(), wal)
             self.assertEqual(self.head.read_bytes(), head)
 
