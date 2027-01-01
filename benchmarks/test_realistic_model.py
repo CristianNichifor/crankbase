@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from density import candidates
 from realistic_model import (COLUMNS, NUMERIC_COLUMNS, PAGES, ROWS_PER_PAGE, SEED,
-                             Xoshiro256StarStar, blocks, summary)
+                             Xoshiro256StarStar, _null_mode, blocks, summary)
 
 
 class RealisticModel(unittest.TestCase):
@@ -81,6 +81,36 @@ class RealisticModel(unittest.TestCase):
         for column in (NUMERIC_COLUMNS, COLUMNS - 1):
             self.assertEqual(packed_blocks[column], raw_blocks[column])
 
+    def test_mode_aware_compact_blocks(self):
+        self.assertEqual(_null_mode(b"\x00", 8), (b"\x00", 0))
+        self.assertEqual(_null_mode(b"\xff", 8), (b"\x01", 0))
+        self.assertEqual(_null_mode(b"\x01", 8), (b"\x02\x01", 1))
+
+        raw_blocks = list(blocks())
+        packed_blocks = list(blocks(packed=True))
+        compact_blocks = list(blocks(compact=True))
+        self.assertEqual(len(compact_blocks), PAGES * COLUMNS)
+        for column in (0, 100, 101, 899):
+            raw = raw_blocks[column]
+            compact = compact_blocks[column]
+            values = list(struct.unpack_from("<256Q", raw, 32))
+            words = min(candidates(values), key=lambda candidate: len(candidate[1]))[1]
+            size = len(words) * 8
+            self.assertEqual(compact[0], 0)
+            self.assertEqual(struct.unpack_from("<Q", compact, 1)[0], size)
+            self.assertEqual(compact[9:], struct.pack(f"<{len(words)}Q", *words))
+            self.assertEqual(len(compact), len(packed_blocks[column]) - 31)
+
+        for column in (NUMERIC_COLUMNS, COLUMNS - 1):
+            raw = raw_blocks[column]
+            compact = compact_blocks[column]
+            nulls = raw[:32]
+            offsets = struct.unpack_from("<257H", raw, 32)
+            data = raw[32 + 257 * 2:]
+            lengths = bytes(offsets[row + 1] - offsets[row] for row in range(256)
+                            if not (nulls[row // 8] >> (row % 8)) & 1)
+            self.assertEqual(compact, b"\x02" + nulls + lengths + data)
+
     def test_summary_exact_counts_accounting_and_digest(self):
         result = summary()
         self.assertEqual(result, {
@@ -114,6 +144,12 @@ class RealisticModel(unittest.TestCase):
             "sha256": "08f8e7dd6ea900e54308cc3afc473b9aaf6f1757f6bd62c1f14a588b3929875e",
             "packed_sha256": "d5ed896476967fde596ed4951b654d184583a909ac875b64ddd8d2bc7c3cbe86",
             "previous_sha256": "8b67e18302bf33253c58d37b28dd118cf8da99eb1c6cd816087910c691c8ff46",
+            "compact_bytes": 6497962,
+            "compact_sha256": "81a8780411e10e00f13758adfa5295072c931badd43453b9324ce20442874865",
+            "compact_metadata_bytes": 234158,
+            "compact_bitmap_bytes": 76800,
+            "compact_mode_bytes": 6000,
+            "compact_length_bytes": 122558,
         })
         self.assertEqual(result["wire_bytes"], result["metadata_bytes"] + result["numeric_raw_bytes"]
                          + result["sparse_value_bytes"])
@@ -123,6 +159,11 @@ class RealisticModel(unittest.TestCase):
         self.assertEqual(result["previous_wire_bytes"], result["metadata_bytes"]
                          + result["previous_offset_bytes"] - result["offset_bytes"]
                          + result["numeric_raw_bytes"] + result["sparse_value_bytes"])
+        self.assertEqual(result["compact_metadata_bytes"], result["compact_mode_bytes"]
+                         + result["compact_bitmap_bytes"] + result["compact_length_bytes"]
+                         + result["size_word_bytes"])
+        self.assertEqual(result["compact_bytes"], result["compact_metadata_bytes"]
+                         + result["density_bytes"] + result["sparse_value_bytes"])
         self.assertEqual(result["counts"]["null"] + result["counts"]["categorical"]
                          + result["counts"]["variable"], 4 * 600 * ROWS_PER_PAGE)
 

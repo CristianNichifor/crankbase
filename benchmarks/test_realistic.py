@@ -13,12 +13,14 @@ class Receipt(unittest.TestCase):
     def setUp(self):
         mixed = realistic.model.summary()
         access = realistic.skew.expected()
-        self.record = dict(profile="realistic", schema=2, engine="a" * 40, compiler="b" * 40,
+        self.record = dict(profile="realistic", schema=3, engine="a" * 40, compiler="b" * 40,
                            run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
                            dirty={"engine": False, "compiler": False},
-                           heap_limit_bytes=1048576, binaries={"realistic_packed": "e" * 64, "realistic": "c" * 64, "key_index": "d" * 64},
+                           heap_limit_bytes=1048576, binaries={"realistic_compact": "f" * 64, "realistic_packed": "e" * 64, "realistic": "c" * 64, "key_index": "d" * 64},
                            mixed=copy.deepcopy(mixed), access=copy.deepcopy(access),
-                           packed_roundtrip_output_ns=[10] * 4, generation_roundtrip_output_ns=[10] * 4,
+                           compact_roundtrip_output_ns=[10] * 6,
+                           stream_peak_rss_kib=dict(realistic=123, realistic_packed=234, realistic_compact=345),
+                           packed_roundtrip_output_ns=[10] * 6, generation_roundtrip_output_ns=[10] * 6,
                            trials=[dict(name=name, trial=i, build_ns=5, lookup_ns=10, open_ns=3, warm_lookup_ns=6, exit_ns=1)
                                    for i in range(4) for name in
                                    (("uniform", "skewed") if i % 2 else ("skewed", "uniform"))])
@@ -29,6 +31,9 @@ class Receipt(unittest.TestCase):
         self.assertIn("Packed stream including metadata", text)
         self.assertIn("skewed", text)
         for obj, key, wrong in [
+                (self.record["mixed"], "compact_bytes", 1),
+                (self.record["stream_peak_rss_kib"], "realistic", 0),
+                (self.record, "compact_roundtrip_output_ns", [False] * 4),
                 (self.record["mixed"], "packed_sha256", "0" * 64),
                 (self.record["trials"][0], "warm_lookup_ns", 8),
                 (self.record, "packed_roundtrip_output_ns", [0] * 4),
@@ -44,6 +49,12 @@ class Receipt(unittest.TestCase):
 
     def test_original_stream_replay(self):
         record = self.record
+        record["schema"] = 2
+        for k in ("packed_roundtrip_output_ns", "generation_roundtrip_output_ns"):
+            record[k] = record[k][:4]
+        del record["binaries"]["realistic_compact"], record["compact_roundtrip_output_ns"], record["stream_peak_rss_kib"]
+        record["mixed"] = {k: v for k, v in record["mixed"].items() if not k.startswith("compact_")}
+        self.assertIn("7,718,204", realistic.render(record, "a" * 40, "b" * 40))
         record["schema"] = 1
         record["mixed"] = realistic.baseline(record["mixed"])
         del record["binaries"]["realistic_packed"], record["packed_roundtrip_output_ns"]
