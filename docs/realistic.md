@@ -110,3 +110,32 @@ sample uses GNU time with a separately verified native process. The
 reported memory includes native output generation. It excludes Python
 verification and the independent offline index workload. Elapsed time
 includes process I/O. It cannot establish compressed scan speed.
+
+## Partial dictionaries for sparse strings
+
+Select `sparse` in the Benchmarks workflow to run a separate byte
+experiment on the same 1,024 rows and 1,500 columns. The native driver
+builds with a 1 MiB heap limit. Numeric blocks keep their compact
+encoding. Each sparse block can replace repeated strings with references
+while keeping other strings literal. The dictionary is local to at most
+256 values and holds at most 32 entries. A block keeps the compact format
+unless the references save bytes after charging the dictionary and tags.
+The existing realistic streams remain available as controls.
+
+The [native driver](../engine/column/realistic_sparse.crk) decodes blocks
+before emitting them. The [independent model](../benchmarks/realistic_sparse.py)
+regenerates the entire stream and checks exact bytes at collection.
+Replay verifies the receipt against that model, including payload,
+metadata, fallback counts and stream digests. For a downloaded receipt,
+use the revisions shown in its run summary.
+
+```sh
+python3 benchmarks/realistic_sparse.py --receipt sparse.json \
+  --engine "$ENGINE_REV" --compiler "$COMPILER_REV"
+```
+
+The ratio divides logical value bytes by all stream bytes. Unique
+variable strings still use literals, and numeric compression cannot
+reduce that portion. This experiment measures neither persisted segment
+size nor query latency. The heap cap excludes process overhead and the
+Python verifier. No external compression library is required.

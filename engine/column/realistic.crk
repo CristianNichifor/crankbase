@@ -12,9 +12,10 @@ import density.{cb_density_encode, cb_density_decode}
 import null_mode.{decode_mode, encode_mode}
 import pax.{COLUMNS, PAGE_ROWS}
 
-const PAGES: usize = 4
-const SEED: u64 = 0x4352414e4b424153
-const NULL_BYTES: usize = PAGE_ROWS / 8
+pub const PAGES: usize = 4
+pub const NUMERIC_COLUMNS: usize = 900
+pub const SEED: u64 = 0x4352414e4b424153
+pub const NULL_BYTES: usize = PAGE_ROWS / 8
 const RAW_BYTES: usize = PAGE_ROWS * 8
 const OFFSET_BYTES: usize = (PAGE_ROWS + 1) * 2
 const ZIPF_TOTAL: usize = 2283
@@ -25,7 +26,7 @@ pub error ProfileError {
     InvalidProfile,
 }
 
-fn field(id: usize, kind: ColumnType, nullable: bool) -> Column {
+pub fn field(id: usize, kind: ColumnType, nullable: bool) -> Column {
     return Column {
         id: id as u64 + 1, kind, nullable,
         name: [64]u8 { repeat 0 }, name_len: 0,
@@ -69,7 +70,7 @@ fn numeric_value(rng: mut random.Random, column: usize, row: usize) -> u64 {
     return f64_to_bits(value)
 }
 
-fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize, packed: bool, compact: bool) -> ProfileError!void {
+pub fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize, packed: bool, compact: bool) -> ProfileError!void {
     mut values = [PAGE_ROWS]u64 { repeat 0 }
     let base_row = page * PAGE_ROWS
     for row in 0..PAGE_ROWS { values[row] = numeric_value(mut rng, column, base_row + row) }
@@ -129,10 +130,13 @@ fn append_category(data: mut []u8, used: mut usize, category: usize) -> ProfileE
     used += 5
 }
 
-fn write_sparse(output: ref host.Stream, rng: mut random.Random, column: usize, data: mut []u8, compact: bool) -> ProfileError!void {
-    if data.len < MAX_VALUE_BYTES { fail ProfileError.InvalidProfile }
-    mut nulls = [NULL_BYTES]u8 { repeat 0 }
-    mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+// Keep the row draws and their order identical for every stream variant.
+pub fn sparse_values(rng: mut random.Random, data: mut []u8, nulls: mut []u8, offsets: mut []u64) -> ProfileError!usize {
+    if data.len < MAX_VALUE_BYTES or nulls.len != NULL_BYTES or offsets.len != PAGE_ROWS + 1 {
+        fail ProfileError.InvalidProfile
+    }
+    for i in 0..NULL_BYTES { nulls[i] = 0 }
+    offsets[0] = 0
     mut used: usize = 0
     let alphabet: []u8 = "abcdefghijklmnopqrstuvwxyz0123456789"
     for row in 0..PAGE_ROWS {
@@ -154,6 +158,13 @@ fn write_sparse(output: ref host.Stream, rng: mut random.Random, column: usize, 
         }
         offsets[row + 1] = used as u64
     }
+    return used
+}
+
+fn write_sparse(output: ref host.Stream, rng: mut random.Random, column: usize, data: mut []u8, compact: bool) -> ProfileError!void {
+    mut nulls = [NULL_BYTES]u8 { repeat 0 }
+    mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+    let used = try sparse_values(mut rng, mut data, mut nulls, mut offsets)
     mut raw_offsets = [OFFSET_BYTES]u8 { repeat 0 }
     let encoded_offsets = encode(offsets, mut raw_offsets) catch fail ProfileError.InvalidProfile
     mut decoded_offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
@@ -209,7 +220,7 @@ fn write_profile_mode(output: ref host.Stream, data: mut []u8, packed: bool, com
     mut rng = random.from_seed(SEED)
     for page in 0..PAGES {
         for column in 0..COLUMNS {
-            if column < 900 {
+            if column < NUMERIC_COLUMNS {
                 try write_numeric(ref output, mut rng, page, column, packed, compact)
             } else {
                 try write_sparse(ref output, mut rng, column, mut data, compact)
