@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Native oracle adapter for the bounded monotone u64 delta codec.
+import "core:binary"
+import "core:host"
+import "core:io"
+import delta_pack.{DeltaError, encode, decode, select_range}
+
+const MAX_ROWS: usize = 256
+const MAX_WORDS: usize = 258
+const MAX_INPUT: usize = 1 + MAX_WORDS * 8 + 16
+
+fn read_word(bytes: []u8, at: usize) -> DeltaError!u64 {
+    let value = binary.read_u64(bytes, at, binary.Endian.Little) catch { fail DeltaError.BadShape }
+    return value
+}
+
+fn write_words(system: host.Host, words: []u64) -> i32 {
+    mut bytes = [MAX_WORDS * 8]u8 { repeat 0 }
+    for i in 0..words.len {
+        let written = binary.write_u64(mut bytes, i * 8, words[i], binary.Endian.Little) catch { return 1 }
+        let _ = written
+    }
+    io.write_stream(ref system.stdout, bytes[0..words.len * 8]) catch { return 1 }
+    return 0
+}
+
+fn run(system: host.Host, request: []u8) -> i32 {
+    if request.len == 0 { return 1 }
+    let command = request[0]
+    mut input = [MAX_WORDS]u64 { repeat 0 }
+    mut output = [MAX_WORDS]u64 { repeat 0 }
+    if command == 'E' {
+        if request.len <= 1 or (request.len - 1) % 8 != 0 { return 1 }
+        let count = (request.len - 1) / 8
+        if count == 0 or count > MAX_ROWS { return 1 }
+        for i in 0..count {
+            let value = read_word(request, 1 + i * 8) catch { return 1 }
+            input[i] = value
+        }
+        let size = encode(input[0..count], mut output) catch { return 1 }
+        return write_words(move system, output[0..size])
+    }
+    if command == 'D' {
+        if request.len <= 1 or (request.len - 1) % 8 != 0 { return 1 }
+        let count = (request.len - 1) / 8
+        if count > MAX_WORDS { return 1 }
+        for i in 0..count {
+            let value = read_word(request, 1 + i * 8) catch { return 1 }
+            input[i] = value
+        }
+        if count == 0 { return 1 }
+        let rows = (input[0] >> 8) as usize
+        if rows == 0 or rows > MAX_ROWS { return 1 }
+        decode(input[0..count], mut output[0..rows]) catch { return 1 }
+        return write_words(move system, output[0..rows])
+    }
+    if command == 'Q' {
+        if request.len < 17 or (request.len - 17) % 8 != 0 { return 1 }
+        let lower = read_word(request, 1) catch { return 1 }
+        let upper = read_word(request, 9) catch { return 1 }
+        let count = (request.len - 17) / 8
+        if count == 0 or count > MAX_WORDS { return 1 }
+        for i in 0..count {
+            let value = read_word(request, 17 + i * 8) catch { return 1 }
+            input[i] = value
+        }
+        mut mask = [4]u64 { repeat 0 }
+        let matches = select_range(input[0..count], lower, upper, mut mask) catch { return 1 }
+        mut response = [5]u64 { repeat 0 }
+        response[0] = matches as u64
+        for i in 0..4 { response[i + 1] = mask[i] }
+        return write_words(move system, response)
+    }
+    return 1
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut request = buffer.fill(mut heap, MAX_INPUT + 1, 0 as u8) catch { return 1 }
+    mut used: usize = 0
+    while used < request.len {
+        let count = io.read(ref system.stdin, mut request[used..]) catch { return 1 }
+        if count == 0 { return run(move system, request[0..used]) }
+        used += count
+    }
+    return 1
+}

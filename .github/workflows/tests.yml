@@ -217,6 +217,11 @@ jobs:
           ../crank-lang/crank build engine/column/string_dictionary_tool.crk --target native --release --memory-limit 1MiB -o "$out/string_dictionary_tool"
           python3 benchmarks/test_string_dictionary.py ../crank-lang "$out"
           python3 benchmarks/test_typed_dictionary.py ../crank-lang "$out"
+          ../crank-lang/crank build engine/column/delta_tool.crk --target native --release --memory-limit 1MiB -o "$out/delta_tool"
+          ../crank-lang/crank build engine/column/integer_scan.crk --target native --release -o "$out/scanner"
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out/scanner" benchmarks/integer_scan.c "$out/scanner/module.so" -Wl,-rpath,"$out/scanner" -o "$out/integer_scan"
+          "$out/integer_scan"
+          python3 benchmarks/test_delta_pack.py ../crank-lang "$out"
           python3 benchmarks/test_typed_publication.py ../crank-lang "$out"
       - name: Reopen immutable snapshots and reject corrupt files
         id: snapshots

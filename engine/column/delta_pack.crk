@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module delta_pack
+import layout.{mix, SEED}
+import packed_words.{value_width, payload_words, width_mask, unpack_value, write_bits}
+import pax.{PAGE_ROWS}
+
+// Experimental monotone u64 block, independent of the density tags.
+// Words are [rows << 8 | width, first, packed adjacent deltas..., checksum].
+// Deltas start at the least significant bit. Equal values are allowed.
+const MASK_WORDS: usize = PAGE_ROWS / 64
+
+pub error DeltaError {
+    BadRows,
+    Unsorted,
+    BadCapacity,
+    BadShape,
+    BadChecksum,
+    BadEncoding,
+    Overflow,
+}
+
+fn checksum(body: []u64) -> u64 {
+    mut state = SEED
+    for value in body { state = mix(state, value) }
+    return state
+}
+
+pub fn encode(values: []u64, dest: mut []u64) -> DeltaError!usize {
+    if values.len == 0 or values.len > PAGE_ROWS { fail DeltaError.BadRows }
+    let count = values.len - 1
+    mut deltas = [PAGE_ROWS - 1]u64 { repeat 0 }
+    mut peak: u64 = 0
+    for i in 0..count {
+        if values[i + 1] < values[i] { fail DeltaError.Unsorted }
+        let delta = values[i + 1] - values[i]
+        deltas[i] = delta
+        if delta > peak { peak = delta }
+    }
+    let width = value_width(peak)
+    let end = 2 + payload_words(count, width)
+    if dest.len <= end { fail DeltaError.BadCapacity }
+    dest[0] = (values.len * 256 + width) as u64
+    dest[1] = values[0]
+    write_bits(deltas[0..count], 0, width, mut dest[2..end])
+    let seal = checksum(dest[0..end])
+    dest[end] = seal
+    return end + 1
+}
+
+// Both consumers validate all prefix sums, even after the last possible
+// match. A malformed tail must never make a partial result visible.
+fn visit(encoded: []u64, selecting: bool, lower: u64, upper: u64, staged: mut []u64) -> DeltaError!usize {
+    if encoded.len < 3 { fail DeltaError.BadShape }
+    let rows_word = encoded[0] >> 8
+    if rows_word == 0 or rows_word > PAGE_ROWS as u64 { fail DeltaError.BadRows }
+    let rows = rows_word as usize
+    let width = (encoded[0] & 255) as usize
+    if width > 64 { fail DeltaError.BadEncoding }
+    let count = rows - 1
+    let end = 2 + payload_words(count, width)
+    if encoded.len != end + 1 { fail DeltaError.BadShape }
+    if !selecting and staged.len != rows { fail DeltaError.BadCapacity }
+    if encoded[end] != checksum(encoded[0..end]) { fail DeltaError.BadChecksum }
+    let used = count * width % 64
+    if used != 0 and encoded[end - 1] >> (used as u64) != 0 { fail DeltaError.BadEncoding }
+
+    let payload = encoded[2..end]
+    let mask = width_mask(width)
+    mut value = encoded[1]
+    mut peak: u64 = 0
+    mut matched: usize = 0
+    for row in 0..rows {
+        if row != 0 and width != 0 {
+            let delta = unpack_value(payload, row - 1, width, mask)
+            if delta > int.max_value(u64) - value { fail DeltaError.Overflow }
+            value += delta
+            if delta > peak { peak = delta }
+        }
+        if !selecting {
+            staged[row] = value
+        } else if lower <= value and value <= upper {
+            staged[row / 64] |= (1 as u64) << ((row % 64) as u64)
+            matched += 1
+        }
+    }
+    if value_width(peak) != width { fail DeltaError.BadEncoding }
+    return matched
+}
+
+pub fn decode(encoded: []u64, output: mut []u64) -> DeltaError!void {
+    if output.len == 0 or output.len > PAGE_ROWS { fail DeltaError.BadCapacity }
+    mut staged = [PAGE_ROWS]u64 { repeat 0 }
+    let ignored = try visit(encoded, false, 0, 0, mut staged[0..output.len])
+    for i in 0..output.len { output[i] = staged[i] }
+}
+
+// Inclusive unsigned range, one bit per row. Reversed bounds match no rows.
+pub fn select_range(encoded: []u64, lower: u64, upper: u64, mask: mut []u64) -> DeltaError!usize {
+    if mask.len != MASK_WORDS { fail DeltaError.BadCapacity }
+    mut staged = [MASK_WORDS]u64 { repeat 0 }
+    let matched = try visit(encoded, true, lower, upper, mut staged)
+    for i in 0..MASK_WORDS { mask[i] = staged[i] }
+    return matched
+}
+
+test "adjacent deltas are little-bit-first and cross word boundaries" {
+    let source = [4]u64 { 10, 11, 11, 14 }
+    mut block = [6]u64 { repeat 99 }
+    let size = try encode(source, mut block)
+    assert_equal(size, 4)
+    assert_equal(block[0], 1026)
+    assert_equal(block[1], 10)
+    assert_equal(block[2], 49)
+    assert_equal(block[3], 0x90add32c15f66564)
+    assert_equal(block[4], 99)
+    mut mask = [4]u64 { repeat 99 }
+    let matches = try select_range(block[0..size], 11, 11, mut mask)
+    assert_equal(matches, 2)
+    assert(mask == [4]u64 { 6, 0, 0, 0 })
+    assert_equal(try select_range(block[0..size], 15, 9, mut mask), 0)
+    assert(mask == [4]u64 { repeat 0 })
+
+    let wide = [4]u64 { 0, 4294967296, 6442450944, 6442450951 }
+    let used = try encode(wide, mut block)
+    assert_equal(used, 5)
+    assert(block == [6]u64 { 1057, 0, 4294967296, 29, 0x98828c9c57d311c3, 99 })
+    mut result = [4]u64 { repeat 99 }
+    try decode(block[0..used], mut result)
+    assert(result == wide)
+}
+
+test "one value and a repeated maximum require no delta payload" {
+    let high = int.max_value(u64)
+    let values = [PAGE_ROWS]u64 { repeat high }
+    mut block = [3]u64 { repeat 99 }
+    assert_equal(try encode(values[0..1], mut block), 3)
+    assert_equal(block[0], 256)
+    mut mask = [4]u64 { repeat 99 }
+    assert_equal(try select_range(block, high, high, mut mask), 1)
+    assert(mask == [4]u64 { 1, 0, 0, 0 })
+    assert_equal(try encode(values, mut block), 3)
+    assert_equal(block[0], 65536)
+    assert_equal(try select_range(block, high, high, mut mask), PAGE_ROWS)
+    assert(mask == [4]u64 { repeat high })
+    mut result = [PAGE_ROWS]u64 { repeat 0 }
+    try decode(block, mut result)
+    assert(result == values)
+}
+
+test "every nonzero width round trips and selects inclusive endpoints" {
+    for w in 1..65 {
+        let peak = (1 as u64) << ((w - 1) as u64)
+        let values = [4]u64 { 0, 0, peak, peak }
+        mut block = [6]u64 { repeat 0 }
+        let size = try encode(values, mut block)
+        assert_equal(block[0], 1024 + (w as u64))
+        mut result = [4]u64 { repeat 99 }
+        try decode(block[0..size], mut result)
+        assert(result == values)
+        mut mask = [4]u64 { repeat 99 }
+        assert_equal(try select_range(block[0..size], peak, int.max_value(u64), mut mask), 2)
+        assert(mask == [4]u64 { 12, 0, 0, 0 })
+    }
+}
+
+test "maximum block uses 258 words and positions all four mask limbs" {
+    let high = int.max_value(u64)
+    mut source = [PAGE_ROWS]u64 { repeat 0 }
+    for i in 63..PAGE_ROWS { source[i] = high }
+    mut block = [258]u64 { repeat 0 }
+    assert_equal(try encode(source, mut block), 258)
+    assert_equal(block[0], 65600)
+    mut result = [PAGE_ROWS]u64 { repeat 0 }
+    try decode(block, mut result)
+    assert(result == source)
+    mut mask = [4]u64 { repeat 0 }
+    assert_equal(try select_range(block, high, high, mut mask), 193)
+    assert(mask == [4]u64 { 0x8000000000000000, high, high, high })
+}
+
+fn rejected(block: []u64, rows: usize, expected: DeltaError) -> bool {
+    mut output = [4]u64 { repeat 99 }
+    mut mask = [4]u64 { repeat 55 }
+    mut refused = false
+    decode(block, mut output[0..rows]) catch |why| { refused = why == expected }
+    if !refused or output != [4]u64 { repeat 99 } { return false }
+    let matched = select_range(block, 0, 1, mut mask) catch |why| {
+        return why == expected and mask == [4]u64 { repeat 55 }
+    }
+    return false
+}
+
+fn invalid_body(body: []u64, rows: usize, expected: DeltaError) -> bool {
+    mut block = [6]u64 { repeat 0 }
+    for i in 0..body.len { block[i] = body[i] }
+    block[body.len] = checksum(body)
+    return rejected(block[0..body.len + 1], rows, expected)
+}
+
+test "bad counts, widths, padding and checksum never publish values or masks" {
+    assert(rejected([2]u64 { 256, 9 }, 1, DeltaError.BadShape))
+    assert(invalid_body([2]u64 { 0, 0 }, 1, DeltaError.BadRows))
+    assert(invalid_body([2]u64 { 65792, 0 }, 1, DeltaError.BadRows))
+    assert(invalid_body([2]u64 { int.max_value(u64), 0 }, 1, DeltaError.BadRows))
+    assert(invalid_body([2]u64 { 257, 1 }, 1, DeltaError.BadEncoding))
+    assert(invalid_body([3]u64 { 577, 0, 0 }, 2, DeltaError.BadEncoding))
+    assert(invalid_body([3]u64 { 514, 0, 1 }, 2, DeltaError.BadEncoding))
+    assert(invalid_body([3]u64 { 513, 0, 3 }, 2, DeltaError.BadEncoding))
+    assert(invalid_body([2]u64 { 513, 0 }, 2, DeltaError.BadShape))
+    assert(invalid_body([3]u64 { 512, 0, 0 }, 2, DeltaError.BadShape))
+    assert(rejected([4]u64 { 513, 0, 1, 0 }, 2, DeltaError.BadChecksum))
+    // The third row overflows after matching the first two values.
+    assert(invalid_body([4]u64 { 832, 0, 1, int.max_value(u64) }, 3, DeltaError.Overflow))
+}
+
+fn cannot_encode(values: []u64, capacity: usize, expected: DeltaError) -> bool {
+    mut dest = [4]u64 { repeat 99 }
+    let used = encode(values, mut dest[0..capacity]) catch |why| {
+        return why == expected and dest == [4]u64 { repeat 99 }
+    }
+    return false
+}
+
+fn wrong_mask(block: []u64, output: mut []u64) -> bool {
+    let count = select_range(block, 0, 2, mut output) catch |why| { return why == DeltaError.BadCapacity }
+    return false
+}
+
+test "invalid rows, unsorted input and wrong destination sizes fail before writing" {
+    assert(cannot_encode([0]u64 { }, 4, DeltaError.BadRows))
+    assert(cannot_encode([257]u64 { repeat 0 }, 4, DeltaError.BadRows))
+    assert(cannot_encode([3]u64 { 3, 7, 6 }, 4, DeltaError.Unsorted))
+    assert(cannot_encode([2]u64 { 1, 2 }, 3, DeltaError.BadCapacity))
+    mut block = [4]u64 { repeat 0 }
+    let used = try encode([2]u64 { 1, 2 }, mut block)
+    mut output = [3]u64 { repeat 99 }
+    mut refused = false
+    decode(block, mut output) catch |why| { refused = why == DeltaError.BadCapacity }
+    assert(refused)
+    assert(wrong_mask(block, mut output))
+    assert(output == [3]u64 { repeat 99 })
+}
+
+// Distinct package-local name for callers importing both range filters.
+pub(package) fn delta_range(encoded: []u64, lower: u64, upper: u64, mask: mut []u64) -> DeltaError!usize {
+    return try select_range(encoded, lower, upper, mut mask)
+}
