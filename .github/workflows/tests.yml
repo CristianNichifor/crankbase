@@ -259,7 +259,7 @@ jobs:
           clang -std=gnu11 -O1 "$out/session/module.c" benchmarks/faults.c \
             -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/session-faults"
           python3 benchmarks/test_colsession_crashes.py "$out/session-faults" "$selective" "$reader" | tee "$out/column-session.txt"
-      - name: Column · verify pinned projections and native pgwire with psql
+      - name: Column · verify pinned projections and pgwire with psql, psycopg and pgx
         id: server
         run: |
           python3 benchmarks/test_server.py ../crank-lang "$RUNNER_TEMP/loader/program" "$RUNNER_TEMP/selective/program"
@@ -270,6 +270,12 @@ jobs:
           psql --version
           ../crank-lang/crank build engine/column/pg_server.crk --target native --release --memory-limit 4MiB -o "$RUNNER_TEMP/pg_server"
           python3 benchmarks/test_pgwire.py ../crank-lang "$RUNNER_TEMP/loader/program" "$RUNNER_TEMP/pg_server/program"
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes --target "$RUNNER_TEMP/driver-python" \
+            -r benchmarks/pgx/requirements.txt
+          go version
+          go -C benchmarks/pgx build -mod=readonly -o "$RUNNER_TEMP/pgxcheck" .
+          PYTHONPATH="$RUNNER_TEMP/driver-python" timeout 90s python3 benchmarks/test_pg_extended.py \
+            ../crank-lang "$RUNNER_TEMP/loader/program" "$RUNNER_TEMP/pg_server/program" "$RUNNER_TEMP/pgxcheck"
       - name: Hybrid · verify bounded tails, full-page export and crash recovery
         id: hybrid
         run: |

@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:31c5fd3505c36d218566545fb7234fa5df0c4513cd42c52aa2c441da0dd93aee"
+tree = "sha256:3f5087bf7b0b804a9b04f581a56b793b02b0321b12e428a6a0b3fa6af68bd482"
 files = [
   ["bitpack.crk", "sha256:09f2efdfca8479411b4e747c88412c558c9275ff706c069f792c1ea4886c8d80"],
   ["crc_wide.crk", "sha256:d8deabe221fc34ff254baf5050b75129804a430e85e82cb0709ec533815d08f5"],
@@ -21,7 +21,8 @@ files = [
   ["masked.crk", "sha256:aa376c5c032d58c19a03c7eba039b7f0e36c1f237079981f17c7622dddf26aa2"],
   ["pack.crk", "sha256:bef387116603399a7046dc3836bf821335139fe79985b5da95942491b8502312"],
   ["pax.crk", "sha256:598f3e6c4e4e8a91b8bdbdbf17092397196aa9142ca65506ccee8cbab384bb9f"],
-  ["pg_server.crk", "sha256:95a382ec5c16016ebba72847ed6ca83060205fadc7b9047f26df8e182a6d9c66"],
+  ["pg_extended.crk", "sha256:0c166b7f5da0c77bc6f08055746a889a17a800aa84d06ec118c59c1f650debb6"],
+  ["pg_server.crk", "sha256:fd23acad274d7b4ea191aa0b35bafc9d3414b871b9ca02b52f3541b25a445b4d"],
   ["pg_sql.crk", "sha256:cef33c02aac0adc06b703882d48d74d6ce379ff39fb8d726678b5e49d5e328ed"],
   ["pgwire.crk", "sha256:0fc3c8e6ca46f1e4bc0517f4ece90fee19762aaebfd25b641fd03d334dff7a7a"],
   ["prebuilt.crk", "sha256:9da7f26899e0f9236cbe23c6a48ab0e0b49c6ffe90d62bd71aff074a88587350"],
