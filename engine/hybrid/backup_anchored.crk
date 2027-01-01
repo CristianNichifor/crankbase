@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import indexed_backup.{copy_anchored}
+
+fn main(system: host.Host) -> i32 {
+    return copy_anchored(ref system.files, false)
+}
