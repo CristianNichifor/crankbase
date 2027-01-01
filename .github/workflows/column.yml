@@ -189,6 +189,16 @@ jobs:
         run: |
           python3 benchmarks/resident.py --compiler ../crank-lang --bin-dir "$RUNNER_TEMP" --profile chunk \
             --receipt "$RUNNER_TEMP/resident.json" > /dev/null
+      - name: Build capped admission writers and delayed journal probes
+        if: env.PROFILE == 'chunk'
+        run: |
+          for cap in 16 32 64; do
+            ../crank-lang/crank build "engine/hybrid/intake$cap.crk" --target native --release \
+              --memory-limit 8MiB -o "$RUNNER_TEMP/intake$cap"
+            mkdir -p "$RUNNER_TEMP/retry$cap"
+            clang -std=gnu11 -O3 "$RUNNER_TEMP/intake$cap/module.c" benchmarks/retry_gate.c \
+              -Wl,--wrap=fsync -Wl,--wrap=send -lm -o "$RUNNER_TEMP/retry$cap/program"
+          done
       - name: Build bounded TCP writers and checkpoint tools
         if: env.PROFILE == 'chunk'
         run: |

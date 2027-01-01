@@ -30,6 +30,7 @@ import rotation_load
 import paired_latency
 import generation_load
 import export_load
+import retry_load
 from mvp import ROOT, PROFILES, host, revision
 from resident import serve
 from session import verify_store
@@ -48,6 +49,8 @@ LIMITS.update({name: "8MiB" for name in ("stall", "socket_trace", *GENERATION_PR
                                          "sliced", "blocked", "paced", "nagle", "nodelay",
                                          "digest_trial", "journal_trial", "recover", "policy",
                                          "journal64_trial", "recover64", "tenants")})
+RETRY_BINS = tuple(f"{name}{cap}" for name in ("intake", "retry") for cap in (16, 32, 64))
+LIMITS.update(dict.fromkeys(RETRY_BINS, "8MiB"))
 PERIOD = 4_000_000
 TAILS = (1, 17, 255, 256)
 
@@ -180,6 +183,7 @@ def render(data, profile):
     cpus = data["affinity"]
     isolation = latency.describe_placement(cpus) + " " + sustained.verify_placements(data, cpus)
     hashes = data["binary_sha256"]
+    require(len({hashes[n] for n in RETRY_BINS}) == len(RETRY_BINS), "intake probes reused a binary")
     require(len({hashes[key] for key in ("probe", "cap8", "cap16", "updates", "deferred")}) == 5,
             "commit variants must have distinct binaries")
     require(len({hashes[key] for key in ("archive", "blocked", "paced")}) == 3
@@ -205,6 +209,7 @@ def render(data, profile):
         "Nearest-rank p99.9 equals the maximum below 1,000 observations.",
         paired_latency.render(data["paired_latency"], profile, cpus),
         generation_load.render(data["generations"], profile, cpus),
+        retry_load.render(data["retry_load"], profile, cpus),
         journal_load.render(data["journal_load"], profile, cpus),
         rotation_load.render(data["rotation"], data["journal_load"]["endurance"]),
         "The following sustained baseline, stall trace, timing, batch and cadence experiments use the "
@@ -255,6 +260,7 @@ def measure(compiler, bins, profile):
             ("timing", commit_timing.collect, (compiler, bins, profile)),
             ("paired_latency", paired_latency.collect, (compiler, bins, profile)),
             ("generations", generation_load.collect, (compiler, bins, profile, plan)),
+            ("retry_load", retry_load.collect, (compiler, bins, profile, plan)),
             ("stall", stalls.collect, (compiler, bins, profile)),
             ("caps", caps.collect, (compiler, bins, profile)),
             ("cadence", cadence.collect, (compiler, bins, profile)),
