@@ -117,6 +117,7 @@ jobs:
           done
           python3 benchmarks/unit_report.py "$RUNNER_TEMP/units.json" >> "$GITHUB_STEP_SUMMARY"
           python3 tools/check_zone_borrows.py ../crank-lang/crank
+          python3 tools/check_context_access.py ../crank-lang/crank
       - name: Replay bounded Row batches and check historical reads
         id: row
         run: |
