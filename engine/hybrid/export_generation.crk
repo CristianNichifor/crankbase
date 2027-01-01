@@ -7,7 +7,7 @@ import "core:file_lock"
 import "core:fs"
 import "core:host"
 import "core:path"
-import generations.{GenError, Head, SPAN, active, checkpoint, file_name, publish, replay_log, replay_one}
+import generations.{GenError, Head, SPAN, active, origin, checkpoint, file_name, publish, replay_log, replay_one}
 import generation_pax.{build_generation, restore_generation}
 import journal.{FRAME}
 import journal_pax.{WritePolicy}
@@ -48,7 +48,8 @@ fn convert(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, version
     // Keys untouched by this generation keep their previous values.
     for i in 0..latest.len { restored[i] = latest[i] }
     let prefix = try replay_log(ref folder, gen, mut source, mut latest)
-    if prefix.trailing_bytes != 0 or prefix.rows != base + SPAN or prefix.valid_bytes != head.sizes[gen - 1] or prefix.ancestry != head.seals[gen - 1] {
+    let record = try origin(ref folder, ref head, gen)
+    if prefix.trailing_bytes != 0 or prefix.rows != base + SPAN or prefix.valid_bytes != record.size or prefix.ancestry != record.seal {
         fail ExportError.BadExport
     }
     // A prior interrupted build can leave partial files. No manifest names

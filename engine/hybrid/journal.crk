@@ -24,7 +24,7 @@ pub const FOOTER64: usize = 20
 pub const FRAME: usize = 12020
 pub const GROUP: usize = 64
 pub const LIMIT: usize = 65536
-pub const MAX_GENERATIONS: usize = 128
+pub const MAX_GENERATIONS: usize = 256
 const KEYS: usize = 64
 
 pub error JournalError {
@@ -216,7 +216,9 @@ test "group spans fit the bounded history without overflowing" {
     assert(bounded_after(15 * LIMIT, 1048576, 1))
     assert(bounded_after(16 * LIMIT, 1048577, 1))
     assert(bounded_after(127 * LIMIT, 8388608, 1))
-    assert(!bounded_after(128 * LIMIT, 8388609, 1))
+    assert(bounded_after(128 * LIMIT, 8388609, 1))
+    assert(bounded_after(255 * LIMIT, 16777216, 1))
+    assert(!bounded_after(256 * LIMIT, 16777217, 1))
     assert(!bounded_after(LIMIT, 0, 1))
     assert(!bounded(int.max_value(u64), 1))
 }

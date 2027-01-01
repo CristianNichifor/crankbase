@@ -7,7 +7,7 @@ import "core:fs"
 import "core:host"
 import "core:path"
 import "base:mem"
-import generations.{GenError, Head, MAX, SPAN, checkpoint, replay_one}
+import generations.{GenError, Head, MAX, SPAN, Origin, origin, replay_one}
 import journal.{FRAME}
 import layout.{SEED, hash_from}
 import versions.{KEYS}
@@ -28,12 +28,12 @@ pub error SnapshotError {
 
 type Prefix { gen: usize, high: u64, chain: u64 }
 
-fn chain_step(chain: u64, head: ref Head, gen: usize, digest: u64) -> SnapshotError!u64 {
+fn chain_step(chain: u64, record: Origin, gen: usize) -> SnapshotError!u64 {
     mut fields = [32]u8 { repeat 0 }
     let a = try binary.write_u64(mut fields, 0, gen as u64, binary.Endian.Little)
-    let b = try binary.write_u64(mut fields, a, head.sizes[gen - 1], binary.Endian.Little)
-    let c = try binary.write_u64(mut fields, b, head.seals[gen - 1], binary.Endian.Little)
-    let d = try binary.write_u64(mut fields, c, digest, binary.Endian.Little)
+    let b = try binary.write_u64(mut fields, a, record.size, binary.Endian.Little)
+    let c = try binary.write_u64(mut fields, b, record.seal, binary.Endian.Little)
+    let d = try binary.write_u64(mut fields, c, record.digest, binary.Endian.Little)
     return hash_from(chain, fields)
 }
 
@@ -44,13 +44,14 @@ fn prefix(folder: ref host.DirectoryAccess, head: ref Head, versions: mut []u64,
     mut result = Prefix { gen: 0, high: 0, chain: SEED }
     mut gap = false
     for gen in 1..head.gen {
-        let digest = try checkpoint(ref folder, ref head, gen)
+        let record = try origin(ref folder, ref head, gen)
+        let digest = record.digest
         if digest == 0 {
             gap = true
             continue
         }
         if gap { fail SnapshotError.BadSnapshot }
-        result.chain = try chain_step(result.chain, ref head, gen, digest)
+        result.chain = try chain_step(result.chain, record, gen)
         try replay_one(ref folder, ref head, gen, digest, mut versions, mut latest)
         result.gen = gen
         result.high = (gen * SPAN) as u64
@@ -136,9 +137,9 @@ pub fn load(parent: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, 
     mut temporary_latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
     mut calculated_chain = SEED
     for gen in 1..gen_word as usize + 1 {
-        let checkpoint_digest = try checkpoint(ref folder, ref head, gen)
-        if checkpoint_digest == 0 { fail SnapshotError.BadSnapshot }
-        calculated_chain = try chain_step(calculated_chain, ref head, gen, checkpoint_digest)
+        let record = try origin(ref folder, ref head, gen)
+        if record.digest == 0 { fail SnapshotError.BadSnapshot }
+        calculated_chain = try chain_step(calculated_chain, record, gen)
     }
     if calculated_chain != chain { fail SnapshotError.BadSnapshot }
 

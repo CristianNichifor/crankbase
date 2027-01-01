@@ -7,6 +7,7 @@ import "core:fs"
 import "core:host"
 import "core:path"
 import layout.{SEED, hash_from}
+import journal.{MAX_GENERATIONS}
 
 // Each process claims a distinct marker *before* selecting its generation
 // files. A reclaimer checks these names *after* publishing the replacement.
@@ -16,7 +17,8 @@ import layout.{SEED, hash_from}
 // Markers never move between slots while selected files are in use.
 const SLOTS: usize = 64
 const MAGIC: u64 = 0x314e5043
-const WORDS: usize = 2
+const WINDOW: u64 = 0x324e5043
+const WORDS: usize = MAX_GENERATIONS / 64
 const BYTES: usize = 32
 pub error PinError { include fs.Error, include path.Error, include binary.Error, PinsFull, BadPin }
 pub type Pins { bits: [WORDS]u64 }
@@ -58,16 +60,31 @@ fn bit(index: usize) -> u64 {
 }
 
 fn encode(digests: []u64, data: mut []u8) -> PinError!void {
-    if digests.len > WORDS * 64 or data.len != BYTES { fail PinError.BadPin }
-    mut bits = [WORDS]u64 { repeat 0 }
-    for i in 0..digests.len {
-        // A nonzero digest names an immutable PAX segment. Only the
-        // journals chosen by this reader can delay journal reclamation.
-        if digests[i] == 0 { bits[i / 64] |= bit(i) }
+    if digests.len > MAX_GENERATIONS or data.len != BYTES { fail PinError.BadPin }
+    // CPN1 encodes the first 128 absolute bits. CPN2 encodes the sealed
+    // high generation and its trailing 64 bits. Only 15 sealed journals
+    // can still lack a manifest. Never silently omit an older selection.
+    // Old reclaimers treat unknown magic as a pin on every journal.
+    mut tag = MAGIC
+    mut base: usize = 0
+    mut fields = [2]u64 { repeat 0 }
+    if digests.len > 128 {
+        tag = WINDOW
+        base = digests.len - 64
+        fields[0] = digests.len as u64
     }
-    let start = try binary.write_u64(mut data, 0, MAGIC, binary.Endian.Little)
-    for i in 0..WORDS {
-        let written = try binary.write_u64(mut data, start + i * 8, bits[i], binary.Endian.Little)
+    for i in 0..digests.len {
+        if digests[i] != 0 { continue }
+        if i < base { fail PinError.BadPin }
+        if tag == WINDOW {
+            fields[1] |= bit(i - base)
+        } else {
+            fields[i / 64] |= bit(i)
+        }
+    }
+    let start = try binary.write_u64(mut data, 0, tag, binary.Endian.Little)
+    for i in 0..2 {
+        let written = try binary.write_u64(mut data, start + i * 8, fields[i], binary.Endian.Little)
     }
     let hash = hash_from(SEED, data[0..BYTES - 8])
     let end = try binary.write_u64(mut data, BYTES - 8, hash, binary.Endian.Little)
@@ -92,11 +109,20 @@ fn decode(data: []u8) -> PinError!Pins {
     if data.len != BYTES { return all_pins() }
     let magic = try binary.read_u64(data, 0, binary.Endian.Little)
     let hash = try binary.read_u64(data, BYTES - 8, binary.Endian.Little)
-    if magic != MAGIC or hash != hash_from(SEED, data[0..BYTES - 8]) { return all_pins() }
+    if hash != hash_from(SEED, data[0..BYTES - 8]) { return all_pins() }
+    let first = try binary.read_u64(data, 8, binary.Endian.Little)
+    let second = try binary.read_u64(data, 16, binary.Endian.Little)
     mut result = Pins { bits: [WORDS]u64 { repeat 0 } }
-    for i in 0..WORDS {
-        result.bits[i] = try binary.read_u64(data, 8 + i * 8, binary.Endian.Little)
-    }
+    if magic == MAGIC {
+        result.bits[0] = first
+        result.bits[1] = second
+    } else if magic == WINDOW and first > 128 and first <= MAX_GENERATIONS as u64 {
+        let base = first as usize - 64
+        for i in 0..64 {
+            let at = base + i
+            if second & bit(i) != 0 { result.bits[at / 64] |= bit(at) }
+        }
+    } else { return all_pins() }
     return result
 }
 
@@ -141,7 +167,8 @@ test "only selected journals remain pinned across mask words" {
         assert(held(selected, gen) == (gen == 1 or gen == 64 or gen == 65 or gen == 128))
     }
     assert(held(selected, 0))
-    assert(held(selected, 129))
+    assert(!held(selected, 129))
+    assert(held(selected, MAX_GENERATIONS + 1))
     try encode(digests[0..0], mut data)
     let empty = try decode(data)
     assert(!held(empty, 1))
@@ -169,4 +196,24 @@ test "pin markers have exactly 64 canonical names" {
     assert(!pin_name("PIN.0:"))
     assert(!pin_name("PIN./0"))
     assert(!pin_name("PIN.000"))
+}
+
+test "moving pin window crosses old words and rejects omitted journals" {
+    mut digests = [MAX_GENERATIONS]u64 { repeat 1 }
+    mut data = [BYTES]u8 { repeat 0 }
+    for high in 129..MAX_GENERATIONS + 1 {
+        digests[high - 1] = 0
+        digests[high - 64] = 0
+        try encode(digests[0..high], mut data)
+        let selected = try decode(data)
+        for gen in 1..MAX_GENERATIONS + 1 {
+            assert(held(selected, gen) == (gen == high or gen == high - 63))
+        }
+        digests[high - 1] = 1
+        digests[high - 64] = 1
+    }
+    digests[0] = 0
+    mut failed = false
+    encode(digests, mut data) catch { failed = true }
+    assert(failed)
 }

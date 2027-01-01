@@ -336,6 +336,7 @@ root from the default bounded writer. There is no migration between them.
 | Entry point | Behavior |
 | --- | --- |
 | [online](../engine/hybrid/online.crk) | Serve up to 64 CBU1 peers and switch journals every 65,536 versions. |
+| [retained_online](../engine/hybrid/retained_online.crk) | Opt into the same service with a 256-generation ceiling. |
 | [export_generation](../engine/hybrid/export_generation.crk) | Publish the oldest sealed generation without a manifest and try to reclaim eligible journals. |
 | [pinned_current](../engine/hybrid/pinned_current.crk) | Hold a sealed snapshot and emit the latest assigned CBU1 record per present key. |
 
@@ -373,8 +374,13 @@ announces the boundary only. Check the exit status before accepting any
 output. Active updates are excluded. The writer also pins during restart.
 
 Before reporting its boundary the reader atomically replaces its empty
-pin with a checksummed 128-bit mask of the journals it selected. After
-durable manifest publication the exporter checks all 64 slots. Empty or
+pin with a checksummed 32-byte marker. Through sealed generation 128,
+CPN1 stores a 128-bit absolute journal mask. For later snapshots CPN2
+stores the highest sealed generation and a 64-bit mask ending at that
+generation. Bit zero denotes the oldest generation in the window. Only
+the newest 15 sealed journals can still lack a published checkpoint.
+Narrowing fails if a selected journal would fall outside the window.
+After durable manifest publication the exporter checks all 64 slots. Empty or
 invalid pins protect every journal. Otherwise it can remove published
 journals absent from the union of masks. Run the exporter again after
 readers leave. A killed process may leave a pin or lock behind. Confirm
@@ -388,8 +394,35 @@ and a cumulative checksum of those exact 64-byte manifests. Startup
 rechecks that chain. A full writer waits for publication of the oldest
 required checkpoint by refusing new versions with sequence zero. Exact
 latest retries still work. A later submission can resume the switch.
-Generation 128 is the final active span. This bounds metadata, while
-recovery and export still scale with retained history.
+Generation 128 is the final active span for the original writer.
+
+### Opting into generation 129
+
+Upgrade the exporter and readers before starting `retained_online` in
+place of `online`. Both writers use the same exclusive lock. Starting
+the new writer on a full generation 128 can publish generation 129 during
+recovery if manifest 113 is ready. This is a one-way compatibility
+boundary. Older binaries reject an active generation above 128, as do
+the current standard writer entry points. An already pinned reader
+keeps its original snapshot. The new exporter accepts CPN1 and CPN2
+together. Old exporters treat unknown pin magic conservatively.
+
+The extended writer stops at generation 256, or 16,777,216 versions at
+the normal span. Latest retries and live reads still work when full.
+The in-memory head uses 16 lengths, 16 seals and at most 240 retired
+manifest checksums, totaling 2,176 bytes for those arrays. Startup
+verifies the chain and saves each marker checksum. Subsequent reads of
+a retired marker must match that saved checksum. Cutover timings and
+the pinned reader's digest list each use up to 256 eight-byte entries.
+The union of journal pins uses four 64-bit words. Immutable PAX files,
+sidecars and manifests remain on disk. Recovery and export still scan
+retained history, and stale pins can delay journal deletion indefinitely.
+
+The [native churn test](../benchmarks/test_generation_churn.py) uses
+eight-row spans. It checks the original limit, mixed pin formats,
+restart and retries, a changed retired marker and the exact pointer
+through active generation 131. Full-size operation beyond generation
+128 and the terminal cutover at 256 remain unqualified.
 
 ### Live reads and paced export
 

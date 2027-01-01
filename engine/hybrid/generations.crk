@@ -15,6 +15,7 @@ import generation_pax.{restore_generation}
 import layout.{SEED, hash_from}
 
 pub const SPAN: usize = 65536
+pub const LEGACY: usize = 128
 pub const MAX: usize = MAX_GENERATIONS
 pub const SLOTS: usize = 16
 const HEAD_BYTES: usize = (5 + 2 * SLOTS) * 8
@@ -23,18 +24,22 @@ const MANIFEST: u64 = 0x314d4247
 
 pub error GenError { include PaxError, BadGeneration }
 
+// The ring stores only the live journal window. For older generations
+// retain one hash of the exact 64-byte immutable marker verified by ACTIVE.
+// At 256 generations the three arrays use 2176 bytes (formerly 3072).
+const ARCHIVE: usize = MAX - SLOTS
 pub type Head {
     gen: usize
-    sizes: [MAX]u64
-    seals: [MAX]u64
-    retired: [MAX]u64
+    sizes: [SLOTS]u64
+    seals: [SLOTS]u64
+    retired: [ARCHIVE]u64
     chain: u64
 }
 
 pub fn initial_head() -> Head {
     return Head {
-        gen: 1, sizes: [MAX]u64 { repeat 0 }, seals: [MAX]u64 { repeat 0 },
-        retired: [MAX]u64 { repeat 0 }, chain: SEED,
+        gen: 1, sizes: [SLOTS]u64 { repeat 0 }, seals: [SLOTS]u64 { repeat 0 },
+        retired: [ARCHIVE]u64 { repeat 0 }, chain: SEED,
     }
 }
 
@@ -123,37 +128,54 @@ pub fn active(folder: ref host.DirectoryAccess) -> GenError!Head {
         mut marker = [64]u8 { repeat 0 }
         for i in 0..count {
             if !try manifest(ref folder, i + 1, mut marker) { fail GenError.BadGeneration }
-            head.sizes[i] = try binary.read_u64(marker, 32, binary.Endian.Little)
-            head.seals[i] = try binary.read_u64(marker, 40, binary.Endian.Little)
-            head.retired[i] = try binary.read_u64(marker, 48, binary.Endian.Little)
+            try validate_size(try binary.read_u64(marker, 32, binary.Endian.Little))
+            head.retired[i] = try binary.read_u64(marker, 56, binary.Endian.Little)
             head.chain = hash_from(head.chain, marker)
         }
         if words[4 + SLOTS + slot] != head.chain { fail GenError.BadGeneration }
     }
     for i in count..head.gen - 1 {
-        head.sizes[i] = words[4 + i % SLOTS]
-        head.seals[i] = words[4 + SLOTS + i % SLOTS]
+        head.sizes[i % SLOTS] = words[4 + i % SLOTS]
+        head.seals[i % SLOTS] = words[4 + SLOTS + i % SLOTS]
     }
-    for i in 0..head.gen - 1 { try validate_size(head.sizes[i]) }
+    for i in count..head.gen - 1 { try validate_size(head.sizes[i % SLOTS]) }
     return head
 }
 
-fn checked_digest(head: ref Head, gen: usize, data: []u8) -> GenError!u64 {
+pub type Origin { size: u64, seal: u64, digest: u64 }
+
+fn decode_origin(data: []u8) -> GenError!Origin {
     let size = try binary.read_u64(data, 32, binary.Endian.Little)
     let seal = try binary.read_u64(data, 40, binary.Endian.Little)
     let digest = try binary.read_u64(data, 48, binary.Endian.Little)
-    if size != head.sizes[gen - 1] or seal != head.seals[gen - 1] { fail GenError.BadGeneration }
-    return digest
+    return Origin { size, seal, digest }
 }
 
-// Zero means the journal is still authoritative. A recycled generation
-// must use the exact checkpoint digest verified against ACTIVE on open.
-pub fn checkpoint(folder: ref host.DirectoryAccess, head: ref Head, gen: usize) -> GenError!u64 {
+// Never follow a changed marker after the ACTIVE chain was checked.
+// The same provenance is needed to validate a still-pinned old journal
+// and to reproduce the primary index's original prefix checksum.
+pub fn origin(folder: ref host.DirectoryAccess, head: ref Head, gen: usize) -> GenError!Origin {
     if gen == 0 or gen >= head.gen or gen > MAX { fail GenError.BadGeneration }
-    if gen <= retired_count(head.gen) { return head.retired[gen - 1] }
     mut data = [64]u8 { repeat 0 }
-    if !try manifest(ref folder, gen, mut data) { return 0 }
-    return try checked_digest(ref head, gen, data)
+    let exists = try manifest(ref folder, gen, mut data)
+    if gen <= retired_count(head.gen) {
+        if !exists or try binary.read_u64(data, 56, binary.Endian.Little) != head.retired[gen - 1] {
+            fail GenError.BadGeneration
+        }
+        return try decode_origin(data)
+    }
+    let slot = (gen - 1) % SLOTS
+    let size = head.sizes[slot]
+    let seal = head.seals[slot]
+    if !exists { return Origin { size, seal, digest: 0 } }
+    let record = try decode_origin(data)
+    if record.size != size or record.seal != seal { fail GenError.BadGeneration }
+    return record
+}
+
+pub fn checkpoint(folder: ref host.DirectoryAccess, head: ref Head, gen: usize) -> GenError!u64 {
+    let record = try origin(ref folder, ref head, gen)
+    return record.digest
 }
 
 // Called only at a full boundary. A missing marker means the exporter
@@ -162,18 +184,21 @@ pub fn checkpoint(folder: ref host.DirectoryAccess, head: ref Head, gen: usize) 
 // manifest name before ACTIVE can depend on it.
 pub fn retire(folder: ref host.DirectoryAccess, head: mut Head) -> GenError!bool {
     if head.gen < SLOTS { return true }
+    if head.gen >= MAX { return false }
     let gen = head.gen + 1 - SLOTS
     mut marker = [64]u8 { repeat 0 }
     if !try manifest(ref folder, gen, mut marker) { return false }
-    let digest = try checked_digest(ref head, gen, marker)
-    head.retired[gen - 1] = digest
+    let record = try decode_origin(marker)
+    let slot = (gen - 1) % SLOTS
+    if record.size != head.sizes[slot] or record.seal != head.seals[slot] { fail GenError.BadGeneration }
+    head.retired[gen - 1] = try binary.read_u64(marker, 56, binary.Endian.Little)
     head.chain = hash_from(head.chain, marker)
     return true
 }
 
 pub fn publish(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, digest: u64) -> GenError!void {
-    if digest == 0 or try checkpoint(ref folder, ref head, gen) != 0 { fail GenError.BadGeneration }
-    let words = [7]u64 { MANIFEST, 1, SPAN as u64, gen as u64, head.sizes[gen - 1], head.seals[gen - 1], digest }
+    if gen <= retired_count(head.gen) or digest == 0 or try checkpoint(ref folder, ref head, gen) != 0 { fail GenError.BadGeneration }
+    let words = [7]u64 { MANIFEST, 1, SPAN as u64, gen as u64, head.sizes[(gen - 1) % SLOTS], head.seals[(gen - 1) % SLOTS], digest }
     mut data = [64]u8 { repeat 0 }
     try encode(words, mut data)
     mut heap = system_allocator()
@@ -209,8 +234,8 @@ pub fn switch_to(folder: ref host.DirectoryAccess, head: ref Head) -> GenError!v
         words[4 + SLOTS + slot] = head.chain
     }
     for i in count..head.gen - 1 {
-        words[4 + i % SLOTS] = head.sizes[i]
-        words[4 + SLOTS + i % SLOTS] = head.seals[i]
+        words[4 + i % SLOTS] = head.sizes[i % SLOTS]
+        words[4 + SLOTS + i % SLOTS] = head.seals[i % SLOTS]
     }
     mut data = [HEAD_BYTES]u8 { repeat 0 }
     try encode(words, mut data)
@@ -258,7 +283,8 @@ pub fn replay_one(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, 
     if gen == 0 or gen >= head.gen or gen > MAX { fail GenError.BadGeneration }
     if digest == 0 {
         let prefix = try replay_log(ref folder, gen, mut versions, mut latest)
-        if prefix.rows != gen * SPAN or prefix.valid_bytes != head.sizes[gen - 1] or prefix.ancestry != head.seals[gen - 1] {
+        let record = try origin(ref folder, ref head, gen)
+        if prefix.rows != gen * SPAN or prefix.valid_bytes != record.size or prefix.ancestry != record.seal {
             fail GenError.BadGeneration
         }
     } else {

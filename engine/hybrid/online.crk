@@ -11,7 +11,7 @@ import "core:fs"
 import "core:host"
 import "core:path"
 import "core:server"
-import generations.{GenError, Head, MAX, SPAN, active, retire, initial_head, file_name, replay_log, replay_sealed, switch_to}
+import generations.{GenError, Head, LEGACY, MAX, SLOTS, SPAN, active, retire, initial_head, file_name, replay_log, replay_sealed, switch_to}
 import journal.{CBJ2, HEADER, FOOTER64, LIMIT, seal_after}
 import layout.{SEED, hash_from}
 import pins.{PinError, acquire_pin, release_pin}
@@ -26,6 +26,7 @@ import versions.{KEYS, GROUP, VersionError, Versions, from_generation, journal_h
 error OpenError { include VersionError, include GenError, include PinError, include Failure }
 
 type Online {
+    ceiling: usize
     head: Head
     state: Versions
     latest: Buffer(u8)
@@ -53,12 +54,12 @@ fn append(folder: ref host.DirectoryAccess, gen: usize, end: u64, data: []u8) ->
 }
 
 fn cutover(writer: mut Online, folder: ref host.DirectoryAccess) -> OpenError!void {
-    if writer.state.rows != writer.head.gen * SPAN or writer.head.gen == MAX { return }
+    if writer.state.rows != writer.head.gen * SPAN or writer.head.gen == writer.ceiling { return }
     let started = time.now(writer.clock)
     if !try retire(ref folder, mut writer.head) { return }
     let slot = writer.head.gen - 1
-    writer.head.sizes[slot] = writer.end
-    writer.head.seals[slot] = writer.ancestry
+    writer.head.sizes[slot % SLOTS] = writer.end
+    writer.head.seals[slot % SLOTS] = writer.ancestry
     writer.head.gen += 1
     try switch_to(ref folder, ref writer.head)
     writer.end = 0
@@ -137,10 +138,11 @@ fn open_head(comptime indexed: usize, folder: ref host.DirectoryAccess) -> OpenE
     return head
 }
 
-fn reopen(comptime indexed: usize, parent: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, clock: time.Clock) -> OpenError!Online {
+fn reopen(comptime ceiling: usize, comptime indexed: usize, parent: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, clock: time.Clock) -> OpenError!Online {
     let slot = try acquire_pin(ref folder)
     defer release_pin(ref folder, slot)
     let head = try open_head(indexed, ref folder)
+    if head.gen > ceiling { fail OpenError.BadHistory }
     mut heap = system_allocator()
     mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
     mut versions = [KEYS]u64 { repeat 0 }
@@ -161,7 +163,7 @@ fn reopen(comptime indexed: usize, parent: ref host.DirectoryAccess, folder: ref
     try dir.sync(ref folder)
     let state = try from_generation(prefix.rows, (head.gen - 1) * SPAN, versions)
     let group = try buffer.fill(mut heap, HEADER + REQUEST * GROUP + FOOTER64, 0 as u8)
-    mut writer = Online { head, state, latest: move latest, group: move group, end: prefix.valid_bytes, ancestry: prefix.ancestry, clock, durations: [MAX]i64 { repeat 0 } }
+    mut writer = Online { ceiling, head, state, latest: move latest, group: move group, end: prefix.valid_bytes, ancestry: prefix.ancestry, clock, durations: [MAX]i64 { repeat 0 } }
     try cutover(mut writer, ref folder)
     // An unpublished checkpoint prevents even creating the successor.
     if writer.head.gen < MAX and writer.state.rows == writer.head.gen * SPAN {
@@ -251,7 +253,7 @@ impl Writer for QueryOnline {
 
 // The caller owns the exclusive writer lock for the entire connection service.
 pub(package) fn open_current(folder: ref host.DirectoryAccess, clock: time.Clock) -> Failure!QueryOnline {
-    let prepared = reopen(0, ref folder, ref folder, clock) catch fail Failure.Storage
+    let prepared = reopen(LEGACY, 0, ref folder, ref folder, clock) catch fail Failure.Storage
     let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
     mut columns = [WIDTH]usize { repeat 0 }
     for i in 0..WIDTH { columns[i] = i }
@@ -262,12 +264,12 @@ pub(package) fn open_current(folder: ref host.DirectoryAccess, clock: time.Clock
     return QueryOnline { writer: move restricted, scratch: move scratch, fatal: false }
 }
 
-fn serve(comptime limit: usize, comptime scoped_keys: usize, comptime queries: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+fn serve(comptime ceiling: usize, comptime limit: usize, comptime scoped_keys: usize, comptime queries: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
     mut heap = system_allocator()
     let lock = try path.parse(mut heap, "VERSIONS.WRITER")
     try file_lock.acquire(ref folder, ref lock)
     defer file_lock.discard(ref folder, ref lock)
-    let prepared = try reopen(0, ref folder, ref folder, clock)
+    let prepared = try reopen(ceiling, 0, ref folder, ref folder, clock)
     try run_writer(limit, scoped_keys, queries, mut door, ref folder, move prepared)
 }
 
@@ -303,7 +305,7 @@ fn run_writer(comptime limit: usize, comptime scoped_keys: usize, comptime queri
     }
 }
 
-fn start(comptime limit: usize, comptime scoped_keys: usize, comptime queries: usize, system: host.Host) -> i32 {
+fn start(comptime ceiling: usize, comptime limit: usize, comptime scoped_keys: usize, comptime queries: usize, system: host.Host) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -312,20 +314,25 @@ fn start(comptime limit: usize, comptime scoped_keys: usize, comptime queries: u
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if SPAN == 0 or SPAN > LIMIT or server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
-    serve(limit, scoped_keys, queries, mut door, clock, ref folder) catch { return 3 }
+    serve(ceiling, limit, scoped_keys, queries, mut door, clock, ref folder) catch { return 3 }
     return 0
 }
 
 pub fn launch(comptime limit: usize, system: host.Host) -> i32 {
-    return start(limit, 0, 0, move system)
+    return start(LEGACY, limit, 0, 0, move system)
+}
+
+// Existing entry points stop at 128 and refuse a newer ACTIVE.
+pub fn launch_retained(system: host.Host) -> i32 {
+    return start(MAX, 0, 0, 0, move system)
 }
 
 pub fn launch_scoped(system: host.Host) -> i32 {
-    return start(0, 4, 0, move system)
+    return start(LEGACY, 0, 4, 0, move system)
 }
 
 pub fn launch_query(system: host.Host) -> i32 {
-    return start(0, 4, 1, move system)
+    return start(LEGACY, 0, 4, 1, move system)
 }
 
 // The indexed fixture requires the parent directory until snapshot load.
@@ -339,7 +346,7 @@ pub fn launch_indexed(system: host.Host) -> i32 {
     let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
     file_lock.acquire(ref folder, ref lock) catch { return 2 }
     defer file_lock.discard(ref folder, ref lock)
-    let prepared = reopen(1, ref system.files, ref folder, clock) catch { return 3 }
+    let prepared = reopen(LEGACY, 1, ref system.files, ref folder, clock) catch { return 3 }
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if SPAN == 0 or SPAN > LIMIT or server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
