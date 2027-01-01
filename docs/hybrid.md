@@ -479,3 +479,14 @@ The [Linux oracle](../benchmarks/test_delta.py) reconstructs rows and
 journal bytes independently, checks every cut of a two-pair frame and
 injects 10 write and sync faults. These process-level checks are separate
 from the fixed fault sweeps and cannot demonstrate power-loss behavior.
+
+## Winner selection across two sorted runs
+
+The [selector](../engine/hybrid/winner.crk) retains the newest version
+of each key at or below a fixed committed LSN. A delete suppresses older
+values. Only after resolving both sources can a predicate see a value.
+The [oracle](../benchmarks/test_winner.py) exercises point, projection
+and grouped COUNT(*) results over up to 8,192 input versions and 128
+groups. The fixture checks column grants and row visibility. Historical
+queries require retained versions. The driver consumes supplied runs
+and does not open a database or advance a journal.
