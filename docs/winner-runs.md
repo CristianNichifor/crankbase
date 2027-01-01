@@ -72,3 +72,14 @@ before discarding covered mutations. The [tests](../benchmarks/test_run_overlay.
 include divergent history with the same final winner. Untouched keys
 still depend on the integrity of derived metadata. This fixture has no
 durable tail, and a process restart loses unpublished changes.
+
+## SQL reader
+
+The pg_runs experiment opens store/WINNERS once per server process.
+A replacement becomes visible on restart. The Simple Query listener
+uses trusted loopback access and fixed column grants. SQL accepts
+nonnegative signed BIGINT keys. Point queries and minimum-LSN fences
+resolve against the pinned file with an empty overlay. Opening validates
+the snapshot. Lookups read pages on demand. A metadata copy per query
+remains in this fixture. See the [native checks](../benchmarks/test_pg_runs.py)
+for the 65,539-key case and failures on damaged files.

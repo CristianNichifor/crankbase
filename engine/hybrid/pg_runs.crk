@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Read-only loopback fixture. The entire service pins one verified CBW1
+// descriptor. Replacing store/WINNERS affects only newly started services.
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "core:server"
+import "col:pgwire"
+import "col:query_context"
+import pg_current.{Session, pg_error, pg_serve}
+import pg_runs_sql.{MAX_BIGINT, read_point}
+import run_overlay.{Tail, start}
+import transport.{WIDTH}
+import winner_runs.{Snapshot, open_file, open_snapshot}
+
+type Reader {
+    file: host.FileAccess
+    snapshot: Snapshot
+    tail: Tail
+    binding: query_context.Binding
+    grant: query_context.QueryContext
+}
+
+impl Session for Reader {
+    fn failed(self: ref Reader) -> bool { return false }
+
+    fn execute_sql(self: mut Reader, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+        if input.len == 0 or input[input.len - 1] != 0 { return try pg_error(mut out, "08P01", "invalid query frame") }
+        let text = input[0..input.len - 1]
+        for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
+        let snapshot = self.snapshot
+        let tail = self.tail
+        let grant = self.grant
+        let binding = self.binding
+        return try read_point(mut self.file, ref snapshot, ref tail, ref grant, binding, text, mut out)
+    }
+}
+
+fn release(reader: Reader) {
+    let file = move reader.file
+    fs.discard(move file)
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
+    let columns = [4]usize { 0, 1, 2, 1499 }
+    let grant = query_context.issue(binding, columns, columns[0..0], 0, MAX_BIGINT + 1) catch { return 1 }
+    mut file = open_file(ref folder) catch { return 3 }
+    let snapshot = open_snapshot(mut file) catch {
+        fs.discard(move file)
+        return 3
+    }
+    let tail = start(ref snapshot)
+    mut reader = Reader { file: move file, snapshot, tail, binding, grant }
+    defer release(move reader)
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    pg_serve(Reader, mut door, clock, ref folder, mut reader) catch { return 3 }
+    return 0
+}
