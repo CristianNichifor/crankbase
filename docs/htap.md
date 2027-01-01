@@ -39,3 +39,18 @@ There is no background export in this run. Scaling requires a persistent
 index beyond 4,096 hot keys, unified CBJ2 and PAX recovery, broader
 column support and concurrent sessions beyond the eight-slot listener.
 Treat the results as visibility and queueing evidence for this workload.
+
+## Indexed scale sweep
+
+Select sql-scale in Benchmarks. Each of 8, 16, 32 and 64 total sessions
+uses half as writers. The mixed schedule adds one verifier and fills the
+remaining slots with grouped readers. The verifier checks each writer-zero
+acknowledgement on another session. The baseline uses just the same writers.
+Each run starts with a fresh indexed store. The workload keeps one Python
+driver CPU separate from the server where supported, reports the actual
+placement and retains all scheduled, dispatch and completion times.
+
+The indexed server allocates buffers for its granted slots, up to 64.
+This is the single-writer compact fixture. The trial does not run online
+export. Differences include server contention and client scheduling.
+The last percentile can equal the maximum at small sample counts.

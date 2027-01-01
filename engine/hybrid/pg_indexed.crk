@@ -16,7 +16,7 @@ import hot_index.{size}
 import index_fence.{parse}
 import index_groups.{respond}
 import indexed_store.{Store, Outcome, STRIDE, open_store, locate, write}
-import pg_current.{Session, pg_error, pg_bind_error, pg_row, starts, pg_serve, PG_CLIENTS}
+import pg_current.{Session, pg_error, pg_bind_error, pg_row, starts, serve_places}
 import transport.{WIDTH}
 
 fn single(out: mut []u8, name: []u8, found: bool, value: u64) -> pgwire.WireError!usize {
@@ -100,8 +100,8 @@ pub fn launch(system: host.Host, anchored: bool) -> i32 {
     mut query = Indexed { store: move store }
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
-    if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { return 2 }
-    pg_serve(Indexed, mut door, clock, ref folder, mut query) catch { return 3 }
+    if server.capacity(door) == 0 or server.capacity(door) > 64 { return 2 }
+    serve_places(Indexed, 64, mut door, clock, ref folder, mut query) catch { return 3 }
     return 0
 }
 
