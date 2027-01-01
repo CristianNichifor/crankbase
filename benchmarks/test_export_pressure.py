@@ -40,3 +40,41 @@ class ExportPressure(unittest.TestCase):
             self.run["samples"][0]["submitted_ns"] = bad
             with self.assertRaises(ValueError):
                 pressure(self.run, self.files)
+
+
+class ExportCoverage(unittest.TestCase):
+    def measure(self, intervals, begin=90, end=200):
+        from export_pressure import coverage
+        samples = [dict(due_ns=0, end_ns=20), dict(due_ns=50, end_ns=70)]
+        names = ["periodic"] * (len(intervals)-3) + ["segment", "index", "manifest"]
+        barriers = [dict(start_ns=a, elapsed_ns=b-a, file=k)
+                    for (a, b), k in zip(intervals, names, strict=True)]
+        return coverage(dict(start_ns=100, samples=samples), dict(start_ns=begin, end_ns=end), barriers)
+
+    def test_straddling_and_late_syncs(self):
+        from export_pressure import render_coverage
+        result = self.measure([(95, 102), (110, 125), (149, 151), (170, 175)])
+        self.assertEqual((result["covered"], result["total"]), (1, 4))
+        self.assertEqual(result["phases"], dict(segment="During arrivals", index="Crossed last wave",
+                                                manifest="After last reply"))
+        self.assertEqual(result["arrivals_ns"], 50)
+        self.assertEqual(result["after_last_reply_ns"], 30)
+        self.assertIn("Partial coverage", " ".join(render_coverage(result)))
+
+    def test_endpoints_and_drain(self):
+        result = self.measure([(100, 150), (150, 165), (169, 180)])
+        self.assertEqual(result["phases"], dict(segment="During arrivals", index="During drain",
+                                                manifest="Crossed last reply"))
+        self.assertEqual(result["covered"], 1)
+
+    def test_export_after_replies(self):
+        result = self.measure([(181, 182), (184, 185), (190, 195)], begin=180)
+        self.assertEqual(result["arrivals_ns"], 0)
+        self.assertEqual(result["after_last_reply_ns"], 20)
+
+    def test_contained(self):
+        from export_pressure import render_coverage
+        result = self.measure([(101, 105), (110, 115), (120, 122)], begin=100, end=130)
+        self.assertEqual(result["covered"], 3)
+        self.assertEqual(result["arrivals_ns"], result["export_ns"])
+        self.assertNotIn("Partial coverage", " ".join(render_coverage(result)))
