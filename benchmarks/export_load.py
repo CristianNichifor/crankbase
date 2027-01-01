@@ -41,7 +41,14 @@ def trial_order(number):
     return [CONTROL, *modes[offset:], *modes[:offset]]
 
 
-def trial(root, parent, compiler, bins, seed, plan, mode):
+def windows(number):
+    # The slot still selects a key modulo 64. With fewer peers each
+    # socket alternates among multiple keys in a fixed, ordered stream.
+    return ([(g.CLIENTS, mode) for mode in trial_order(number)] +
+            [(clients, mode) for clients in (16, 32) for mode in (CONTROL, "sync1_generation")])
+
+
+def trial(root, parent, compiler, bins, seed, plan, clients, mode):
     store = root / "store"
     store.mkdir()
     os.link(parent, store / "j0000000000000001")
@@ -49,12 +56,12 @@ def trial(root, parent, compiler, bins, seed, plan, mode):
     (store / "j0000000000000002").touch()
     children = []
     with (root / "writer").open("xb") as writer, \
-            serve(compiler, bins["online_io"], root, places=g.CLIENTS, stderr=writer,
+            serve(compiler, bins["online_io"], root, places=clients, stderr=writer,
                   stdout=subprocess.DEVNULL, on_start=children.append) as (first, _), ExitStack() as stack:
         first.settimeout(180)
         first.sendall(sustained.packet(0, g.SPAN // g.CLIENTS))
         warm = list(receive(first))
-        peers = stress.connections(first, stack, g.CLIENTS)
+        peers = stress.connections(first, stack, clients)
         pid = children[0].pid
         masks = latency.writer_masks(pid)
         affinity = []
@@ -69,10 +76,18 @@ def trial(root, parent, compiler, bins, seed, plan, mode):
                 require(bg.returncode == 0 and answer == b"1\n", "diagnostic export failed")
     names = ("writer",) if mode == CONTROL else ("writer", "worker")
     traces = [generation_io.parse((root / name).read_bytes()) for name in names]
+    # Restart without instrumentation. Resolve every latest retry and
+    # verify the store still consists of exactly the scheduled groups.
+    retries = bytearray()
     with serve(compiler, bins["online"], root, places=1, stdout=subprocess.DEVNULL) as (peer, _):
+        peer.settimeout(180)
+        for key in range(g.CLIENTS):
+            peer.sendall(sustained.packet(key, 2 * g.SPAN // g.CLIENTS))
+            retries.extend(stress.REPLY.pack(*receive(peer)))
         reopened = g.live(peer, g.SPAN * 2)
-    return dict(mode=mode, run=run, masks=masks, worker=affinity, warm=warm, traces=traces,
-                files=journal_load.files(store), seals=g.seals(store, 2, run), reopened=reopened)
+    return dict(mode=mode, clients=clients, run=run, masks=masks, worker=affinity, warm=warm,
+                traces=traces, retries=retries.hex(), files=journal_load.files(store),
+                seals=g.seals(store, 2, run, clients=clients), reopened=reopened)
 
 
 def collect(work, compiler, bins, seed, plan):
@@ -80,15 +95,15 @@ def collect(work, compiler, bins, seed, plan):
     number = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
     with (work / "parent").open("rb") as source:
         parent_sha256 = file_digest(source, "sha256").hexdigest()
-    for mode in trial_order(number):
+    for clients, mode in windows(number):
         with TemporaryDirectory(dir=work) as folder:
-            trials.append(trial(Path(folder), work / "parent", compiler, bins, seed, plan, mode))
+            trials.append(trial(Path(folder), work / "parent", compiler, bins, seed, plan, clients, mode))
     return dict(seed=stress.digest(seed), parent_sha256=parent_sha256,
                 workflow_number=number, trials=trials)
 
 
-def schedule(run, base):
-    return stress.verify_schedule(run, g.CLIENTS, sustained.PERIOD, g.SPAN,
+def schedule(run, base, clients=g.CLIENTS):
+    return stress.verify_schedule(run, clients, sustained.PERIOD, g.SPAN,
                                   len(sustained.sample_points(g.SPAN)), sustained.DRAIN, base=base)
 
 
@@ -107,8 +122,8 @@ def journal_digest(records, groups, seals, base):
     return journal.hexdigest()
 
 
-def verify_store(item, parent, initial, *, control_hash=None):
-    records, groups = schedule(item["run"], g.SPAN)
+def verify_store(item, parent, initial, *, control_hash=None, clients=g.CLIENTS):
+    records, groups = schedule(item["run"], g.SPAN, clients)
     size, seal = g.metadata(item["seals"], groups, 2)
     if control_hash is None:
         files = {name: parent["files"][name] for name in ("s0000000000000001", "c0000000000000001",
@@ -135,8 +150,10 @@ def targets(p99, baseline):
 
 
 def check_order(data):
-    order = trial_order(data["workflow_number"])
-    require([t["mode"] for t in data["trials"]] == order, "different export order or missing trial")
+    order = windows(data["workflow_number"])
+    require(all(type(t["clients"]) is int for t in data["trials"]) and
+            [(t["clients"], t["mode"]) for t in data["trials"]] == order,
+            "different clients, export order or missing trial")
     previous = 0
     for item in data["trials"]:
         require(len(item["traces"]) == (1 if item["mode"] == CONTROL else 2),
@@ -158,32 +175,40 @@ def render(data, parent, plan):
             journal_digest(records, groups, parent["seals"][0], 0), "different sealed input")
     check_order(data)
     lines = ["### Background export and foreground writes", "",
-             "One instrumented writer control followed by six exports in execution order. "
-             "All seven stores start with the same sealed journal and offered schedule. "
+             "Each client count starts with a writer-only control. All stores start with the same sealed "
+             f"journal. Each socket offers 100 writes/s. Each trial covers {g.SPAN:,} writes over 64 keys. "
+             "All 64 latest retries matched after restart. "
              "Both targets use unrounded client p99 over the full scheduled trial. "
              "A single run cannot isolate cache, scheduler or host effects.", "",
-             "| PAX export policy | Client p50 ms | Client p99 ms | p99 vs writer | <15 ms | <15% increase | Peak writer MiB |",
-             "| --- | ---: | ---: | ---: | --- | --- | ---: |"]
+             "| Clients | PAX export policy | Client p50 ms | Client p99 ms | p99 vs same clients | <15 ms | <15% increase | Peak writer MiB |",
+             "| ---: | --- | ---: | ---: | ---: | --- | --- | ---: |"]
     details = []
     baseline = None
     for item in data["trials"]:
+        clients = item["clients"]
         control = item["mode"] == CONTROL
+        if control:
+            baseline = None
         label, interval = ("Writer only", 0) if control else MODES[item["mode"]]
         latency.check_masks(item["masks"], plan)
         require(item["worker"] == ([] if control else [plan["worker"]]) and
                 item["warm"] == [first["samples"][-g.CLIENTS]["sequence"], g.SPAN],
                 "unexpected exporter affinity or warmup retry")
-        verify_store(item, parent, initial, control_hash=data["parent_sha256"] if control else None)
+        verify_store(item, parent, initial, clients=clients,
+                     control_hash=data["parent_sha256"] if control else None)
         run = item["run"]
+        replies = b"".join(stress.REPLY.pack(s["sequence"], 2 * g.SPAN)
+                           for s in run["samples"][-g.CLIENTS:])
+        require(item["retries"] == replies.hex(), "latest retry differs after restart")
         stats = latency.describe([s["end_ns"] - s["due_ns"] for s in run["samples"]])
         peak = max(m["peak_kib"] for m in run["memory"])
-        lines.append(f"| {label} | {stats['p50_ns']/1e6:.3f} | {stats['p99_ns']/1e6:.3f} | "
+        lines.append(f"| {clients} | {label} | {stats['p50_ns']/1e6:.3f} | {stats['p99_ns']/1e6:.3f} | "
                      f"{targets(stats['p99_ns'], baseline)} | {peak/1024:.2f} |")
         if control:
             writer = generation_io.validate(item["traces"][0])
             wal, _ = generation_io.split_writer(writer, run)
             syncs = generation_io.stats([r for r in wal if r[-1] == generation_io.APPEND])
-            details.append(f"Writer only recorded {syncs['calls']:,} journal syncs. "
+            details.append(f"**{clients} clients** · Writer only recorded {syncs['calls']:,} journal syncs. "
                            f"The longest took {syncs['max_ns']/1e6:.3f} ms.")
             baseline = stats["p99_ns"]
             continue
@@ -191,5 +216,5 @@ def render(data, parent, plan):
         if item["mode"] != "export_generation":
             require(metrics["export_ns"] * 96 * 2**20 >= g.SPAN * 12000 * 10**9,
                     "paced export faster than payload budget")
-        details.append(generation_io.render(metrics, label=label))
+        details.append(generation_io.render(metrics, label=f"{clients} clients · {label}"))
     return "\n".join(lines) + "\n\n" + "\n\n".join(details)

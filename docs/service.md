@@ -394,11 +394,27 @@ that the second journal disappears and compare the live response at
 131,073 before and after restart, including its 63 unchanged keys.
 
 For the interference diagnostic, link the same immutable first journal
-into seven fresh stores. Warm each instrumented writer with the same retry
-and schedule 65,536 new updates. The control runs first without an
-exporter. The other writers each run alongside one exporter. Rotate
-the six policies to the left by `(GITHUB_RUN_NUMBER - 1) % 6`. The initial
-order is unpaced, paced, then paced with 1, 2, 4 and 8 MiB sync intervals.
+into eleven fresh stores. Warm each instrumented writer with the same
+retry and schedule 65,536 new updates. At each client count run a fresh
+writer-only control first. The other writers each run alongside one
+exporter. Keep the ten-millisecond wave interval at all three counts.
+
+| TCP clients | Offered writes/s | Waves | Nominal window | Policies after the control |
+| ---: | ---: | ---: | ---: | --- |
+| 64 | 6,400 | 1,024 | 10.24 s | Six rotated policies |
+| 16 | 1,600 | 4,096 | 40.96 s | Paced with 1 MiB syncs |
+| 32 | 3,200 | 2,048 | 20.48 s | Paced with 1 MiB syncs |
+
+Nominal duration is wave count times period. The last wave falls one
+period before the end. Drain time extends the measured window when
+replies lag. Slot `i` targets key `i % 64` on socket `i % clients`. With
+16 clients each socket cycles over four keys. With 32 it alternates
+between two. All trials therefore touch the same keys in the same version
+order per key. Longer windows give the exporter more time to finish during
+writes, though only the measured interval establishes overlap.
+
+Rotate the six policies to the left by `(GITHUB_RUN_NUMBER - 1) % 6`. The
+initial order is unpaced, paced, then paced with 1, 2, 4 and 8 MiB syncs.
 All paced variants use the same 96 MiB/s payload budget. The 750 MiB
 payload has 749, 374, 187 and 93 intermediate syncs respectively. The
 verifier checks each offset excluding the 80-byte header. The mandatory
@@ -410,14 +426,17 @@ workflow number retain the order. The verifier checks that order and
 the actual writer trace lifetimes.
 
 Reconstruct the first journal from its original ACK order and seals.
-Require its SHA-256 to match the captured input and the control's
+Require its SHA-256 to match the captured input and each control's
 retained first journal after restart. Each export must reproduce the
 same checkpoint files. Reconstruct each successor from its own ACKs and
-captured seals and verify the live view after restart. The seven schedules
-can produce different commit groups.
+captured seals. After each trial restart an uninstrumented writer, retry
+the latest version of all 64 keys, check the exact original sequences and
+high LSN 131,072 and compare the live view with the reply history. Verify
+the resulting files contain no additional writes. Replay older receipts
+from the engine revision recorded in that receipt.
 
 Compare scheduled client p99 over each full foreground trial to the
-writer-only p99. Report the percentage change and test two independent
+writer-only p99 at that client count. Report the change and test two
 targets using integer nanoseconds before rounding for display. The first
 requires p99 below 15 ms. The second requires p99 below 115% of the
 control. A miss remains visible and does not invalidate a correct trace.
