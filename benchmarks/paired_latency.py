@@ -121,14 +121,39 @@ def pair(times):
     return f"{times['p50_ns']/1e6:.3f} / {times['p99_ns']/1e6:.3f}"
 
 
+def slow_request_phases(samples, points):
+    """Return a nonoverlapping latency breakdown for one nearest-rank p99 request."""
+    require(len(samples) == len(points) and samples, "CBJ2 probe samples and observations differ")
+    order = sorted(range(len(samples)), key=lambda i: (samples[i]["end_ns"] - samples[i]["due_ns"], i))
+    index = order[(len(order) * 99 - 1) // 100]
+    sample, point = samples[index], points[index]
+    e2e = sample["end_ns"] - sample["due_ns"]
+    phases = dict(
+        driver=sample["send_ns"] - sample["due_ns"],
+        send_to_read=point["read_ns"] - sample["send_ns"],
+        read_to_send_without_fsync=point["send_ns"] - point["read_ns"] - point["fsync_ns"],
+        fsync=point["fsync_ns"],
+        ack=sample["end_ns"] - point["send_ns"],
+    )
+    require(all(type(value) is int and value >= 0 for value in phases.values()),
+            "negative or invalid CBJ2 request phase")
+    require(sum(phases.values()) == e2e, "CBJ2 request phases do not sum to client latency")
+    return dict(index=index, sequence=sample["sequence"], e2e=e2e, phases=phases)
+
+
+def milliseconds(ns):
+    return f"{ns // 1_000_000}.{ns % 1_000_000:06d}"
+
+
 def render(data, profile, plan):
     waves = WAVES[profile]
     require(data["profile"] == profile and data["period_ns"] == sustained.PERIOD and data["waves"] == waves,
             "changed CBJ2 latency schedule")
     lines = ["### CBJ2 socket and scheduled latency", "", placement(plan), "",
-             "| Peers | Writes per run | Release client | Probe client | Probe server commit | Driver lag | Send to read | ACK delivery | Journal sync |",
+             "| Peers | Writes per run | Release client | Probe client | Probe receive to ACK send return | Driver lag | Send to read | ACK delivery | Journal sync |",
              "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     schedule = [(clients, build) for clients in sustained.CLIENTS for build in BUILDS]
+    slow = []
     for (clients, build), run in zip(schedule, data["runs"], strict=True):
         latency.check_masks(run["masks_before"], plan)
         latency.check_masks(run["masks_after"], plan)
@@ -140,13 +165,32 @@ def render(data, profile, plan):
             times = " | ".join(pair(stats[k]) for k in ("client_e2e", "server_commit", "driver",
                                                        "send_to_read", "ack", "fsync"))
             lines.append(f"| {clients} | {stats['writes']:,} | {control} | {times} |")
+            points = socket_trace.validate(run["trace"], run["samples"], clients, run["start_ns"])
+            slow.append((clients, slow_request_phases(run["samples"], points)))
     lines += ["", f"All times are p50 / p99 in ms. One driver multiplexes all sockets for {waves} waves "
               "at 10 ms intervals. Each release run precedes a separate instrumented run on a fresh store. "
               "Client latency starts at scheduled arrival and ends when the full ACK is read.",
-              "", "Probe server commit spans the first successful receive return through the final ACK send return "
-              "per request. Driver lag ends at the first successful client send attempt. Send to read spans that "
+              "", "Probe receive to ACK send return spans the first successful server receive return through the "
+              "final ACK send return per request. It is an elapsed syscall envelope across two calls, not kernel "
+              "CPU consumed by either syscall. Driver lag ends at the first successful client send attempt. Send to read spans that "
               "attempt through the first server receive return, including any socket backlog. ACK delivery starts "
               "at entry to the final successful server send and ends at client completion, so it overlaps the "
               "server interval. Journal sync is counted "
-              "once per durable group. Percentiles cannot be added. Tracing can change timing and grouping."]
+              "once per durable group. These are elapsed syscall-boundary observations, not kernel CPU time. "
+              "Percentiles cannot be added. Tracing can change timing and grouping.",
+              "", "#### One slow probe request per client count (ms)", "",
+              "Each row follows the same request selected at nearest-rank p99 of scheduled-to-ACK latency. "
+              "The phases are disjoint and their integer nanoseconds sum exactly to that request's end-to-end latency.",
+              "", "| Peers | Sequence | Scheduled to ACK complete | Driver lag | Send to first read | "
+              "Read to ACK send start, excluding fsync | Journal fsync | ACK send start to complete | Phase sum |",
+              "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for clients, record in slow:
+        phases = record["phases"]
+        total = sum(phases.values())
+        lines.append(
+            f"| {clients} | {record['sequence']} | {milliseconds(record['e2e'])} | "
+            f"{milliseconds(phases['driver'])} | {milliseconds(phases['send_to_read'])} | "
+            f"{milliseconds(phases['read_to_send_without_fsync'])} | {milliseconds(phases['fsync'])} | "
+            f"{milliseconds(phases['ack'])} | {milliseconds(total)} |"
+        )
     return "\n".join(lines)

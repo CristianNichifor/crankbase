@@ -39,6 +39,7 @@ beyond generation 128. Keep the online writer and sync policies opt-in.
 | [PostgreSQL wire](pg-extended.md) | Loopback psql, psycopg and pgx over a pinned indexed snapshot | Fixed grants, no login or TLS, one statement and portal, 256 output values |
 | [Hybrid history](hybrid-sql.md) | SQL over a published prefix while the same store accepts authorized writes | Active journal updates require the separate live reader |
 | [Hybrid current SQL](hybrid-sql.md#current-state-queries) | SELECT against the online writer after publication | Trusted CQL1 fixture, four visible keys, separate from pgwire |
+| [Immutable primary index](hybrid.md#immutable-primary-index) | Lookup over 4,096 keys with 64 FIFO slots | Full validation on open, separate from online updates |
 | [Row transactions](row.md) | Bounded local atomic mutation batches, conflicts and pinned reads | Separate from SQL and Hybrid writes |
 
 The [typed catalog](catalog.md) persists additive schema revisions and

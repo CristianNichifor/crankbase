@@ -48,7 +48,10 @@ def receipt():
 class PairedLatency(unittest.TestCase):
     def test_server_and_client_intervals_are_separate(self):
         data = receipt()
-        self.assertIn("distinct reported cores", paired.render(data, "smoke", PLAN))
+        rendered = paired.render(data, "smoke", PLAN)
+        self.assertIn("distinct reported cores", rendered)
+        self.assertIn("One slow probe request", rendered)
+        self.assertIn("0.000500 | 0.000100 | 0.000110 | 0.000100 | 0.000100 | 0.000090 | 0.000500", rendered)
         release, probe = data["runs"]
         self.assertNotIn("server_commit", release["metrics"])
         times = probe["metrics"]
@@ -59,6 +62,22 @@ class PairedLatency(unittest.TestCase):
         self.assertEqual(times["ack"]["p50_ns"], 90)
         self.assertEqual(sum(times["fsync"]["buckets"].values()), 2)
         self.assertEqual(times["fsync"]["p50_ns"], 100)
+
+    def test_slow_breakdown_uses_one_nearest_rank_p99_request(self):
+        data = receipt()
+        run = data["runs"][1]
+        run["samples"][3]["end_ns"] += 1000
+        run["metrics"] = paired.metrics(run, 2, 2, "probe")
+        points = socket_trace.validate(run["trace"], run["samples"], 2, run["start_ns"])
+        breakdown = paired.slow_request_phases(run["samples"], points)
+        self.assertEqual(breakdown["index"], 3)
+        self.assertEqual(breakdown["sequence"], 4)
+        self.assertEqual(breakdown["e2e"], 1500)
+        self.assertEqual(breakdown["phases"], dict(driver=100, send_to_read=110,
+                                                    read_to_send_without_fsync=100, fsync=100, ack=1090))
+        self.assertEqual(sum(breakdown["phases"].values()), breakdown["e2e"])
+        self.assertIn("0.001500 | 0.000100 | 0.000110 | 0.000100 | 0.000100 | 0.001090 | 0.001500",
+                      paired.render(data, "smoke", PLAN))
 
     def test_rejects_mismatched_results_and_evidence(self):
         data = receipt()

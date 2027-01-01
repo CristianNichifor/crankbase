@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Canonical codec for the batch C immutable ROWS file and its PRIMARY index.
+module key_codec
+import "core:binary"
+import "base:mem"
+import layout.{SEED, hash_from}
+
+pub const FRAME: usize = 12020
+pub const MAX_ROWS: usize = 8192
+pub const MAX_KEYS: usize = 4096
+pub const INDEX_HEADER: usize = 32
+pub const ENTRY_BYTES: usize = 32
+pub const INDEX_FOOTER: usize = 8
+// LE bytes: "CBIX0001".
+pub const INDEX_MAGIC: u64 = 0x3130303058494243
+
+pub error CodecError {
+    include binary.Error,
+    BadRows,
+    BadIndex,
+    BufferTooSmall,
+}
+
+pub type Entry { key: u64, version: u64, ordinal: u64, frame_hash: u64 }
+pub type Index { rows: usize, unique: usize, rows_hash: u64 }
+
+pub fn validate_frame(frame: []u8, ordinal: usize) -> CodecError!void {
+    if frame.len != FRAME or ordinal == 0 or ordinal > MAX_ROWS or frame[0..4] != "CBU1" or
+    try binary.read_u16(frame, 4, binary.Endian.Little) != 1500 or
+    try binary.read_u16(frame, 6, binary.Endian.Little) != 0 or
+    try binary.read_u32(frame, 8, binary.Endian.Little) != 1 or
+    try binary.read_u64(frame, 12, binary.Endian.Little) != ordinal as u64 {
+        fail CodecError.BadRows
+    }
+    if try binary.read_u64(frame, 28, binary.Endian.Little) == 0 { fail CodecError.BadRows }
+}
+
+// Streaming builders can retain only the latest tuple per key and pass this
+// sorted span directly, avoiding a second history-sized allocation.
+pub fn encode_entries(entries: []Entry, row_count: usize, rows_hash: u64, dest: mut []u8) -> CodecError!usize {
+    if row_count == 0 or row_count > MAX_ROWS or entries.len == 0 or entries.len > MAX_KEYS or entries.len > row_count { fail CodecError.BadIndex }
+    for i in 0..entries.len {
+        if entries[i].version == 0 or entries[i].ordinal == 0 or entries[i].ordinal > row_count as u64 or
+        (i > 0 and entries[i - 1].key >= entries[i].key) { fail CodecError.BadIndex }
+    }
+    let size = INDEX_HEADER + entries.len * ENTRY_BYTES + INDEX_FOOTER
+    if dest.len < size { fail CodecError.BufferTooSmall }
+    let w0 = try binary.write_u64(mut dest, 0, INDEX_MAGIC, binary.Endian.Little)
+    let w1 = try binary.write_u64(mut dest, 8, row_count as u64, binary.Endian.Little)
+    let w2 = try binary.write_u64(mut dest, 16, entries.len as u64, binary.Endian.Little)
+    let w3 = try binary.write_u64(mut dest, 24, rows_hash, binary.Endian.Little)
+    for i in 0..entries.len {
+        let at = INDEX_HEADER + i * ENTRY_BYTES
+        let e = entries[i]
+        let x0 = try binary.write_u64(mut dest, at, e.key, binary.Endian.Little)
+        let x1 = try binary.write_u64(mut dest, at + 8, e.version, binary.Endian.Little)
+        let x2 = try binary.write_u64(mut dest, at + 16, e.ordinal, binary.Endian.Little)
+        let x3 = try binary.write_u64(mut dest, at + 24, e.frame_hash, binary.Endian.Little)
+    }
+    let digest = hash_from(SEED, dest[0..size - INDEX_FOOTER])
+    let footer = try binary.write_u64(mut dest, size - INDEX_FOOTER, digest, binary.Endian.Little)
+    return size
+}
+
+pub fn decode_index(data: []u8, expected_rows: usize) -> CodecError!Index {
+    if data.len < INDEX_HEADER + ENTRY_BYTES + INDEX_FOOTER or
+    try binary.read_u64(data, 0, binary.Endian.Little) != INDEX_MAGIC {
+        fail CodecError.BadIndex
+    }
+    let source_rows = try binary.read_u64(data, 8, binary.Endian.Little)
+    let unique = try binary.read_u64(data, 16, binary.Endian.Little)
+    let rows_hash = try binary.read_u64(data, 24, binary.Endian.Little)
+    if source_rows == 0 or source_rows > MAX_ROWS as u64 or unique == 0 or unique > MAX_KEYS as u64 or
+    data.len != INDEX_HEADER + unique as usize * ENTRY_BYTES + INDEX_FOOTER or
+    source_rows != expected_rows as u64 or unique > source_rows or
+    try binary.read_u64(data, data.len - INDEX_FOOTER, binary.Endian.Little) != hash_from(SEED, data[0..data.len - INDEX_FOOTER]) {
+        fail CodecError.BadIndex
+    }
+    mut previous_key: u64 = 0
+    for i in 0..unique as usize {
+        let current = try entry(data, i)
+        if current.ordinal == 0 or current.ordinal > source_rows or current.version == 0 or
+        (i > 0 and current.key <= previous_key) {
+            fail CodecError.BadIndex
+        }
+        previous_key = current.key
+    }
+    return Index { rows: source_rows as usize, unique: unique as usize, rows_hash: rows_hash }
+}
+
+pub fn entry(data: []u8, at: usize) -> CodecError!Entry {
+    if at >= MAX_KEYS or data.len < INDEX_HEADER + (at + 1) * ENTRY_BYTES + INDEX_FOOTER { fail CodecError.BadIndex }
+    let start = INDEX_HEADER + at * ENTRY_BYTES
+    return Entry {
+        key: try binary.read_u64(data, start, binary.Endian.Little),
+        version: try binary.read_u64(data, start + 8, binary.Endian.Little),
+        ordinal: try binary.read_u64(data, start + 16, binary.Endian.Little),
+        frame_hash: try binary.read_u64(data, start + 24, binary.Endian.Little),
+    }
+}
+
+pub fn frame_checksum(frame: []u8) -> CodecError!u64 {
+    if frame.len != FRAME { fail CodecError.BadRows }
+    return hash_from(SEED, frame)
+}
+
+pub fn validate_entry_frame(frame: []u8, item: Entry) -> CodecError!void {
+    try validate_frame(frame, item.ordinal as usize)
+    if try binary.read_u64(frame, 20, binary.Endian.Little) != item.key or
+    try binary.read_u64(frame, 28, binary.Endian.Little) != item.version or
+    hash_from(SEED, frame) != item.frame_hash { fail CodecError.BadIndex }
+}
+
+fn rejects_entry_frame(frame: []u8, item: Entry) -> bool {
+    validate_entry_frame(frame, item) catch { return true }
+    return false
+}
+
+test "streamed primary entry encoding round trips and binds the frame" {
+    mut heap = system_allocator()
+    mut frame = try buffer.fill(mut heap, FRAME, 0 as u8)
+    frame[0] = 'C'
+    frame[1] = 'B'
+    frame[2] = 'U'
+    frame[3] = '1'
+    let width = try binary.write_u16(mut frame, 4, 1500, binary.Endian.Little)
+    let count = try binary.write_u32(mut frame, 8, 1, binary.Endian.Little)
+    let seq = try binary.write_u64(mut frame, 12, 1, binary.Endian.Little)
+    let key = try binary.write_u64(mut frame, 20, 0xffffffffffffffff, binary.Endian.Little)
+    let version = try binary.write_u64(mut frame, 28, 1, binary.Endian.Little)
+    try validate_frame(frame, 1)
+    let item = Entry { key: 0xffffffffffffffff, version: 1, ordinal: 1, frame_hash: hash_from(SEED, frame) }
+    mut index_bytes = [INDEX_HEADER + ENTRY_BYTES + INDEX_FOOTER]u8 { repeat 0 }
+    let size = try encode_entries([1]Entry { item }, 1, hash_from(SEED, frame), mut index_bytes)
+    let decoded = try decode_index(index_bytes[0..size], 1)
+    assert_equal(decoded.rows, 1)
+    assert_equal(decoded.unique, 1)
+    let read = try entry(index_bytes[0..size], 0)
+    assert_equal(read.key, item.key)
+    assert_equal(read.version, item.version)
+    assert_equal(read.ordinal, item.ordinal)
+    assert_equal(read.frame_hash, item.frame_hash)
+    try validate_entry_frame(frame, read)
+    frame[44] = 1
+    assert(rejects_entry_frame(frame, read))
+}
