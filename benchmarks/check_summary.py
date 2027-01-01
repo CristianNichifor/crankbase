@@ -31,7 +31,7 @@ CHECKS = {
     "pages": "Native page operations against seeded rows",
     "query": "Queries over prebuilt pages",
     "snapshots": "Snapshot reopen and rejection of corrupt files",
-    "index": "Selective reads and interrupted index publication",
+    "index": "Selective reads, authorized SQL and interrupted index publication",
     "append": "Column append, retry and crash recovery",
     "ingest": "Indexed append across index and manifest publication",
     "column_session": "Streaming Column writer recovery across batches",

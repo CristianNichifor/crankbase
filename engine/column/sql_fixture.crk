@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Read-only test host. The fixture fixes the identity, grants and row
+// range outside the query. It does not authenticate remote clients.
+import "core:dir"
+import "core:host"
+import "core:io"
+import crc_wide.{TABLE_WORDS, init}
+import layout.{MAX_SEGMENTS, Segment}
+import pax.{COLUMNS}
+import projection.{open_snapshot}
+import query_context.{Binding, issue}
+import sql.{MAX_SQL_BYTES, bind}
+import sql_execute.{ExecError, MAX_OUTPUT, execute}
+
+fn main(system: host.Host) -> i32 {
+    mut statement = [MAX_SQL_BYTES + 1]u8 { repeat 0 }
+    mut used: usize = 0
+    while used < statement.len {
+        let n = io.read(ref system.stdin, mut statement[used..]) catch { return 1 }
+        if n == 0 { break }
+        used += n
+    }
+    if used > MAX_SQL_BYTES { return 1 }
+    let folder = dir.read_only(ref system.files) catch { return 1 }
+    defer dir.discard(move folder)
+    mut heap = system_allocator()
+    let empty = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX_SEGMENTS]Segment { repeat empty }
+    mut checks = buffer.fill(mut heap, MAX_SEGMENTS * COLUMNS, 0 as u32) catch { return 1 }
+    let manifest = open_snapshot(ref folder, mut entries, mut checks) catch { return 1 }
+    let binding = Binding { tenant: 1, subject: 2, epoch: 3, snapshot: manifest.count as u64, width: manifest.width }
+    let grants = [2]usize { 0, 1 }
+    let ctx = issue(binding, grants, grants[0..0], 1, 2049) catch { return 1 }
+    let plan = bind(statement[0..used], manifest.width) catch { return 1 }
+    mut table = [TABLE_WORDS]u32 { repeat 0 }
+    init(mut table)
+    mut output = [MAX_OUTPUT]u64 { repeat 77 }
+    let result = execute(ref folder, manifest, entries, checks, table, ref ctx, binding, plan, mut output) catch |why| {
+        for word in output { if word != 77 { return 6 } }
+        if why == ExecError.Denied { return 2 }
+        if why == ExecError.Overflow { return 3 }
+        if why == ExecError.Capacity { return 4 }
+        return 5
+    }
+    if result.is_null {
+        print("NULL")
+    } else {
+        for i in 0..result.rows { print(output[i]) }
+    }
+    return 0
+}

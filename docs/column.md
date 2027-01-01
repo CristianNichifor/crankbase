@@ -8,6 +8,8 @@ followed by LF and EOF, or the exact preset `scale-sim` followed by LF and EOF.
 It rejects leading zeros, signs and extra bytes before
 allocating the page. Errors return status 1 with empty stdout.
 
+See [authorized SQL execution](sql-execution.md) for the read-only indexed snapshot fixture.
+
 ## Reproduce the check
 
 Use Linux with Git, Python 3.14, Clang 22 on PATH and GNU time. From the
