@@ -96,3 +96,20 @@ allow 64 binary columns of up to 65,535 bytes each plus their offsets.
 This fixture has a different memory budget from the generated scan.
 The publication cases inject a rename error and kill the process on
 either side of rename. They do not simulate device power loss.
+
+## Range masks over stored unsigned values
+
+Send `range` followed by a newline and three little-endian u64 words
+for column ID, inclusive lower bound and inclusive upper bound.
+The 40-byte response holds a u64 match count and four u64 mask words.
+Bit zero of the first word is row zero. NULL never matches. A reversed
+range returns no matches after validation.
+
+The [predicate](../engine/column/density_filter.crk) visits numeric
+blocks in their encoded form. It tracks minimum, maximum and run count
+to enforce the encoder's canonical choice. No full vector of decoded
+integers is needed. Failure leaves the caller's mask unchanged. The
+page reader still reads and checks every block, including unrequested
+columns. The range command allocates the encoded page buffer and a
+fixed-size request. Normal put, get and col retain their original
+buffers. No latency or throughput qualification is implied.

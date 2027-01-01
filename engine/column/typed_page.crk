@@ -10,7 +10,7 @@ import "core:path"
 import catalog.{MAX_CATALOG_BYTES, empty_catalog}
 import catalog_store.{read}
 import layout.{SEED}
-import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, pack, unpack, hash_from}
+import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, Range, filter_page, pack, unpack, hash_from}
 
 // Reserve four bytes for the command and one extra byte to detect overflow.
 const LIMIT: usize = MAX_RAW_BYTES + 4
@@ -58,20 +58,32 @@ fn publish(folder: ref host.DirectoryAccess, request: mut []u8, used_bytes: usiz
 
 fn main(system: host.Host) -> i32 {
     mut heap = system_allocator()
-    mut raw = buffer.fill(mut heap, LIMIT + 1, 0 as u8) catch { return 1 }
+    mut prefix = [4]u8 { repeat 0 }
     mut used: usize = 0
+    while used < prefix.len {
+        let n = io.read(ref system.stdin, mut prefix[used..]) catch { return 1 }
+        if n == 0 { return 1 }
+        used += n
+    }
+    // A range needs only its fixed request and the encoded page.
+    let filtering = prefix == "rang"
+    mut capacity = LIMIT + 1
+    if filtering { capacity = 31 }
+    mut raw = buffer.fill(mut heap, capacity, 0 as u8) catch { return 1 }
+    for i in 0..prefix.len { raw[i] = prefix[i] }
     while used < raw.len {
         let n = io.read(ref system.stdin, mut raw[used..]) catch { return 1 }
         if n == 0 { break }
         used += n
     }
-    if used < 4 or used > LIMIT { return 1 }
+    if used == capacity { return 1 }
+    if filtering and (used != 30 or raw[0..6] != "range\n") { return 1 }
     mut page = buffer.fill(mut heap, MAX_PAGE_BYTES, 0 as u8) catch { return 1 }
     if raw[0..4] == "put\n" {
         return publish(ref system.files, mut raw[0..LIMIT], used, mut page)
     }
     let single = raw[0..4] == "col\n" and used == 12
-    if !single and (raw[0..4] != "get\n" or used != 4) { return 1 }
+    if !filtering and !single and (raw[0..4] != "get\n" or used != 4) { return 1 }
     let id = binary.read_u64(raw, 4, binary.Endian.Little) catch { return 1 }
     mut schema = empty_catalog()
     mut stored = [MAX_CATALOG_BYTES]u8 { repeat 0 }
@@ -80,6 +92,20 @@ fn main(system: host.Host) -> i32 {
     let size = read_page(ref system.files, mut page)
     if size == 0 or size > page.len { return 1 }
     let digest = hash_from(SEED, stored[0..length])
+    if filtering {
+        let column = binary.read_u64(raw, 6, binary.Endian.Little) catch { return 1 }
+        let lower = binary.read_u64(raw, 14, binary.Endian.Little) catch { return 1 }
+        let upper = binary.read_u64(raw, 22, binary.Endian.Little) catch { return 1 }
+        let predicate = Range { id: column, lower, upper }
+        let selected = filter_page(ref schema, digest, page[0..size], predicate) catch { return 1 }
+        mut reply = [40]u8 { repeat 0 }
+        let first = binary.write_u64(mut reply, 0, selected.count as u64, binary.Endian.Little) catch { return 1 }
+        for i in 0..4 {
+            let at = binary.write_u64(mut reply, first + i * 8, selected.mask[i], binary.Endian.Little) catch { return 1 }
+        }
+        io.write_stream(ref system.stdout, reply) catch { return 1 }
+        return 0
+    }
     let total = unpack(ref schema, digest, page[0..size], mut raw) catch { return 1 }
     if !single {
         io.write_stream(ref system.stdout, raw[0..total]) catch { return 1 }

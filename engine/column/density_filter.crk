@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module density_filter
+import "core:binary"
+import density.{canonical_tag, cb_density_decode, cb_density_encode}
+import layout.{mix, SEED}
+import packed_words.{payload_words, width_mask, unpack_value}
+import pax.{PAGE_ROWS}
+
+const ZERO: usize = 0
+const PLAIN: usize = 64
+const CONSTANT: usize = 65
+const RUNS: usize = 66
+const FRAME: usize = 66
+const MASK_WORDS: usize = PAGE_ROWS / 64
+
+pub error FilterError {
+    include binary.Error,
+    BadRows,
+    BadShape,
+    BadChecksum,
+    BadEncoding,
+    BadNulls,
+    BadCapacity,
+}
+
+type Scan { rows: usize, tag: usize, payload: []u64 }
+type Stats { low: u64, high: u64, runs: usize, previous: u64, matched: usize }
+
+fn checksum(words: []u64) -> u64 {
+    mut state = SEED
+    for word in words { state = mix(state, word) }
+    return state
+}
+
+fn null_at(nulls: []u8, row: usize) -> bool {
+    return (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0
+}
+
+fn scan_header(encoded: []u64, nulls: []u8, mask: []u64) -> FilterError!Scan {
+    if encoded.len < 2 { fail FilterError.BadShape }
+    let rows_word = encoded[0] >> 8
+    if rows_word == 0 or rows_word > PAGE_ROWS as u64 { fail FilterError.BadRows }
+    let rows = rows_word as usize
+    if nulls.len != (rows + 7) / 8 { fail FilterError.BadNulls }
+    if mask.len != MASK_WORDS { fail FilterError.BadCapacity }
+    let remainder = rows % 8
+    if remainder != 0 {
+        let allowed = ((1 as u8) << (remainder as u8)) - 1
+        if (nulls[nulls.len - 1] & ~allowed) != 0 { fail FilterError.BadNulls }
+    }
+    if encoded.len > rows + 2 { fail FilterError.BadShape }
+    let end = encoded.len - 1
+    if encoded[end] != checksum(encoded[0..end]) { fail FilterError.BadChecksum }
+    let tag = (encoded[0] & 255) as usize
+    return Scan { rows, tag, payload: encoded[1..end] }
+}
+
+fn record(row: usize, value: u64, nulls: []u8, lower: u64, upper: u64, staged: mut []u64, stats: mut Stats) -> FilterError!void {
+    // Physical zero placeholders for NULL participate in the density choice.
+    if value < stats.low { stats.low = value }
+    if value > stats.high { stats.high = value }
+    if row == 0 or value != stats.previous { stats.runs += 1 }
+    stats.previous = value
+    if null_at(nulls, row) {
+        if value != 0 { fail FilterError.BadNulls }
+        return
+    }
+    if lower <= upper and value >= lower and value <= upper {
+        staged[row / 64] |= (1 as u64) << ((row % 64) as u64)
+        stats.matched += 1
+    }
+}
+
+fn visit_bits(rows: usize, payload: []u64, base: u64, width: usize, nulls: []u8, lower: u64, upper: u64, staged: mut []u64, stats: mut Stats) -> FilterError!void {
+    if width == 0 or width >= 64 or payload.len != payload_words(rows, width) { fail FilterError.BadShape }
+    let used = rows * width % 64
+    if used != 0 and payload[payload.len - 1] >> (used as u64) != 0 { fail FilterError.BadEncoding }
+    let mask = width_mask(width)
+    let limit = int.max_value(u64) - base
+    for row in 0..rows {
+        let delta = unpack_value(payload, row, width, mask)
+        if delta > limit { fail FilterError.BadEncoding }
+        try record(row, base + delta, nulls, lower, upper, mut staged, mut stats)
+    }
+    // A frame must use the actual minimum. The shared tag check below
+    // enforces the exact bit width as well as the winning codec.
+    if base != 0 and base != stats.low { fail FilterError.BadEncoding }
+}
+
+fn visit_runs(rows: usize, payload: []u64, nulls: []u8, lower: u64, upper: u64, staged: mut []u64, stats: mut Stats) -> FilterError!void {
+    if payload.len == 0 or payload.len >= rows or payload.len % 2 != 0 { fail FilterError.BadShape }
+    mut remaining = rows
+    mut offset: usize = 0
+    mut i: usize = 0
+    while i < payload.len {
+        let count = payload[i]
+        let value = payload[i + 1]
+        if count == 0 or count > remaining as u64 { fail FilterError.BadEncoding }
+        if i > 0 and value == stats.previous { fail FilterError.BadEncoding }
+        let end = offset + count as usize
+        for row in offset..end { try record(row, value, nulls, lower, upper, mut staged, mut stats) }
+        remaining -= count as usize
+        offset = end
+        i += 2
+    }
+    if remaining != 0 { fail FilterError.BadEncoding }
+}
+
+// Select matching non-NULL rows from a checksummed density block without
+// expanding its values. Four u64 words cover all 256 row positions.
+// Validation and selection stage privately so mask is untouched on error.
+pub fn select_range(encoded: []u64, nulls: []u8, lower: u64, upper: u64, mask: mut []u64) -> FilterError!usize {
+    let block = try scan_header(encoded, nulls, mask)
+    let end = encoded.len - 1
+    let tag = block.tag
+    mut staged = [MASK_WORDS]u64 { repeat 0 }
+    mut stats = Stats { low: int.max_value(u64), high: 0, runs: 0, previous: 0, matched: 0 }
+
+    if tag == ZERO {
+        if block.payload.len != 0 { fail FilterError.BadShape }
+        for row in 0..block.rows { try record(row, 0, nulls, lower, upper, mut staged, mut stats) }
+    } else if tag == CONSTANT {
+        if block.payload.len != 1 or block.payload[0] == 0 { fail FilterError.BadShape }
+        for row in 0..block.rows { try record(row, block.payload[0], nulls, lower, upper, mut staged, mut stats) }
+    } else if tag == PLAIN {
+        if block.payload.len != block.rows { fail FilterError.BadShape }
+        for row in 0..block.rows { try record(row, block.payload[row], nulls, lower, upper, mut staged, mut stats) }
+    } else if tag == RUNS {
+        try visit_runs(block.rows, block.payload, nulls, lower, upper, mut staged, mut stats)
+    } else if tag > FRAME and tag <= FRAME + 63 {
+        if block.payload.len < 2 or block.payload[0] == 0 { fail FilterError.BadShape }
+        try visit_bits(block.rows, block.payload[1..], block.payload[0], tag - FRAME, nulls, lower, upper, mut staged, mut stats)
+    } else if tag > ZERO and tag < PLAIN {
+        try visit_bits(block.rows, block.payload, 0, tag, nulls, lower, upper, mut staged, mut stats)
+    } else {
+        fail FilterError.BadShape
+    }
+
+    let expected = canonical_tag(block.rows, stats.low, stats.high, stats.runs) catch fail FilterError.BadEncoding
+    if tag != expected { fail FilterError.BadEncoding }
+    for i in 0..MASK_WORDS { mask[i] = staged[i] }
+    return stats.matched
+}
+
+fn expected_mask(values: []u64, nulls: []u8, lower: u64, upper: u64, mask: mut []u64) -> usize {
+    mut matched: usize = 0
+    for i in 0..values.len {
+        if null_at(nulls, i) { continue }
+        if lower <= upper and values[i] >= lower and values[i] <= upper {
+            mask[i / 64] |= (1 as u64) << ((i % 64) as u64)
+            matched += 1
+        }
+    }
+    return matched
+}
+
+fn check_case(values: []u64, nulls: []u8, lower: u64, upper: u64) -> bool {
+    mut encoded = [258]u64 { repeat 0 }
+    let size = cb_density_encode(values, mut encoded) catch { return false }
+    mut actual = [MASK_WORDS]u64 { repeat 0 }
+    mut expected = [MASK_WORDS]u64 { repeat 0 }
+    let count = select_range(encoded[0..size], nulls, lower, upper, mut actual) catch { return false }
+    let reference = expected_mask(values, nulls, lower, upper, mut expected)
+    if count != reference { return false }
+    for i in 0..MASK_WORDS { if actual[i] != expected[i] { return false } }
+    return true
+}
+
+fn selection_rejected(encoded: []u64, nulls: []u8, lower: u64, upper: u64, output: mut []u64, expected: FilterError) -> bool {
+    let matched = select_range(encoded, nulls, lower, upper, mut output) catch |why| { return why == expected }
+    return false
+}
+
+test "zero, constant, plain and inclusive bounds" {
+    let zero = [8]u64 { repeat 0 }
+    let clear = [1]u8 { 0 }
+    assert(check_case(zero, clear, 0, 0))
+    assert(check_case(zero, clear, 1, int.max_value(u64)))
+    assert(check_case([1]u64 { 12 }, clear, 12, 12))
+    let constant = [8]u64 { repeat 12 }
+    assert(check_case(constant, clear, 12, 12))
+    assert(check_case(constant, clear, 11, 12))
+    let plain = [4]u64 { 0, 0x1111111111111111, 0x2222222222222222, 0x3333333333333333 }
+    assert(check_case(plain, clear, 0x1111111111111111, 0x2222222222222222))
+}
+
+test "run, packed and framed blocks visit values without expansion" {
+    let runs = [8]u64 { 1, 1, 1, 1, int.max_value(u64), int.max_value(u64), int.max_value(u64), int.max_value(u64) }
+    let clear = [1]u8 { 0 }
+    assert(check_case(runs, clear, int.max_value(u64), int.max_value(u64)))
+    mut packed = [16]u64 { repeat 0 }
+    for i in 0..16 { packed[i] = (i % 7) as u64 }
+    assert(check_case(packed, [2]u8 { 0, 0 }, 3, 5))
+    mut framed = [8]u64 { repeat 0 }
+    for i in 0..8 { framed[i] = (1 as u64 << 50) + (i % 2) as u64 }
+    assert(check_case(framed, clear, (1 as u64 << 50), (1 as u64 << 50) + 1))
+}
+
+test "NULL rows never match and reversed bounds return an empty mask" {
+    let values = [8]u64 { 0, 1, 0, 3, 4, 5, 6, 7 }
+    let nulls = [1]u8 { 0b00000101 }
+    mut encoded = [10]u64 { repeat 0 }
+    let size = try cb_density_encode(values, mut encoded)
+    mut mask = [MASK_WORDS]u64 { repeat 99 }
+    let matched = try select_range(encoded[0..size], nulls, 0, 4, mut mask)
+    assert(matched == 3)
+    assert(mask[0] == 0b00011010)
+    for i in 1..MASK_WORDS { assert(mask[i] == 0) }
+    let empty = try select_range(encoded[0..size], nulls, 9, 2, mut mask)
+    assert(empty == 0)
+    for word in mask { assert(word == 0) }
+}
+
+test "malformed checksum, null padding and nonzero null slots leave mask unchanged" {
+    let values = [8]u64 { 0, 1, 2, 3, 4, 5, 6, 7 }
+    mut encoded = [10]u64 { repeat 0 }
+    let size = try cb_density_encode(values, mut encoded)
+    mut output = [MASK_WORDS]u64 { repeat 0xfeedface }
+    let before = output
+    encoded[size - 1] ^= 1
+    assert(selection_rejected(encoded[0..size], [1]u8 { 0 }, 0, 7, mut output, FilterError.BadChecksum))
+    for i in 0..MASK_WORDS { assert(output[i] == before[i]) }
+
+    encoded[size - 1] ^= 1
+    assert(selection_rejected(encoded[0..size], [1]u8 { 0x80 }, 0, 7, mut output, FilterError.BadNulls))
+    for i in 0..MASK_WORDS { assert(output[i] == before[i]) }
+
+    mut with_null_value = [8]u64 { 0, 1, 2, 3, 4, 5, 6, 7 }
+    with_null_value[2] = 9
+    let invalid = try cb_density_encode(with_null_value, mut encoded)
+    assert(selection_rejected(encoded[0..invalid], [1]u8 { 0x04 }, 0, 9, mut output, FilterError.BadNulls))
+    for i in 0..MASK_WORDS { assert(output[i] == before[i]) }
+}
+
+test "equivalent plain values decode but filtering requires canonical tags" {
+    let source = [4]u64 { 0, 1, 2, 3 }
+    mut plain = [6]u64 { 1088, 0, 1, 2, 3, 0 }
+    let seal = checksum(plain[0..5])
+    plain[5] = seal
+    mut decoded = [4]u64 { repeat 99 }
+    try cb_density_decode(plain, mut decoded)
+    assert(decoded == source)
+    let nulls = [1]u8 { 1 }
+    assert(check_case(source, nulls, 0, 3))
+    mut mask = [MASK_WORDS]u64 { repeat 0xfeedface }
+    let before = mask
+    assert(selection_rejected(plain, nulls, 0, 3, mut mask, FilterError.BadEncoding))
+    assert(mask == before)
+}
+
+test "valid widths and maximal runs can still lose the density choice" {
+    // Packing eight ones ties the constant codec, which wins ties.
+    mut bits = [3]u64 { 2049, 255, 0 }
+    let bits_seal = checksum(bits[0..2])
+    bits[2] = bits_seal
+    // Two maximal runs cost more than a single one-bit payload.
+    mut runs = [6]u64 { 2114, 4, 0, 4, 1, 0 }
+    let runs_seal = checksum(runs[0..5])
+    runs[5] = runs_seal
+    // Alternating 1 and 2 fit one two-bit word without a frame base.
+    mut frame = [4]u64 { 2115, 1, 170, 0 }
+    let frame_seal = checksum(frame[0..3])
+    frame[3] = frame_seal
+    let nulls = [1]u8 { 0 }
+    mut mask = [MASK_WORDS]u64 { repeat 99 }
+    let before = mask
+    assert(selection_rejected(bits, nulls, 0, 2, mut mask, FilterError.BadEncoding))
+    assert(selection_rejected(runs, nulls, 0, 2, mut mask, FilterError.BadEncoding))
+    assert(selection_rejected(frame, nulls, 0, 2, mut mask, FilterError.BadEncoding))
+    assert(mask == before)
+}
+
+test "frame base must be an observed minimum and never overflow" {
+    let high = int.max_value(u64)
+    // Deltas 1 and 3 still need two bits after subtracting their minimum.
+    // The width check alone cannot reject this alternate base.
+    mut frame = [4]u64 { 2116, high - 3, 0xdddd, 0 }
+    let seal = checksum(frame[0..3])
+    frame[3] = seal
+    let nulls = [1]u8 { 0 }
+    mut mask = [MASK_WORDS]u64 { repeat 99 }
+    let before = mask
+    assert(selection_rejected(frame, nulls, 0, high, mut mask, FilterError.BadEncoding))
+    frame[1] = high - 2
+    let changed = checksum(frame[0..3])
+    frame[3] = changed
+    assert(selection_rejected(frame, nulls, 0, high, mut mask, FilterError.BadEncoding))
+    assert(mask == before)
+}
