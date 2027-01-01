@@ -19,12 +19,14 @@ from unittest.mock import patch
 
 SPAN = 8
 SLOTS = 16
+SYNC_UNIT = 128 * 1024
+SYNC_MODES = (4, 8)
 LIVE = struct.pack("<4sHHIQ", b"CBL1", 1500, 0, 0, 0) + bytes(12000)
 
 
 def build(compiler, out):
     # Keep the real 1,500-column records, page size and journal codec. Only
-    # shorten the generation boundary to make the crash schedule affordable.
+    # shorten the generation boundary and, for fault builds, sync interval.
     root = Path(__file__).resolve().parents[1] / "engine"
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as directory:
@@ -33,8 +35,9 @@ def build(compiler, out):
         shutil.copytree(root / "column", src.parent / "column")
         replace_once(src / "generations.crk", "pub const SPAN: usize = 65536",
                      f"pub const SPAN: usize = {SPAN}")
-        for entry in ("online", "export_generation", "pinned_current", "paced_generation"):
-            target = out / entry
+
+        def compile_entry(entry, suffix=""):
+            target = out / (entry + suffix)
             subprocess.run([sys.executable, compiler / "crank", "build", src / f"{entry}.crk",
                             "--target", "native", "--release", "--memory-limit", "8MiB", "-o", target],
                            stdout=sys.stderr, timeout=180, check=True)
@@ -45,6 +48,16 @@ def build(compiler, out):
                                 "-Wl,--wrap=send",
                                 "-lm", "-o", target / "gate"],
                                timeout=120, check=True)
+
+        modes = [f"sync{n}_generation" for n in SYNC_MODES]
+        for entry in ("online", "export_generation", "pinned_current", "paced_generation", *modes):
+            compile_entry(entry)
+        # A padded page is smaller than either production interval. Use
+        # smaller intervals to hit multiple syncs within the same page.
+        replace_once(src / "journal_pax.crk", "const MIB: usize = 1048576",
+                     f"const MIB: usize = {SYNC_UNIT}")
+        for entry in modes:
+            compile_entry(entry, "_short")
 
 
 def rows(high):
@@ -275,6 +288,74 @@ class Generations(unittest.TestCase):
                 self.assertFalse(self.journal(1).exists())
                 with self.writer() as (peer, _):
                     self.retry(peer, SPAN + 2)
+
+    def sync_trace(self, mode, *, short=False, fault=""):
+        name = f"sync{mode}_generation" + ("_short" if short else "")
+        result = subprocess.run([out / name / "gate"], cwd=self.root, timeout=30, capture_output=True,
+                                env=dict(os.environ, CB_SEGMENT_TRACE="1", CB_GENERATION_FAULT=fault))
+        payload = 256 * WIDTH * 8
+        step = mode * (SYNC_UNIT if short else 1024**2)
+        offsets = [*range(step, payload, step), payload]
+        trace = [struct.pack("=q", 80 + offset) for offset in offsets]
+        if fault:
+            index = int(fault[0])
+            expected = b"".join(trace[:index]) + fault.encode()
+            if fault.endswith("E") and index < len(trace):
+                # build_segment syncs and closes even on conversion errors.
+                expected += trace[index - 1]
+            self.assertEqual(result.stderr, expected)
+            self.assertEqual(result.returncode, 3 if fault.endswith("E") else -signal.SIGKILL)
+            self.assertEqual(result.stdout, b"")
+            if result.returncode < 0:
+                (self.store / "GENERATION.EXPORT").unlink()
+        else:
+            self.assertEqual(result.stderr, b"".join(trace))
+            self.assertEqual((result.returncode, result.stdout), (0, b"1\n"))
+
+    def test_segment_sync_offsets_and_checkpoint_bytes(self):
+        with self.writer() as (peer, _):
+            self.append(peer, 1, SPAN + 1)
+        with TemporaryDirectory() as directory:
+            seed = Path(directory) / "seed"
+            shutil.copytree(self.store, seed)
+            self.export(1)
+            self.validate_checkpoint(1)
+            reference = fingerprints(self.store)
+            for mode in SYNC_MODES:
+                for short in (False, True):
+                    with self.subTest(mode=mode, short=short):
+                        shutil.rmtree(self.store)
+                        shutil.copytree(seed, self.store)
+                        self.sync_trace(mode, short=short)
+                        self.assertEqual(fingerprints(self.store), reference)
+
+    def test_failed_or_interrupted_segment_sync_keeps_acknowledged_history(self):
+        for mode in SYNC_MODES:
+            count = (256 * WIDTH * 8 + mode * SYNC_UNIT - 1) // (mode * SYNC_UNIT)
+            for position in (1, 2, count):
+                for action in ("B", "A", "E"):
+                    fault = f"{position}{action}"
+                    with self.subTest(mode=mode, fault=fault):
+                        for path in self.store.iterdir():
+                            path.unlink()
+                        with self.writer() as (peer, _):
+                            self.append(peer, 1, SPAN + 1)
+                            before = fingerprints(self.store)
+                            self.sync_trace(mode, short=True, fault=fault)
+                            # Only the unpublished segment may have appeared.
+                            after = fingerprints(self.store)
+                            del after["s0000000000000001"]
+                            self.assertEqual(after, before)
+                            self.append(peer, SPAN + 2, SPAN + 2)
+                        # Restart from the intact journal and then from PAX.
+                        with self.writer() as (peer, _):
+                            self.verify_view(peer, SPAN + 2)
+                            self.retry(peer, SPAN + 2)
+                            self.sync_trace(mode, short=True)
+                            self.assertFalse(self.journal(1).exists())
+                        with self.writer() as (peer, _):
+                            self.verify_view(peer, SPAN + 2)
+                            self.retry(peer, SPAN + 2)
 
     def refuse(self, program):
         before = fingerprints(self.store)

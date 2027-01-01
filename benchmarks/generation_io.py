@@ -79,7 +79,7 @@ def split_writer(events, run):
     return events[2:pos], switch
 
 
-def verify_export(rows, span):
+def verify_export(rows, span, interval_bytes=0):
     # Reconstruct the three published file lengths, allowing short writes.
     pending = 0
     barriers = []
@@ -88,10 +88,20 @@ def verify_export(rows, span):
         if row[-1] != WRITE:
             barriers.append((row[-1], pending))
             pending = 0
-    pax = 80 + ((span + 255) // 256) * 3072000
+    require(type(interval_bytes) is int and interval_bytes in (0, 4 << 20, 8 << 20),
+            "unknown generation sync interval")
+    # Sync offsets count padded payload bytes. The first interval also
+    # writes the 80-byte header. Exactly one final sync covers the tail.
+    payload = ((span + 255) // 256) * 3072000
     directory = (DIRECTORY, 0)
-    require(not pending and barriers == [directory, (FILE, pax), (FILE, 6068), directory, directory,
-                                         (FILE, 64)] + [directory] * 4,
+    expected = [directory]
+    last = -80
+    if interval_bytes:
+        for offset in range(interval_bytes, payload, interval_bytes):
+            expected.append((FILE, offset - last))
+            last = offset
+    expected += [(FILE, payload - last), (FILE, 6068), directory, directory, (FILE, 64)]
+    require(not pending and barriers == expected + [directory] * 4,
             "generation export bytes or barriers mismatch")
 
 
@@ -113,10 +123,10 @@ def stats(rows):
                 total_ns=sum(r[2] for r in rows), max_ns=max(r[3] for r in rows))
 
 
-def analyze(writer_trace, exporter_trace, run):
+def analyze(writer_trace, exporter_trace, run, *, interval_bytes=0):
     wal, switch = split_writer(validate(writer_trace), run)
     export = validate(exporter_trace)
-    verify_export(export, len(run["samples"]))
+    verify_export(export, len(run["samples"]), interval_bytes)
     start = run["start_ns"]
     replies = sorted(start + s["end_ns"] for s in run["samples"])
     a, b = exporter_trace["start_ns"], exporter_trace["end_ns"]

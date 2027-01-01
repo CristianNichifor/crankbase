@@ -29,6 +29,7 @@ import journal_load
 import rotation_load
 import paired_latency
 import generation_load
+import export_load
 from mvp import ROOT, PROFILES, host, revision
 from resident import serve
 from session import verify_store
@@ -41,7 +42,8 @@ from writers import validate_context, row_store, FRAMES
 
 LIMITS = {name: "1MiB" for name in ("rowserver", "rowreader", "session", "rowgate")}
 LIMITS.update({name: "4MiB" for name in ("server", "reader")})
-LIMITS.update({name: "8MiB" for name in ("stall", "socket_trace", "online", "online_io", "export_generation", "export_generation_io", "paced_generation", "paced_generation_io", "pinned_current", "journal_server", "rotate", "journal_current", "journal_sealed", "journal_tail", "updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
+GENERATION_PROGRAMS = [mode + suffix for mode in ("online", *export_load.MODES) for suffix in ("", "_io")]
+LIMITS.update({name: "8MiB" for name in ("stall", "socket_trace", *GENERATION_PROGRAMS, "pinned_current", "journal_server", "rotate", "journal_current", "journal_sealed", "journal_tail", "updates", "current", "archive", "loader", "hybrid", "hybridserver", "hotreader", "checkpoint",
                                          "restore", "checkgate", "hybridgate", "cap8", "cap16", "probe", "deferred",
                                          "sliced", "blocked", "paced", "nagle", "nodelay",
                                          "digest_trial", "journal_trial", "recover", "policy",
@@ -186,9 +188,8 @@ def render(data, profile):
             "TCP controls reused a binary")
     require(len({hashes[key] for key in ("updates", "stall", "journal_server", "socket_trace", "online")}) == 5,
             "writer, stall and journal binaries must differ")
-    require(len({hashes[key] for key in ("online", "online_io", "export_generation", "export_generation_io",
-                                         "paced_generation", "paced_generation_io")}) == 6,
-            "online release, paced and diagnostic programs must be distinct")
+    require(len({hashes[key] for key in GENERATION_PROGRAMS}) == len(GENERATION_PROGRAMS),
+            "online writer, export policies and diagnostic programs must be distinct")
     require(hashes["journal_trial"] != hashes["journal64_trial"] and hashes["recover"] != hashes["recover64"],
             "journal versions reused a binary")
     require(data["sizes"] == checkpoint_sizes(), "compact checkpoint sizes or hashes differ")

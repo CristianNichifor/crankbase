@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Paired, instrumented exports from the same immutable CBJ2 journal."""
+"""Matched, instrumented exports from the same immutable CBJ2 journal."""
 
 from contextlib import ExitStack
 from hashlib import sha256
@@ -19,7 +19,14 @@ import sustained
 from test_row_server import receive
 
 
-MODES = ("export_generation", "paced_generation")
+# Label and periodic sync interval in payload bytes. All paced cases
+# retain the final file and publication barriers of the control.
+MODES = {
+    "export_generation": ("Unpaced", 0),
+    "paced_generation": ("96 MiB/s", 0),
+    "sync4_generation": ("96 MiB/s + 4 MiB sync", 4 << 20),
+    "sync8_generation": ("96 MiB/s + 8 MiB sync", 8 << 20),
+}
 
 
 def trial(root, parent, compiler, bins, seed, plan, mode):
@@ -94,14 +101,15 @@ def render(data, parent, plan):
     initial = g.metadata(parent["seals"][0], schedule(first, 0)[1], 1)
     seed = g.fingerprint([0x31474243, 1, g.SPAN, 2, initial[0], *([0]*15), initial[1], *([0]*15)])
     require(data["seed"] == seed and [t["mode"] for t in data["trials"]] == list(MODES),
-            "different input or missing paired trial")
+            "different input or missing export trial")
     lines = ["### Background export and foreground writes", "",
-             "One instrumented pair in fixed order with the same sealed input and offered schedule. "
+             "Four instrumented exports in fixed order with the same sealed input and offered schedule. "
              "I/O overlap alone cannot establish the cause of a delay.", "",
-             "| PAX payload limit | Client p50 ms | Client p99 ms | Peak writer MiB |",
+             "| PAX export policy | Client p50 ms | Client p99 ms | Peak writer MiB |",
              "| --- | ---: | ---: | ---: |"]
     details = []
-    for item, label in zip(data["trials"], ("Unpaced", "96 MiB/s"), strict=True):
+    for item in data["trials"]:
+        label, interval = MODES[item["mode"]]
         latency.check_masks(item["masks"], plan)
         require(item["worker"] == [plan["worker"]] and
                 item["warm"] == [first["samples"][-g.CLIENTS]["sequence"], g.SPAN],
@@ -111,8 +119,8 @@ def render(data, parent, plan):
         stats = latency.describe([s["end_ns"] - s["due_ns"] for s in run["samples"]])
         peak = max(m["peak_kib"] for m in run["memory"])
         lines.append(f"| {label} | {stats['p50_ns']/1e6:.3f} | {stats['p99_ns']/1e6:.3f} | {peak/1024:.2f} |")
-        metrics = generation_io.analyze(*item["traces"], run)
-        if item["mode"] == "paced_generation":
+        metrics = generation_io.analyze(*item["traces"], run, interval_bytes=interval)
+        if item["mode"] != "export_generation":
             require(metrics["export_ns"] * 96 * 2**20 >= g.SPAN * 12000 * 10**9,
                     "paced export faster than payload budget")
         details.append(generation_io.render(metrics, label=label))
