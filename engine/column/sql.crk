@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module sql
+import pax.{COLUMNS}
+
+pub const MAX_SQL_BYTES: usize = 4096
+
+pub error SqlError {
+    TooLong = "SQL exceeds byte limit",
+    Syntax = "invalid SQL",
+    Unsupported = "unsupported SQL construct",
+    UnknownTable = "unknown table",
+    UnknownColumn = "unknown column",
+    Overflow = "integer exceeds u64",
+    Parameter = "invalid or missing parameter",
+}
+
+pub enum Kind { Project, Count, Sum }
+pub enum Op { Always, Eq, Ne, Lt, Le, Gt, Ge }
+impl Equal for Kind from fields
+impl Equal for Op from fields
+
+pub type Plan {
+    kind: Kind
+    column: usize
+    op: Op
+    filter: usize
+    value: u64
+    limit: u64
+}
+
+pub type Prepared {
+    plan: Plan
+    parameter: bool
+}
+
+fn fold(byte: u8) -> u8 {
+    if byte >= 'A' and byte <= 'Z' { return byte + 32 }
+    return byte
+}
+
+fn matches(word: []u8, lower: []u8) -> bool {
+    if word.len != lower.len { return false }
+    for i in 0..word.len {
+        if fold(word[i]) != lower[i] { return false }
+    }
+    return true
+}
+
+fn word_byte(byte: u8) -> bool {
+    let c = fold(byte)
+    return (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '$'
+}
+
+// Consume complete words, including numeric suffixes. For example, 1LIMIT
+// cannot become the two tokens 1 and LIMIT. Empty means end of input.
+fn take(input: []u8, at: mut usize) -> []u8 {
+    while at < input.len {
+        let c = input[at]
+        if c != 32 and c != 9 and c != 10 and c != 13 { break }
+        at += 1
+    }
+    let start = at
+    if start == input.len { return input[start..] }
+    let c = input[start]
+    at += 1
+    if word_byte(c) {
+        while at < input.len and word_byte(input[at]) { at += 1 }
+    } else if at < input.len {
+        let next = input[at]
+        if ((c == '<' or c == '>' or c == '!') and next == '=') or (c == '<' and next == '>') { at += 1 }
+    }
+    return input[start..at]
+}
+
+fn number(word: []u8) -> SqlError!u64 {
+    if word.len == 0 { fail SqlError.Syntax }
+    mut result: u64 = 0
+    for byte in word {
+        if byte < '0' or byte > '9' { fail SqlError.Syntax }
+        let scaled = int.checked_mul(result, 10) catch fail SqlError.Overflow
+        result = int.checked_add(scaled, (byte - '0') as u64) catch fail SqlError.Overflow
+    }
+    return result
+}
+
+fn resolve(word: []u8, columns: usize) -> SqlError!usize {
+    if word.len == 0 { fail SqlError.Syntax }
+    if word.len < 2 or fold(word[0]) != 'c' { fail SqlError.UnknownColumn }
+    if word.len > 2 and word[1] == '0' { fail SqlError.UnknownColumn }
+    let index = number(word[1..]) catch fail SqlError.UnknownColumn
+    if index >= columns as u64 { fail SqlError.UnknownColumn }
+    return index as usize
+}
+
+fn comparison(word: []u8) -> SqlError!Op {
+    if word == "=" { return Op.Eq }
+    if word == "<>" or word == "!=" { return Op.Ne }
+    if word == "<" { return Op.Lt }
+    if word == "<=" { return Op.Le }
+    if word == ">" { return Op.Gt }
+    if word == ">=" { return Op.Ge }
+    fail SqlError.Syntax
+}
+
+// One table, one result expression, one optional predicate. No allocation,
+// recursion or borrowed statement bytes survive preparation.
+pub fn prepare(input: []u8, columns: usize) -> SqlError!Prepared {
+    if input.len > MAX_SQL_BYTES { fail SqlError.TooLong }
+    if columns == 0 or columns > COLUMNS { fail SqlError.UnknownColumn }
+    mut at: usize = 0
+    let command = take(input, mut at)
+    if command.len == 0 { fail SqlError.Syntax }
+    if !matches(command, "select") { fail SqlError.Unsupported }
+    mut plan = Plan {
+        kind: Kind.Project, column: 0, op: Op.Always,
+        filter: 0, value: 0, limit: int.max_value(u64),
+    }
+    let expr = take(input, mut at)
+    if matches(expr, "sum") or matches(expr, "count") {
+        if take(input, mut at) != "(" { fail SqlError.Syntax }
+        let arg = take(input, mut at)
+        if matches(expr, "count") {
+            if arg != "*" { fail SqlError.Unsupported }
+            plan.kind = Kind.Count
+        } else {
+            plan.kind = Kind.Sum
+            plan.column = try resolve(arg, columns)
+        }
+        if take(input, mut at) != ")" { fail SqlError.Syntax }
+    } else {
+        if expr == "*" { fail SqlError.Unsupported }
+        plan.column = try resolve(expr, columns)
+    }
+    if !matches(take(input, mut at), "from") { fail SqlError.Syntax }
+    if !matches(take(input, mut at), "data") { fail SqlError.UnknownTable }
+    mut parameter = false
+    mut clause = take(input, mut at)
+    if matches(clause, "where") {
+        plan.filter = try resolve(take(input, mut at), columns)
+        plan.op = try comparison(take(input, mut at))
+        let literal = take(input, mut at)
+        if literal.len > 0 and literal[0] == '$' {
+            if literal != "$1" { fail SqlError.Parameter }
+            parameter = true
+        } else {
+            plan.value = try number(literal)
+        }
+        clause = take(input, mut at)
+    }
+    if matches(clause, "limit") {
+        plan.limit = try number(take(input, mut at))
+        clause = take(input, mut at)
+    }
+    if clause == ";" { clause = take(input, mut at) }
+    if clause.len != 0 { fail SqlError.Unsupported }
+    return Prepared { plan, parameter }
+}
+
+// Values are already typed. Never splice their text into the statement.
+// Copying the plan permits repeated binds without changing the template.
+pub fn bind_values(statement: Prepared, values: []u64) -> SqlError!Plan {
+    mut plan = statement.plan
+    if statement.parameter {
+        if values.len != 1 { fail SqlError.Parameter }
+        plan.value = values[0]
+    } else if values.len != 0 {
+        fail SqlError.Parameter
+    }
+    return plan
+}
+
+pub fn bind(input: []u8, columns: usize) -> SqlError!Plan {
+    let result = try prepare(input, columns)
+    let empty = [1]u64 { 0 }
+    return try bind_values(result, empty[0..0])
+}
+
+fn rejected(input: []u8, columns: usize, expected: SqlError) -> bool {
+    let result = bind(input, columns) catch |why| { return why == expected }
+    return false
+}
+
+test "case insensitive keywords and canonical bounded column references" {
+    let plain = try bind(" \tSeLeCt C1499\r\nFROM DaTa; ", 1500)
+    assert(plain.kind == Kind.Project and plain.column == 1499)
+    assert(plain.op == Op.Always and plain.limit == int.max_value(u64))
+    let count = try bind("select COUNT( * ) from data where C0<>17 LIMIT 0", 1)
+    assert(count.kind == Kind.Count and count.op == Op.Ne)
+    assert(count.filter == 0 and count.value == 17 and count.limit == 0)
+    let sum = try bind("SELECT sum(c2) FROM data WHERE c1 >= 18446744073709551615 LIMIT 003;", 3)
+    assert(sum.kind == Kind.Sum and sum.column == 2 and sum.filter == 1)
+    assert(sum.op == Op.Ge and sum.value == int.max_value(u64) and sum.limit == 3)
+    assert(rejected("SELECT c0 FROM data", 0, SqlError.UnknownColumn))
+    assert(rejected("SELECT c0 FROM data", 1501, SqlError.UnknownColumn))
+    assert(rejected("SELECT c1500 FROM data", 1500, SqlError.UnknownColumn))
+    assert(rejected("SELECT c00 FROM data", 1, SqlError.UnknownColumn))
+    assert(rejected("SELECT sum(c01) FROM data", 2, SqlError.UnknownColumn))
+    assert(rejected("SELECT c0 FROM data WHERE c1=1", 1, SqlError.UnknownColumn))
+    assert(rejected("SELECT c0 FROM data_2", 1, SqlError.UnknownTable))
+}
+
+test "comparison operators tokenize without whitespace" {
+    assert((try bind("select c0 from data where c0=0", 1)).op == Op.Eq)
+    assert((try bind("select c0 from data where c0!=0", 1)).op == Op.Ne)
+    assert((try bind("select c0 from data where c0<0", 1)).op == Op.Lt)
+    assert((try bind("select c0 from data where c0<=0", 1)).op == Op.Le)
+    assert((try bind("select c0 from data where c0>0", 1)).op == Op.Gt)
+    assert((try bind("select c0 from data where c0>=0", 1)).op == Op.Ge)
+    assert(rejected("select c0 from data where c0==1", 1, SqlError.Syntax))
+    assert(rejected("select c0 from data where c0!", 1, SqlError.Syntax))
+    assert(rejected("select c0 from data where c0 > -1", 1, SqlError.Syntax))
+    assert(rejected("select c0 from data where c0=1limit 1", 1, SqlError.Syntax))
+    assert(rejected("select c0 from data where c0 = 18446744073709551616", 1, SqlError.Overflow))
+    assert(rejected("select c0 from data limit 99999999999999999999", 1, SqlError.Overflow))
+}
+
+test "never silently ignore an unsupported expression or statement" {
+    assert(rejected("", 1, SqlError.Syntax))
+    assert(rejected("select", 1, SqlError.Syntax))
+    assert(rejected("delete from data", 1, SqlError.Unsupported))
+    assert(rejected("select * from data", 1, SqlError.Unsupported))
+    assert(rejected("select count(c0) from data", 1, SqlError.Unsupported))
+    assert(rejected("select sum(c0 from data", 1, SqlError.Syntax))
+    assert(rejected("select c0, c0 from data", 1, SqlError.Syntax))
+    assert(rejected("select c0 from data where c0 = 1 or c0 = 2", 1, SqlError.Unsupported))
+    assert(rejected("select c0 from data; select c0 from data", 1, SqlError.Unsupported))
+    assert(rejected("select c0 from data;;", 1, SqlError.Unsupported))
+    assert(rejected("select c0 from data limit 1 where c0=1", 1, SqlError.Unsupported))
+    assert(rejected("select c0 from data -- comment", 1, SqlError.Unsupported))
+}
+
+test "simple queries reject missing parameters and extended queries accept only dollar one" {
+    let pending = try prepare("select c0 from data where c1=$1 limit 4", 2)
+    assert(pending.parameter and pending.plan.limit == 4 and pending.plan.filter == 1)
+    let literal = try prepare("select c0 from data where c1=0", 2)
+    assert(!literal.parameter and literal.plan.value == 0)
+    assert(rejected("select c0 from data where c1=$1", 2, SqlError.Parameter))
+    assert(rejected("select c0 from data where c1=$2", 2, SqlError.Parameter))
+    assert(rejected("select c0 from data where c1=$01", 2, SqlError.Parameter))
+    assert(rejected("select c0 from data where c1=$1x", 2, SqlError.Parameter))
+}
+
+fn bad_arity(statement: Prepared, values: []u64) -> bool {
+    let plan = bind_values(statement, values) catch |why| { return why == SqlError.Parameter }
+    return false
+}
+
+test "typed substitution checks arity and preserves the template" {
+    let statement = try prepare("select sum(c1) from data where c0 < $1", 2)
+    let literal = try prepare("select sum(c1) from data where c0 < 5", 2)
+    let values = [2]u64 { 42, 17 }
+    assert(bad_arity(statement, values[0..0]))
+    assert(bad_arity(statement, values))
+    assert(bad_arity(literal, values[0..1]))
+    let first = try bind_values(statement, values[0..1])
+    let second = try bind_values(statement, values[1..])
+    assert(first.value == 42 and second.value == 17 and statement.plan.value == 0)
+    assert(first.filter == 0 and first.op == Op.Lt and first.column == 1)
+    assert((try bind_values(literal, values[0..0])).value == 5)
+}
+
+test "byte limit includes whitespace and embedded NUL terminates nothing" {
+    mut raw = [MAX_SQL_BYTES + 1]u8 { repeat 32 }
+    let text: []u8 = "select c0 from data"
+    for i in 0..text.len { raw[i] = text[i] }
+    assert((try bind(raw[0..MAX_SQL_BYTES], 1)).kind == Kind.Project)
+    assert(rejected(raw, 1, SqlError.TooLong))
+    raw[text.len] = 0
+    assert(rejected(raw[0..text.len + 1], 1, SqlError.Unsupported))
+    raw[text.len] = 255
+    assert(rejected(raw[0..text.len + 1], 1, SqlError.Unsupported))
+}
