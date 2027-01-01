@@ -5,9 +5,11 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:80c4e1ac56405d0b7b56b4a456f2e117df82b706104e66d7cc2bb750d2e85279"
+tree = "sha256:f6879b3ebf04c5f1d61ac5fd09c8a25a782c9fb34abf5f28bc5c8e34f84e5b0f"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
+  ["byte_shuffle.crk", "sha256:815e7d896c7310133223398fd67e76eb1ffb6f4affd14d8ee39abed9ba64ceeb"],
+  ["byte_shuffle_tool.crk", "sha256:2821c7da9aacb619fc80713907261921a5450a5c64bb4fe12d025dfb2cb9fcd2"],
   ["catalog.crk", "sha256:4f5a2cfa5ee08c40261d0c3048f60c312ff630baf295f4982a7484a3012e9586"],
   ["catalog_store.crk", "sha256:f3319da11c923a0234f1b910013ac25e9393f8738eded03971a282f0d0f11446"],
   ["catalog_tool.crk", "sha256:bd0a85789abc63a662715670370bf4eb3ecf8f54420002cea7121612c1e69201"],
