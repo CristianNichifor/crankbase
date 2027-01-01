@@ -16,7 +16,8 @@ import journal.{CBJ2, HEADER, FOOTER64, LIMIT, seal_after}
 import layout.{SEED, hash_from}
 import pins.{PinError, acquire_pin, pin_name, release_pin}
 import live_current.{valid_live, encode_live}
-import transport.{WIDTH, REQUEST, CLIENTS, LONG, LIVE, Failure, Reply, Writer, run, run_intake}
+import current_sql.{valid, valid_header, execute}
+import transport.{WIDTH, REQUEST, CLIENTS, LONG, LIVE, QUERY, Failure, Reply, Writer, run, run_intake}
 import versions.{KEYS, GROUP, VersionError, Versions, from_generation, journal_high, mark_synced, stage_bounded, valid_update}
 
 error OpenError { include VersionError, include GenError, include PinError, include Failure }
@@ -227,7 +228,40 @@ impl Writer for Scoped {
     }
 }
 
-fn serve(comptime limit: usize, comptime scoped_keys: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+// The opt-in SQL listener shares the normal online writer and its durable
+// publication path. CQL1 requests are read only; CBU1 requests are scoped to
+// the four fixture keys and must carry the complete 1500-column row.
+type QueryOnline {
+    writer: Scoped
+}
+
+impl Writer for QueryOnline {
+    fn response_capacity() -> usize { return CLIENTS * QUERY }
+
+    fn reply_size(self: ref QueryOnline, request: []u8) -> usize {
+        if valid_header(request) { return QUERY }
+        if valid_update(request) { return LONG }
+        return 0
+    }
+
+    fn submit(self: mut QueryOnline, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply {
+        if kind == QUERY {
+            if !valid(request) { return Reply { accepted: false, sequence: 0 } }
+            return Reply { accepted: true, sequence: 0 }
+        }
+        return try Writer.submit(mut self.writer, ref folder, request, kind)
+    }
+
+    fn publish(self: mut QueryOnline, folder: ref host.DirectoryAccess) -> Failure!u64 {
+        return try Writer.publish(mut self.writer, ref folder)
+    }
+
+    fn query_response(self: ref QueryOnline, request: []u8, high: u64, dest: mut []u8) -> Failure!usize {
+        return try execute(self.writer.writer.latest, high, request, mut dest)
+    }
+}
+
+fn serve(comptime limit: usize, comptime scoped_keys: usize, comptime queries: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
     mut heap = system_allocator()
     let lock = try path.parse(mut heap, "VERSIONS.WRITER")
     try file_lock.acquire(ref folder, ref lock)
@@ -239,7 +273,12 @@ fn serve(comptime limit: usize, comptime scoped_keys: usize, door: mut server.Se
         for i in 0..WIDTH { columns[i] = i }
         let grant = query_context.issue(binding, columns[0..0], columns, 0, scoped_keys as u64) catch fail OpenError.Storage
         mut restricted = Scoped { writer: move writer, binding, grant, columns }
-        try run(Scoped, CLIENTS, mut restricted, mut door, clock, ref folder)
+        if queries > 0 {
+            mut query = QueryOnline { writer: move restricted }
+            try run(QueryOnline, CLIENTS, mut query, mut door, clock, ref folder)
+        } else {
+            try run(Scoped, CLIENTS, mut restricted, mut door, clock, ref folder)
+        }
         return
     }
     if limit > 0 {
@@ -255,7 +294,7 @@ fn serve(comptime limit: usize, comptime scoped_keys: usize, door: mut server.Se
     }
 }
 
-fn start(comptime limit: usize, comptime scoped_keys: usize, system: host.Host) -> i32 {
+fn start(comptime limit: usize, comptime scoped_keys: usize, comptime queries: usize, system: host.Host) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -264,16 +303,20 @@ fn start(comptime limit: usize, comptime scoped_keys: usize, system: host.Host) 
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if SPAN == 0 or SPAN > LIMIT or server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
-    serve(limit, scoped_keys, mut door, clock, ref folder) catch { return 3 }
+    serve(limit, scoped_keys, queries, mut door, clock, ref folder) catch { return 3 }
     return 0
 }
 
 pub fn launch(comptime limit: usize, system: host.Host) -> i32 {
-    return start(limit, 0, move system)
+    return start(limit, 0, 0, move system)
 }
 
 pub fn launch_scoped(system: host.Host) -> i32 {
-    return start(0, 4, move system)
+    return start(0, 4, 0, move system)
+}
+
+pub fn launch_query(system: host.Host) -> i32 {
+    return start(0, 4, 1, move system)
 }
 
 fn main(system: host.Host) -> i32 {

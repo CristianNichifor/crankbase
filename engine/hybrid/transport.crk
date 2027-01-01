@@ -15,6 +15,7 @@ pub const PEERS: usize = 4096
 pub const SHORT: usize = 8
 pub const LONG: usize = 16
 pub const LIVE: usize = LONG + CLIENTS * REQUEST
+pub const QUERY: usize = 24 + 4 * 8
 // The matched benchmark control waits for a writable event on every reply.
 const EAGER: bool = true
 
@@ -29,7 +30,9 @@ pub type Reply { accepted: bool, sequence: u64 }
 pub trait Writer {
     // Only the online writer opts in to a shared live view.
     fn view_capacity() -> usize { return 0 }
+    fn response_capacity() -> usize { return 0 }
     fn snapshot(self: ref Self, dest: mut []u8) -> Failure!usize { fail Failure.Storage }
+    fn query_response(self: ref Self, request: []u8, high: u64, dest: mut []u8) -> Failure!usize { fail Failure.Storage }
     fn reply_size(self: ref Self, request: []u8) -> usize
     fn submit(self: mut Self, folder: ref host.DirectoryAccess, request: []u8, kind: usize) -> Failure!Reply
     fn publish(self: mut Self, folder: ref host.DirectoryAccess) -> Failure!u64
@@ -95,10 +98,15 @@ fn discard(comptime T: Type, writer: ref T, door: mut server.Server, client: mut
     return client.received == REQUEST
 }
 
-fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.Event, client: mut Client, requests: mut []u8, slot: usize, tail: usize, clock: time.Clock) -> server.Error!bool where T: Writer {
+fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.Event, client: mut Client, requests: mut []u8, responses: []u8, slot: usize, tail: usize, clock: time.Clock) -> server.Error!bool where T: Writer {
     if event.expired { fail server.Error.Lost }
     if client.received == REQUEST {
-        try drain(mut door, mut client, clock, false, requests[tail..])
+        mut output = requests[tail..]
+        if responses.len != 0 and client.length > LONG {
+            let start = slot * QUERY
+            output = responses[start..start + QUERY]
+        }
+        try drain(mut door, mut client, clock, false, output)
         return false
     }
     let start = slot * REQUEST
@@ -109,7 +117,7 @@ fn step(comptime T: Type, writer: ref T, door: mut server.Server, event: server.
     client.received += n
     if client.received >= HEADER_BYTES and client.length == 0 {
         client.length = Writer.reply_size(ref writer, requests[start..start + HEADER_BYTES])
-        if client.length != SHORT and client.length != LONG {
+        if client.length != SHORT and client.length != LONG and client.length != QUERY {
             if client.length != LIVE or Writer.view_capacity(T) != LIVE { fail server.Error.Lost }
         }
     }
@@ -191,10 +199,13 @@ fn service(comptime T: Type, comptime N: usize, comptime budget_ms: usize, compt
     if pooled { count += 1 }
     // Online snapshots use a single tail buffer. Its owner holds it until
     // the last byte is sent, the peer disconnects or its deadline expires.
-    let extra = Writer.view_capacity(T)
-    if extra != 0 and (N != CLIENTS or extra != LIVE) { fail Failure.Storage }
+    let view_extra = Writer.view_capacity(T)
+    let response_extra = Writer.response_capacity(T)
+    if view_extra != 0 and (N != CLIENTS or view_extra != LIVE) { fail Failure.Storage }
+    if response_extra != 0 and (pooled or N != CLIENTS or response_extra != CLIENTS * QUERY or view_extra != 0) { fail Failure.Storage }
     let tail = REQUEST * count
-    mut requests = try buffer.fill(mut heap, tail + extra, 0 as u8)
+    mut requests = try buffer.fill(mut heap, tail + view_extra, 0 as u8)
+    mut responses = try buffer.fill(mut heap, response_extra, 0 as u8)
     mut owner = PEERS
     let rejected = Reply { accepted: false, sequence: 0 }
     let none = server.nobody()
@@ -262,7 +273,7 @@ fn service(comptime T: Type, comptime N: usize, comptime budget_ms: usize, compt
                 slot = clients[id].slot
             }
             let start = slot * REQUEST
-            let ready = step(ref writer, mut door, event, mut clients[id], mut requests, slot, tail, clock) catch |why| {
+            let ready = step(ref writer, mut door, event, mut clients[id], mut requests, responses, slot, tail, clock) catch |why| {
                 if why == server.Error.NotReady {
                     if pooled and clients[id].received == 0 { release(mut available, mut clients[id]) }
                     continue
@@ -310,7 +321,7 @@ fn service(comptime T: Type, comptime N: usize, comptime budget_ms: usize, compt
             let id = server.place(events[at].peer)
             if limit > 0 and replies[at].accepted { release(mut available, mut clients[id]) }
             if busy[at] and limit == 0 {
-                clients[id].reply = [LONG]u8 { repeat 0 }
+                for i in 0..LONG { clients[id].reply[i] = 0 }
             } else {
                 if busy[at] {
                     // Neither the capacity response (sequence zero) nor
@@ -333,9 +344,16 @@ fn service(comptime T: Type, comptime N: usize, comptime budget_ms: usize, compt
                         clients[id].length = LONG
                     }
                 }
-                let first = try binary.write_u64(mut clients[id].reply, 0, replies[at].sequence, binary.Endian.Little)
-                if clients[id].length == LONG {
-                    let end = try binary.write_u64(mut clients[id].reply, first, high, binary.Endian.Little)
+                if clients[id].length == QUERY {
+                    let start = id * QUERY
+                    let size = try Writer.query_response(ref writer, requests[id * REQUEST..(id + 1) * REQUEST], high, mut responses[start..start + QUERY])
+                    if size < 24 or size > QUERY { fail Failure.Storage }
+                    clients[id].length = size
+                } else {
+                    let first = try binary.write_u64(mut clients[id].reply, 0, replies[at].sequence, binary.Endian.Little)
+                    if clients[id].length == LONG {
+                        let end = try binary.write_u64(mut clients[id].reply, first, high, binary.Endian.Little)
+                    }
                 }
             }
             if !EAGER {
@@ -344,7 +362,12 @@ fn service(comptime T: Type, comptime N: usize, comptime budget_ms: usize, compt
                 server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
                 continue
             }
-            drain(mut door, mut clients[id], clock, true, requests[tail..]) catch {
+            mut output = requests[tail..tail + view_extra]
+            if response_extra != 0 and clients[id].length > LONG {
+                let start = id * QUERY
+                output = responses[start..start + QUERY]
+            }
+            drain(mut door, mut clients[id], clock, true, output) catch {
                 server.drop(mut door, clients[id].peer)
                 clients[id] = idle
             }

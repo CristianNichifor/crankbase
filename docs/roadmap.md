@@ -1,5 +1,7 @@
 # CrankBase implementation roadmap
 
+[Product roadmap · next 24 work items, competitive evidence and v1 gates](product-roadmap.md)
+
 **First MVP — CrankBase-Col on one Linux machine.** A user can load a
 bounded stream of rows, close the writer, restart a read-only process and
 query the published snapshot. A separate benchmark compares the results
@@ -36,6 +38,7 @@ beyond generation 128. Keep the online writer and sync policies opt-in.
 | [Column SQL](sql-execution.md) | One projection, COUNT or SUM with a bounded predicate and LIMIT | Fixed unsigned schema, maximum 1,024 projected values |
 | [PostgreSQL wire](pg-extended.md) | Loopback psql, psycopg and pgx over a pinned indexed snapshot | Fixed grants, no login or TLS, one statement and portal, 256 output values |
 | [Hybrid history](hybrid-sql.md) | SQL over a published prefix while the same store accepts authorized writes | Active journal updates require the separate live reader |
+| [Hybrid current SQL](hybrid-sql.md#current-state-queries) | SELECT against the online writer after publication | Trusted CQL1 fixture, four visible keys, separate from pgwire |
 | [Row transactions](row.md) | Bounded local atomic mutation batches, conflicts and pinned reads | Separate from SQL and Hybrid writes |
 
 The [sparse directory](sparse.md), [adaptive blocks](codecs.md) and

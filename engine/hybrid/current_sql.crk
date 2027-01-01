@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module current_sql
+import "core:binary"
+import "core:bytes"
+import "col:query_context"
+import "col:sql"
+import transport.{WIDTH, REQUEST, Failure}
+import versions.{KEYS}
+
+const SQL_AT: usize = 20
+const SQL_CAPACITY: usize = REQUEST - SQL_AT
+const MAX_KEYS: usize = 4
+const ALLOWED_COUNT: usize = 4
+const LIVE_BYTES: usize = KEYS * REQUEST
+const STATUS_OK: u64 = 0
+const STATUS_NULL: u64 = 1
+const STATUS_INVALID: u64 = 2
+const STATUS_DENIED: u64 = 3
+const STATUS_OVERFLOW: u64 = 4
+
+// CQL1 has the same fixed-size envelope as CBU1. The declared SQL length
+// identifies the only nonzero body bytes; all remaining bytes must be zero.
+pub fn valid_header(request: []u8) -> bool {
+    if request.len != SQL_AT or request[0..4] != "CQL1" { return false }
+    let width = binary.read_u16(request, 4, binary.Endian.Little) catch return false
+    let flags = binary.read_u16(request, 6, binary.Endian.Little) catch return false
+    let length = binary.read_u32(request, 8, binary.Endian.Little) catch return false
+    let sequence = binary.read_u64(request, 12, binary.Endian.Little) catch return false
+    if width as usize != WIDTH or flags != 0 or sequence != 0 or length as usize > SQL_CAPACITY { return false }
+    return true
+}
+
+pub fn valid(request: []u8) -> bool {
+    if request.len != REQUEST or !valid_header(request[0..SQL_AT]) { return false }
+    let length = binary.read_u32(request, 8, binary.Endian.Little) catch return false
+    let padding = request[SQL_AT + length as usize..]
+    let words = padding.len / 8
+    for i in 0..words {
+        if bytes.read_le(u64, padding, i * 8) != 0 { return false }
+    }
+    for i in words * 8..padding.len { if padding[i] != 0 { return false } }
+    return true
+}
+
+fn write_header(dest: mut []u8, count: u64, high: u64, status: u64) -> Failure!void {
+    let a = try binary.write_u64(mut dest, 0, count, binary.Endian.Little)
+    let b = try binary.write_u64(mut dest, a, high, binary.Endian.Little)
+    let c = try binary.write_u64(mut dest, b, status, binary.Endian.Little)
+}
+
+fn write_value(dest: mut []u8, index: usize, value: u64) -> Failure!void {
+    let end = try binary.write_u64(mut dest, 24 + index * 8, value, binary.Endian.Little)
+}
+
+fn fail_status(dest: mut []u8, high: u64, status: u64) -> Failure!usize {
+    if dest.len < 24 { fail Failure.Storage }
+    try write_header(mut dest, 0, high, status)
+    return 24
+}
+
+fn referenced(plan: sql.Plan) -> [2]usize {
+    mut columns = [2]usize { 0, 0 }
+    mut count: usize = 0
+    if plan.kind != sql.Kind.Count {
+        columns[count] = plan.column
+        count += 1
+    }
+    if plan.op != sql.Op.Always {
+        if count == 0 or columns[0] != plan.filter {
+            columns[count] = plan.filter
+        }
+    }
+    return columns
+}
+
+fn matches(op: sql.Op, left: u64, right: u64) -> bool {
+    if op == sql.Op.Eq { return left == right }
+    if op == sql.Op.Ne { return left != right }
+    if op == sql.Op.Lt { return left < right }
+    if op == sql.Op.Le { return left <= right }
+    if op == sql.Op.Gt { return left > right }
+    return op == sql.Op.Ge and left >= right
+}
+
+// Evaluate against one published 64-key image. Each occupied slot already
+// contains that key's latest CBU1 winner, so scanning slots yields key order.
+pub fn execute(latest: []u8, high: u64, request: []u8, dest: mut []u8) -> Failure!usize {
+    if latest.len != KEYS * REQUEST or dest.len < 24 { fail Failure.Storage }
+    if !valid(request) { return try fail_status(mut dest, high, STATUS_INVALID) }
+    if high == int.max_value(u64) { return try fail_status(mut dest, high, STATUS_OVERFLOW) }
+
+    mut newest: u64 = 0
+    for key in 0..KEYS {
+        let frame = latest[key * REQUEST..(key + 1) * REQUEST]
+        let sequence = try binary.read_u64(frame, 12, binary.Endian.Little)
+        if sequence == 0 { continue }
+        let stored = try binary.read_u64(frame, 20, binary.Endian.Little)
+        if frame[0..4] != "CBU1" or stored != key as u64 { fail Failure.Storage }
+        if sequence > newest { newest = sequence }
+    }
+    if newest != high { fail Failure.Storage }
+
+    let sql_length = try binary.read_u32(request, 8, binary.Endian.Little)
+    let plan = sql.bind(request[SQL_AT..SQL_AT + sql_length as usize], WIDTH) catch {
+        return try fail_status(mut dest, high, STATUS_INVALID)
+    }
+    let bound = query_context.Binding {
+        tenant: 1, subject: 3, epoch: 1, snapshot: high + 1, width: WIDTH,
+    }
+    let allowed = [ALLOWED_COUNT]usize { 0, 1, 2, 1499 }
+    let empty = allowed[0..0]
+    let grant = query_context.issue(bound, allowed, empty, 0, MAX_KEYS as u64) catch {
+        return try fail_status(mut dest, high, STATUS_DENIED)
+    }
+    let refs = referenced(plan)
+    mut ref_count: usize = 0
+    if plan.kind != sql.Kind.Count { ref_count += 1 }
+    if plan.op != sql.Op.Always and (ref_count == 0 or refs[0] != plan.filter) { ref_count += 1 }
+    query_context.check_read(ref grant, bound, refs[0..ref_count]) catch {
+        return try fail_status(mut dest, high, STATUS_DENIED)
+    }
+    if plan.limit == 0 { return try fail_status(mut dest, high, STATUS_OK) }
+
+    mut values = [MAX_KEYS]u64 { repeat 0 }
+    mut count: usize = 0
+    mut total: u64 = 0
+    mut matched_count: u64 = 0
+    for key in 0..MAX_KEYS {
+        // Policy visibility is applied before the user predicate and SQL LIMIT.
+        if !query_context.visible(ref grant, bound, key as u64) { continue }
+        let frame = latest[key * REQUEST..(key + 1) * REQUEST]
+        let sequence = try binary.read_u64(frame, 12, binary.Endian.Little)
+        if sequence == 0 { continue }
+        mut predicate_value: u64 = 0
+        if plan.op != sql.Op.Always {
+            predicate_value = try binary.read_u64(frame, 20 + plan.filter * 8, binary.Endian.Little)
+        }
+        if plan.op != sql.Op.Always and !matches(plan.op, predicate_value, plan.value) { continue }
+        matched_count += 1
+        if plan.kind == sql.Kind.Project {
+            if count as u64 >= plan.limit { continue }
+            values[count] = try binary.read_u64(frame, 20 + plan.column * 8, binary.Endian.Little)
+            count += 1
+        } else if plan.kind == sql.Kind.Sum {
+            let value = try binary.read_u64(frame, 20 + plan.column * 8, binary.Endian.Little)
+            if value > int.max_value(u64) - total { return try fail_status(mut dest, high, STATUS_OVERFLOW) }
+            total += value
+        }
+    }
+
+    if plan.kind == sql.Kind.Count {
+        if dest.len < 32 { fail Failure.Storage }
+        try write_header(mut dest, 1, high, STATUS_OK)
+        try write_value(mut dest, 0, matched_count)
+        return 32
+    }
+    if plan.kind == sql.Kind.Sum {
+        if matched_count == 0 {
+            try write_header(mut dest, 0, high, STATUS_NULL)
+            return 24
+        }
+        if dest.len < 32 { fail Failure.Storage }
+        try write_header(mut dest, 1, high, STATUS_OK)
+        try write_value(mut dest, 0, total)
+        return 32
+    }
+    if dest.len < 24 + count * 8 { fail Failure.Storage }
+    try write_header(mut dest, count as u64, high, STATUS_OK)
+    for i in 0..count { try write_value(mut dest, i, values[i]) }
+    return 24 + count * 8
+}
+
+fn make_request(sql_text: []u8, out: mut []u8) -> binary.Error!void {
+    out[0] = 'C'
+    out[1] = 'Q'
+    out[2] = 'L'
+    out[3] = '1'
+    let width_written = try binary.write_u16(mut out, 4, WIDTH as u16, binary.Endian.Little)
+    let length_written = try binary.write_u32(mut out, 8, sql_text.len as u32, binary.Endian.Little)
+    for i in 0..sql_text.len { out[SQL_AT + i] = sql_text[i] }
+    return
+}
+
+fn data(out: mut []u8) -> binary.Error!void {
+    for key in 0..4 {
+        let at = key * REQUEST
+        out[at] = 'C'
+        out[at + 1] = 'B'
+        out[at + 2] = 'U'
+        out[at + 3] = '1'
+        let sequence_written = try binary.write_u64(mut out[at..], 12, (key + 1) as u64, binary.Endian.Little)
+        let key_written = try binary.write_u64(mut out[at..], 20, key as u64, binary.Endian.Little)
+        let predicate_written = try binary.write_u64(mut out[at..], 28, (key % 2) as u64, binary.Endian.Little)
+        let value_written = try binary.write_u64(mut out[at..], 20 + 1499 * 8, (10 + key) as u64, binary.Endian.Little)
+    }
+    return
+}
+
+test "CQL framing and key ordered projection use the current winner image" {
+    mut heap = system_allocator()
+    mut source = try buffer.fill(mut heap, LIVE_BYTES, 0 as u8)
+    try data(mut source)
+    mut query = try buffer.fill(mut heap, REQUEST, 0 as u8)
+    try make_request("select c1499 from data", mut query)
+    assert(valid(query))
+    mut output = [56]u8 { repeat 0 }
+    let length = try execute(source, 4, query, mut output)
+    assert(length == 56)
+    assert(try binary.read_u64(output, 0, binary.Endian.Little) == 4)
+    for i in 0..4 { assert(try binary.read_u64(output, 24 + 8 * i, binary.Endian.Little) == (10 + i) as u64) }
+}
+
+test "policy scope precedes filtering, aggregates and limit" {
+    mut heap = system_allocator()
+    mut source = try buffer.fill(mut heap, LIVE_BYTES, 0 as u8)
+    try data(mut source)
+    mut filtered = try buffer.fill(mut heap, REQUEST, 0 as u8)
+    try make_request("select c1499 from data where c1=1 limit 1", mut filtered)
+    mut output = [56]u8 { repeat 0 }
+    let n = try execute(source, 4, filtered, mut output)
+    assert(n == 32 and try binary.read_u64(output, 24, binary.Endian.Little) == 11)
+    mut denied_query = try buffer.fill(mut heap, REQUEST, 0 as u8)
+    try make_request("select sum(c3) from data where c1=0 limit 1", mut denied_query)
+    let denied_length = try execute(source, 4, denied_query, mut output)
+    assert(denied_length == 24 and try binary.read_u64(output, 16, binary.Endian.Little) == STATUS_DENIED)
+}
+
+test "sum and LIMIT zero apply only within the authorized key scope" {
+    mut heap = system_allocator()
+    mut source = try buffer.fill(mut heap, LIVE_BYTES, 0 as u8)
+    try data(mut source)
+    mut output = [56]u8 { repeat 0 }
+    mut sum = try buffer.fill(mut heap, REQUEST, 0 as u8)
+    try make_request("select sum(c1499) from data where c1=1", mut sum)
+    let sum_length = try execute(source, 4, sum, mut output)
+    assert(sum_length == 32 and try binary.read_u64(output, 24, binary.Endian.Little) == 24)
+    let changed = try binary.write_u64(mut source, 20 + 1499 * 8, int.max_value(u64), binary.Endian.Little)
+    mut zero_sum = try buffer.fill(mut heap, REQUEST, 0 as u8)
+    try make_request("select sum(c1499) from data limit 0", mut zero_sum)
+    let zero_length = try execute(source, 4, zero_sum, mut output)
+    assert(zero_length == 24 and try binary.read_u64(output, 16, binary.Endian.Little) == STATUS_OK)
+}
+
+test "invalid SQL, empty sum and snapshot overflow have explicit statuses" {
+    mut heap = system_allocator()
+    mut source = try buffer.fill(mut heap, LIVE_BYTES, 0 as u8)
+    try data(mut source)
+    mut output = [56]u8 { repeat 0 }
+    mut invalid = try buffer.fill(mut heap, REQUEST, 0 as u8)
+    try make_request("select * from data", mut invalid)
+    let n = try execute(source, 4, invalid, mut output)
+    assert(n == 24 and try binary.read_u64(output, 16, binary.Endian.Little) == STATUS_INVALID)
+    mut none = try buffer.fill(mut heap, REQUEST, 0 as u8)
+    try make_request("select sum(c1499) from data where c1=9", mut none)
+    let empty = try execute(source, 4, none, mut output)
+    assert(empty == 24 and try binary.read_u64(output, 16, binary.Endian.Little) == STATUS_NULL)
+    mut valid_query = try buffer.fill(mut heap, REQUEST, 0 as u8)
+    try make_request("select count(*) from data", mut valid_query)
+    let overflow = try execute(source, int.max_value(u64), valid_query, mut output)
+    assert(overflow == 24 and try binary.read_u64(output, 16, binary.Endian.Little) == STATUS_OVERFLOW)
+}
