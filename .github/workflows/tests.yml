@@ -259,10 +259,17 @@ jobs:
           clang -std=gnu11 -O1 "$out/session/module.c" benchmarks/faults.c \
             -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/session-faults"
           python3 benchmarks/test_colsession_crashes.py "$out/session-faults" "$selective" "$reader" | tee "$out/column-session.txt"
-      - name: Column · verify loopback projections and pinned snapshots
+      - name: Column · verify pinned projections and native pgwire with psql
         id: server
         run: |
           python3 benchmarks/test_server.py ../crank-lang "$RUNNER_TEMP/loader/program" "$RUNNER_TEMP/selective/program"
+          if [[ ! -x /usr/lib/postgresql/16/bin/psql ]]; then
+            sudo apt-get -o Acquire::Retries=6 install --no-install-recommends -y postgresql-client-16
+          fi
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          psql --version
+          ../crank-lang/crank build engine/column/pg_server.crk --target native --release --memory-limit 4MiB -o "$RUNNER_TEMP/pg_server"
+          python3 benchmarks/test_pgwire.py ../crank-lang "$RUNNER_TEMP/loader/program" "$RUNNER_TEMP/pg_server/program"
       - name: Hybrid · verify bounded tails, full-page export and crash recovery
         id: hybrid
         run: |

@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Loopback-only, read-only pgwire fixture. All peers share one explicit
+// grant and one pinned indexed Column snapshot. No network identity is trusted.
+module pg_server
+import "core:binary"
+import "core:dir"
+import "core:host"
+import "core:net_address"
+import "core:path"
+import "core:server"
+import crc_wide.{TABLE_WORDS, init}
+import layout.{MAX_SEGMENTS, Manifest, Segment}
+import pax.{COLUMNS}
+import pg_sql.{simple}
+import pgwire.{WireError, ready, startup}
+import projection.{open_snapshot}
+import query_context.{Binding, QueryContext, issue}
+
+pub const CLIENTS: usize = 8
+const INPUT: usize = 4096
+const OUTPUT: usize = 8192
+
+type Client {
+    peer: server.Peer
+    started: bool
+    declined: usize
+    want: usize
+    received: usize
+    length: usize
+    sent: usize
+}
+
+fn blank(peer: server.Peer) -> Client {
+    return Client { peer, started: false, declined: 0, want: 4, received: 0, length: 0, sent: 0 }
+}
+
+fn local(door: ref server.Server, peer: server.Peer) -> bool {
+    let address = server.address(ref door, peer) catch return false
+    match address {
+        net_address.Address.IPv4(ip) { return ip.octets[0] == 127 }
+        net_address.Address.IPv6(ip) { return false }
+    }
+}
+
+fn dispatch(client: mut Client, request: []u8, out: mut []u8, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32, ctx: ref QueryContext, binding: Binding) -> WireError!usize {
+    if !client.started {
+        let n = try startup(mut out, request[4..])
+        if n == 1 {
+            if client.declined == 2 { fail WireError.BadFrame }
+            client.declined += 1
+        } else {
+            client.started = true
+        }
+        return n
+    }
+    // X (Terminate), unknown tags and malformed frames close only this peer.
+    if request[0] != 'Q' { fail WireError.BadFrame }
+    let end = try simple(mut out, request[5..], ref folder, manifest, entries, checks, table, ref ctx, binding)
+    return try ready(mut out, end)
+}
+
+// At most one frame per ready peer per turn. Consume the length prefix
+// before reading the bounded body. Pipelined bytes stay in the socket.
+fn step(door: mut server.Server, event: server.Event, client: mut Client, input: mut []u8, out: mut []u8, clock: time.Clock, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32, ctx: ref QueryContext, binding: Binding) -> server.Error!void {
+    if event.expired { fail server.Error.Lost }
+    if client.length == 0 {
+        let n = try server.read(mut door, event.peer, mut input[client.received..client.want])
+        if n == 0 { fail server.Error.Lost }
+        client.received += n
+        if client.received < client.want { return }
+        mut tag: usize = 0
+        if client.started { tag = 1 }
+        if client.want == tag + 4 {
+            let size = binary.read_u32(input, tag, binary.Endian.Big) catch fail server.Error.Lost
+            if size < 4 or size as usize > INPUT - tag { fail server.Error.Lost }
+            client.want = size as usize + tag
+            if client.received < client.want { return }
+        }
+        let size = client.received
+        let written = dispatch(mut client, input[0..size], mut out, ref folder, manifest, entries, checks, table, ref ctx, binding) catch fail server.Error.Lost
+        client.length = written
+        server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
+    }
+    if client.sent < client.length {
+        client.sent += try server.write(mut door, event.peer, out[client.sent..client.length])
+    }
+    if client.sent < client.length {
+        server.watch(mut door, event.peer, false, true)
+        return
+    }
+    client.length = 0
+    client.sent = 0
+    client.received = 0
+    client.want = 4
+    if client.started { client.want = 5 }
+    server.watch(mut door, event.peer, true, false)
+    server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
+}
+
+pub fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, ctx: ref QueryContext, binding: Binding) -> server.Error!void {
+    if server.capacity(door) == 0 or server.capacity(door) > CLIENTS { fail server.Error.NoGrant }
+    mut heap = system_allocator()
+    mut inputs = try buffer.fill(mut heap, CLIENTS * INPUT, 0 as u8)
+    mut outputs = try buffer.fill(mut heap, CLIENTS * OUTPUT, 0 as u8)
+    mut table = [TABLE_WORDS]u32 { repeat 0 }
+    init(mut table)
+    let none = server.nobody()
+    let idle = blank(none.peer)
+    mut clients = [CLIENTS]Client { repeat idle }
+    mut events = [CLIENTS]server.Event { repeat none }
+    mut stopping = false
+    while !stopping or server.count(door) > 0 {
+        let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
+        for event in events[0..turn.count] {
+            let at = server.place(event.peer)
+            step(mut door, event, mut clients[at], mut inputs[at * INPUT..(at + 1) * INPUT], mut outputs[at * OUTPUT..(at + 1) * OUTPUT], clock, ref folder, manifest, entries, checks, table, ref ctx, binding) catch |why| {
+                if why == server.Error.NotReady { continue }
+                server.drop(mut door, event.peer)
+                clients[at] = idle
+                continue
+            }
+            if stopping and clients[at].length == 0 {
+                server.drop(mut door, event.peer)
+                clients[at] = idle
+            }
+        }
+        if turn.stopping and !stopping {
+            stopping = true
+            server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
+            for client in clients {
+                if client.length == 0 and server.place(client.peer) < CLIENTS {
+                    server.drop(mut door, client.peer)
+                }
+            }
+        }
+        if turn.incoming and !stopping {
+            for i in 0..CLIENTS {
+                let peer = server.accept(mut door) catch |why| {
+                    if why == server.Error.NotReady or why == server.Error.Full or why == server.Error.Stopping { break }
+                    fail why
+                }
+                if !local(ref door, peer) {
+                    server.drop(mut door, peer)
+                    continue
+                }
+                clients[server.place(peer)] = blank(peer)
+                server.watch(mut door, peer, true, false)
+                server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+            }
+        }
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let store = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    let folder = dir.read_only(ref store) catch {
+        dir.discard(move store)
+        return 1
+    }
+    dir.discard(move store)
+    defer dir.discard(move folder)
+
+    let empty = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX_SEGMENTS]Segment { repeat empty }
+    mut checks = buffer.fill(mut heap, MAX_SEGMENTS * COLUMNS, 0 as u32) catch { return 1 }
+    let manifest = open_snapshot(ref folder, mut entries, mut checks) catch { return 1 }
+    let binding = Binding { tenant: 1, subject: 1, epoch: 1, snapshot: manifest.count as u64, width: manifest.width }
+    let columns = [3]usize { 0, 1, 2 }
+    mut count = columns.len
+    if manifest.width < count { count = manifest.width }
+    let ctx = issue(binding, columns[0..count], columns[0..0], 0, int.max_value(u64)) catch { return 1 }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > CLIENTS { return 2 }
+    serve(mut door, clock, ref folder, manifest, entries, checks, ref ctx, binding) catch { return 3 }
+    return 0
+}

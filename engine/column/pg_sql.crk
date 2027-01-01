@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module pg_sql
+import "core:binary"
+import "core:format_digits"
+import "core:host"
+import layout.{Manifest, Segment}
+import pgwire.{WireError, copy_bytes, describe, message, notice, put16, put32}
+import query_context.{Binding, QueryContext}
+import sql.{Kind, Plan, SqlError, bind}
+import sql_execute.{ExecError, execute}
+
+const ROWS: usize = 256
+
+pub fn describe_plan(out: mut []u8, plan: Plan, format: u16) -> WireError!usize {
+    if plan.kind == Kind.Count { return try describe(mut out, 0, "count", 20, format) }
+    if plan.kind == Kind.Sum { return try describe(mut out, 0, "sum", 20, format) }
+    mut name = [21]u8 { repeat 0 }
+    name[0] = 'c'
+    let count = format_digits.decimal_u64(mut name, 1, plan.column as u64) catch fail WireError.Full
+    return try describe(mut out, 0, name[0..1 + count], 20, format)
+}
+
+fn row(out: mut []u8, pos: usize, value: u64, missing: bool, format: u16) -> WireError!usize {
+    mut body = [26]u8 { repeat 0 }
+    let fields = try put16(mut body, 0, 1)
+    if missing {
+        let end = try put32(mut body, fields, 4294967295)
+        return try message(mut out, pos, 'D', body[0..end])
+    }
+    mut count: usize = 8
+    if format == 0 {
+        count = format_digits.decimal_u64(mut body, 6, value) catch fail WireError.Full
+    } else {
+        let written = binary.write_u64(mut body, 6, value, binary.Endian.Big) catch fail WireError.Full
+    }
+    let length = try put32(mut body, fields, count as u32)
+    return try message(mut out, pos, 'D', body[0..6 + count])
+}
+
+pub fn run_plan(out: mut []u8, plan: Plan, with_description: bool, format: u16, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32, ctx: ref QueryContext, binding: Binding) -> WireError!usize {
+    if format > 1 { fail WireError.BadFrame }
+    mut values = [ROWS]u64 { repeat 0 }
+    let result = execute(ref folder, manifest, entries, checks, table, ref ctx, binding, plan, mut values) catch |why| {
+        if why == ExecError.Denied { return try notice(mut out, 0, "42501", "access denied") }
+        if why == ExecError.Capacity { return try notice(mut out, 0, "54000", "result exceeds row limit") }
+        if why == ExecError.Overflow { return try notice(mut out, 0, "22003", "aggregate overflow") }
+        return try notice(mut out, 0, "58030", "snapshot read failed")
+    }
+    // BIGINT is signed. Check the entire response before exposing any row.
+    for value in values[0..result.rows] {
+        if value > 9223372036854775807 { return try notice(mut out, 0, "22003", "out of BIGINT range") }
+    }
+    mut pos: usize = 0
+    if with_description { pos = try describe_plan(mut out, plan, format) }
+    for value in values[0..result.rows] {
+        pos = try row(mut out, pos, value, result.is_null, format)
+    }
+    mut command = [28]u8 { repeat 0 }
+    let at = try copy_bytes(mut command, 0, "SELECT ")
+    let count = format_digits.decimal_u64(mut command, at, result.rows as u64) catch fail WireError.Full
+    return try message(mut out, pos, 'C', command[0..at + count + 1])
+}
+
+pub fn simple(out: mut []u8, payload: []u8, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32, ctx: ref QueryContext, binding: Binding) -> WireError!usize {
+    if payload.len == 0 or payload[payload.len - 1] != 0 { fail WireError.BadFrame }
+    let input = payload[0..payload.len - 1]
+    mut empty = true
+    for byte in input {
+        if byte == 0 { fail WireError.BadFrame }
+        if byte != ' ' and byte != '\r' and byte != '\n' and byte != '\t' and byte != ';' { empty = false }
+    }
+    if empty { return try message(mut out, 0, 'I', "") }
+    let plan = bind(input, manifest.width) catch |why| {
+        if why == SqlError.UnknownColumn { return try notice(mut out, 0, "42703", "unknown column") }
+        if why == SqlError.UnknownTable { return try notice(mut out, 0, "42P01", "unknown table") }
+        if why == SqlError.Overflow { return try notice(mut out, 0, "22003", "integer overflow") }
+        if why == SqlError.Syntax { return try notice(mut out, 0, "42601", "syntax error") }
+        return try notice(mut out, 0, "0A000", "unsupported query")
+    }
+    return try run_plan(mut out, plan, true, 0, ref folder, manifest, entries, checks, table, ref ctx, binding)
+}
