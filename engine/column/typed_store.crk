@@ -11,7 +11,7 @@ import "core:path"
 import catalog.{Catalog, MAX_CATALOG_BYTES, empty_catalog}
 import catalog_store.{read}
 import layout.{SEED}
-import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, PageError, hash_from, pack_adaptive, project_adaptive, unpack, verify_adaptive}
+import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, Aggregate, PageError, Range, aggregate_adaptive, hash_from, pack_adaptive, project_adaptive, unpack, verify_adaptive}
 
 const MAGIC: u64 = 0x3130303053544243 // CBTS0001
 const MAX_PAGES: usize = 1024
@@ -73,7 +73,9 @@ fn read_entry(folder: ref host.DirectoryAccess, data: []u8, index: usize, page: 
     return size
 }
 
-fn verify(folder: ref host.DirectoryAccess, schema: ref Catalog, digest: u64, data: []u8, page: mut []u8) -> StorageError!usize {
+type Query { predicate: Range, measure: u64, total: Aggregate }
+
+fn verify(folder: ref host.DirectoryAccess, schema: ref Catalog, digest: u64, data: []u8, page: mut []u8, query: mut Query) -> StorageError!usize {
     if data.len < HEADER + ENTRY + 8 { fail StorageError.InvalidSnapshot }
     let count = try word(data, 32)
     if count == 0 or count > MAX_PAGES as u64 or data.len != HEADER + count as usize * ENTRY + 8 { fail StorageError.InvalidSnapshot }
@@ -86,7 +88,11 @@ fn verify(folder: ref host.DirectoryAccess, schema: ref Catalog, digest: u64, da
     mut rows: u64 = 0
     for i in 0..count as usize {
         let size = try read_entry(ref folder, data, i, mut page)
-        rows += try verify_adaptive(ref schema, digest, page[0..size])
+        if query.measure == 0 {
+            rows += try verify_adaptive(ref schema, digest, page[0..size])
+        } else {
+            rows += try aggregate_adaptive(ref schema, digest, page[0..size], query.predicate, query.measure, mut query.total)
+        }
     }
     if rows != try word(data, 40) { fail StorageError.InvalidSnapshot }
     return count as usize
@@ -131,9 +137,30 @@ fn execute(system: ref host.Host, raw: mut []u8, used: usize, writing: bool) -> 
     if n == 0 { return 1 }
     let digest = hash_from(SEED, stored[0..n])
     mut page = buffer.fill(mut heap, MAX_PAGE_BYTES, 0 as u8) catch { return 1 }
+    mut query = Query {
+        predicate: Range { id: 0, lower: 0, upper: 0 },
+        measure: 0,
+        total: Aggregate { matched: 0, present: 0, low: 0, high: 0 },
+    }
+    if used >= 4 and raw[0..4] == "sum\n" {
+        if used != 36 { return 1 }
+        query.predicate.id = word(raw, 4) catch { return 1 }
+        query.predicate.lower = word(raw, 12) catch { return 1 }
+        query.predicate.upper = word(raw, 20) catch { return 1 }
+        query.measure = word(raw, 28) catch { return 1 }
+        if query.measure == 0 { return 1 }
+    }
     mut count: usize = 0
     if length != 0 {
-        count = verify(ref system.files, ref schema, digest, data[0..length], mut page) catch { return 1 }
+        count = verify(ref system.files, ref schema, digest, data[0..length], mut page, mut query) catch { return 1 }
+    }
+    if query.measure != 0 {
+        put(mut raw, 0, query.total.matched) catch { return 1 }
+        put(mut raw, 8, query.total.present) catch { return 1 }
+        put(mut raw, 16, query.total.low) catch { return 1 }
+        put(mut raw, 24, query.total.high) catch { return 1 }
+        io.write_stream(ref system.stdout, raw[0..32]) catch { return 1 }
+        return 0
     }
     if writing {
         if used <= 15 { return 1 }
@@ -176,8 +203,18 @@ fn execute(system: ref host.Host, raw: mut []u8, used: usize, writing: bool) -> 
 
 fn main(system: host.Host) -> i32 {
     mut heap = system_allocator()
-    mut raw = buffer.fill(mut heap, MAX_RAW_BYTES + 16, 0 as u8) catch { return 1 }
+    mut prefix = [4]u8 { repeat 0 }
     mut used: usize = 0
+    while used < prefix.len {
+        let n = io.read(ref system.stdin, mut prefix[used..]) catch { return 1 }
+        if n == 0 { return 1 }
+        used += n
+    }
+    // A filtered aggregate needs only the request and a single encoded page.
+    mut capacity = MAX_RAW_BYTES + 16
+    if prefix == "sum\n" { capacity = 37 }
+    mut raw = buffer.fill(mut heap, capacity, 0 as u8) catch { return 1 }
+    for i in 0..prefix.len { raw[i] = prefix[i] }
     while used < raw.len {
         let n = io.read(ref system.stdin, mut raw[used..]) catch { return 1 }
         if n == 0 { break }
