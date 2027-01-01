@@ -96,13 +96,19 @@ class GenerationIOTests(unittest.TestCase):
 
     def test_full_size_sync_counts(self):
         # 750 MiB payload. Feed independently calculated intervals to
-        # check the expected final 2 or 6 MiB partial interval.
+        # check both exact and partial final intervals. A sync at the
+        # exact end must be the final barrier, never a duplicate.
         mib = 1 << 20
-        for limit, count, remainder in ((4, 187, 2), (8, 93, 6)):
-            trace = [self.export[0], event(17, 18, io.WRITE, 80)]
-            for size in [limit] * count + [remainder]:
-                trace.extend([event(20, 20, io.WRITE, size * mib), event(20, 20, io.FILE)])
-            io.verify_export(trace + self.export[3:], 65536, limit * mib)
+        for limit, count, tail in ((1, 749, 1), (2, 374, 2), (4, 187, 2), (8, 93, 6)):
+            with self.subTest(interval=limit):
+                trace = [self.export[0], event(17, 18, io.WRITE, 80)]
+                for size in [limit] * count + [tail]:
+                    trace.extend([event(20, 20, io.WRITE, size * mib), event(20, 20, io.FILE)])
+                io.verify_export(trace + self.export[3:], 65536, limit * mib)
+                with self.assertRaises(ValueError):
+                    io.verify_export(trace + self.export[2:], 65536, limit * mib)
+                with self.assertRaises(ValueError):
+                    io.verify_export(trace[:-1] + self.export[3:], 65536, limit * mib)
 
     def test_no_ack_before_sync(self):
         self.run["samples"][1]["end_ns"] = 100

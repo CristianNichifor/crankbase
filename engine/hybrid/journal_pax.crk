@@ -24,6 +24,8 @@ const KEYS: usize = 64
 // rotation and the unpaced worker take the original whole-page path.
 pub type WritePolicy { limited: bool, clock: time.Clock, sync_bytes: usize }
 const MIB: usize = 1048576
+pub const SYNC1: usize = MIB
+pub const SYNC2: usize = 2 * MIB
 pub const SYNC4: usize = 4 * MIB
 pub const SYNC8: usize = 8 * MIB
 const STRIPE_BYTES: usize = LANES * 8
@@ -47,6 +49,10 @@ fn slice_end(first: usize, offset: usize, interval: usize) -> usize {
     return first + count
 }
 
+fn intermediate_sync(interval: usize, offset: usize, final_slice: bool) -> bool {
+    return interval > 0 and !final_slice and offset % interval == 0
+}
+
 fn emit_payload(dest: mut host.FileAccess, page: []u64, seed: u64, table: []u32, checks: mut []u32, policy: WritePolicy, done: usize, rows: usize) -> PaxError!u64 {
     if !policy.limited { return try encode.emit_page(mut dest, page, false, seed, table, mut checks) }
     // A slice spans at most 64 contiguous stripes (128 KiB). Charge
@@ -62,7 +68,7 @@ fn emit_payload(dest: mut host.FileAccess, page: []u64, seed: u64, table: []u32,
         hash = try encode.emit_page(mut dest, page[first * LANES..last * LANES], false, hash, table, mut checks[first..last])
         // The normal final file sync still protects the last interval.
         // Count blocking sync time against this slice's pacing budget.
-        if interval > 0 and (base + last) % interval == 0 and (last < WIDTH or done < rows) {
+        if intermediate_sync(interval, base + last, last == WIDTH and done == rows) {
             try fs.sync(mut dest)
         }
         let now = time.now(policy.clock)
@@ -136,8 +142,10 @@ pub fn build(folder: ref host.DirectoryAccess, prefix: Prefix) -> PaxError!u64 {
 // prefix.rows is the absolute high LSN. The caller supplies the version
 // counters immediately before this segment. On failure discard counters.
 pub fn build_segment(folder: ref host.DirectoryAccess, journal: []u8, id: usize, prior: usize, prefix: Prefix, versions: mut []u64, policy: WritePolicy) -> PaxError!u64 {
-    if policy.sync_bytes != 0 and (!policy.limited or (policy.sync_bytes != SYNC4 and policy.sync_bytes != SYNC8)) {
-        fail PaxError.BadCheckpoint
+    let bytes = policy.sync_bytes
+    if bytes != 0 {
+        if !policy.limited { fail PaxError.BadCheckpoint }
+        if bytes != SYNC1 and bytes != SYNC2 and bytes != SYNC4 and bytes != SYNC8 { fail PaxError.BadCheckpoint }
     }
     if id == 0 or versions.len != KEYS or prefix.rows <= prior or prefix.rows - prior > LIMIT or prefix.trailing_bytes != 0 {
         fail PaxError.BadCheckpoint
@@ -254,7 +262,7 @@ test "paced payload intervals round up for complete and final slices" {
 }
 
 test "periodic sync slices reach exact payload boundaries across PAX pages" {
-    let periods = [2]usize { SYNC4, SYNC8 }
+    let periods = [4]usize { SYNC1, SYNC2, SYNC4, SYNC8 }
     for bytes in periods {
         let interval = bytes / STRIPE_BYTES
         mut synced: usize = 0
@@ -266,16 +274,27 @@ test "periodic sync slices reach exact payload boundaries across PAX pages" {
                 assert(last > first and last <= WIDTH and last - first <= SLICE_COLUMNS)
                 offset += last - first
                 assert(offset * STRIPE_BYTES <= (synced + 1) * bytes)
-                if offset % interval == 0 { synced += 1 }
+                if intermediate_sync(interval, offset, page == 7 and last == WIDTH) { synced += 1 }
                 first = last
             }
             assert_equal(offset, (page + 1) * WIDTH)
         }
-        assert_equal(synced, 8 * WIDTH * STRIPE_BYTES / bytes)
+        assert_equal(synced, (8 * WIDTH * STRIPE_BYTES - 1) / bytes)
     }
 }
 
 test "paced control keeps full slices across sync boundaries" {
     assert_equal(slice_end(512, 2012, 0), 576)
     assert_equal(slice_end(1472, 2972, 0), WIDTH)
+}
+
+test "final barrier covers a generation ending exactly on a sync boundary" {
+    let count = 256 * WIDTH
+    let periods = [2]usize { SYNC1, SYNC2 }
+    for bytes in periods {
+        let interval = bytes / STRIPE_BYTES
+        assert(intermediate_sync(interval, count - interval, false))
+        assert(!intermediate_sync(interval, count, true))
+    }
+    assert(!intermediate_sync(0, count, false))
 }

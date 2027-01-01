@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Paced online export with blocking sync every 1 MiB of PAX payload.
+import "core:host"
+import journal_pax.{SYNC1}
+import export_generation.{launch}
+
+fn main(system: host.Host) -> i32 {
+    return launch(move system, true, SYNC1)
+}

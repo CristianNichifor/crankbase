@@ -204,6 +204,7 @@ jobs:
         run: |
           for pair in row/server:rowserver row/reader:rowreader hybrid/server:hybridserver hybrid/checkpoint:checkpoint hybrid/restore:restore \
                       hybrid/online:online hybrid/pinned_current:pinned_current hybrid/export_generation:export_generation hybrid/paced_generation:paced_generation \
+                      hybrid/sync1_generation:sync1_generation hybrid/sync2_generation:sync2_generation \
                       hybrid/sync4_generation:sync4_generation hybrid/sync8_generation:sync8_generation \
                       hybrid/rotate:rotate hybrid/current:journal_current hybrid/updates:journal_server \
                       hybrid/journal_sealed:journal_sealed hybrid/journal_tail:journal_tail \
@@ -215,7 +216,7 @@ jobs:
             if [[ "$pair" == row/* ]]; then limit=1MiB; fi
             ../crank-lang/crank build "engine/${pair%:*}.crk" --target native --release --memory-limit "$limit" -o "$RUNNER_TEMP/${pair#*:}"
           done
-          for entry in online export_generation paced_generation sync4_generation sync8_generation; do
+          for entry in online export_generation paced_generation sync1_generation sync2_generation sync4_generation sync8_generation; do
             mkdir -p "$RUNNER_TEMP/${entry}_io"
             clang -std=gnu11 -O3 "$RUNNER_TEMP/$entry/module.c" benchmarks/generation_io.c \
               -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$RUNNER_TEMP/${entry}_io/program"

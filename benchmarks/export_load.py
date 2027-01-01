@@ -24,6 +24,8 @@ from test_row_server import receive
 MODES = {
     "export_generation": ("Unpaced", 0),
     "paced_generation": ("96 MiB/s", 0),
+    "sync1_generation": ("96 MiB/s + 1 MiB sync", 1 << 20),
+    "sync2_generation": ("96 MiB/s + 2 MiB sync", 2 << 20),
     "sync4_generation": ("96 MiB/s + 4 MiB sync", 4 << 20),
     "sync8_generation": ("96 MiB/s + 8 MiB sync", 8 << 20),
 }
@@ -156,8 +158,8 @@ def render(data, parent, plan):
             journal_digest(records, groups, parent["seals"][0], 0), "different sealed input")
     check_order(data)
     lines = ["### Background export and foreground writes", "",
-             "One instrumented writer control followed by four exports in execution order. "
-             "All five stores start with the same sealed journal and offered schedule. "
+             "One instrumented writer control followed by six exports in execution order. "
+             "All seven stores start with the same sealed journal and offered schedule. "
              "Both targets use unrounded client p99 over the full scheduled trial. "
              "A single run cannot isolate cache, scheduler or host effects.", "",
              "| PAX export policy | Client p50 ms | Client p99 ms | p99 vs writer | <15 ms | <15% increase | Peak writer MiB |",
