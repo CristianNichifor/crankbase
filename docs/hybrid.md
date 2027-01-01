@@ -125,10 +125,56 @@ leaves the connection available for a retry of the latest version.
 For CBJ2, follow the [checkpoint procedure](#cbj2-checkpoint-and-rotation)
 before admitting further versions. A second rotation is unsupported.
 
+### Immutable primary index
+
+The [offline builder](../engine/hybrid/key_build.crk) indexes one immutable
+ROWS snapshot of 1 through 8,192 assigned CBU1 records. It accepts up to
+4,096 distinct unsigned keys. Sequences start at one in file order.
+Versions start at one and increase by one per key. A bounded sorted array
+holds the winners during a single streaming pass. Insertion can shift
+every later entry. The 1 MiB tracked heap limit covers the native fixture,
+excluding stack, process overhead and the separate Python oracle.
+
+PRIMARY starts with CBIX0001, source row count, distinct key count and
+FNV-1a of the entire source. Entries in ascending key order carry key,
+version, one-based row ordinal and FNV-1a of that record. A final FNV-1a
+covers all preceding index bytes. Each number is a little-endian u64.
+Validation precedes replacement under PRIMARY.BUILD. A supervisor must
+establish writer death before removing a stale marker. Keep ROWS immutable
+throughout building and reading. Use a fresh directory per source snapshot.
+
+The [reader](../engine/hybrid/key_read.crk) loads PRIMARY and streams ROWS
+once to check every version and winner against it before serving a key.
+This makes cold open linear in source bytes with an index lookup per row.
+A warm miss uses binary search. Successful keys occupy a 64-slot FIFO
+cache. Even a cache hit reads and verifies the selected frame. Each new
+process opens cold. Checksums cover accidental corruption. The fixture
+provides no authentication or authorization.
+
+The Linux suite builds key_rows and key_index in the Hybrid binary tree.
+To exercise them with the existing offline archive, save the successful
+complete archive output first. In a separate empty directory run
+
+```sh
+"$out/key_rows/program" < "$archive" > ROWS &&
+printf B | "$out/key_index/program" &&
+python3 -c 'import struct,sys; sys.stdout.buffer.write(struct.pack("<cQQ", b"Q", 5, 5))' |
+  "$out/key_index/program" > replies
+```
+
+Discard partial output after any failure. The archive has to be the
+complete batch beginning at sequence one. The converter cannot identify
+a standalone first batch as an incomplete history. Each lookup returns
+four little-endian u64 words for version, ordinal, frame checksum and
+cache hit, all zero for an absent key. The [native comparison](../benchmarks/test_key_index.py)
+checks those answers against a map and the existing CBJ2 reader across
+rotation and successor writes. The larger key count applies only to
+immutable snapshots. Live writes and current SQL retain their limits.
+
 ### Bounded hot index experiment
 
 The [hot index](../engine/hybrid/hot_index.crk) tracks one positive
-version per resident u64 key. It is an isolated single-writer prototype.
+version per resident u64 key. The offline [primary index](#immutable-primary-index) uses it as a slot cache.
 The CBU1 protocol above still accepts keys 0 through 63.
 
 The caller supplies the allocator and a nonzero entry limit. One buffer

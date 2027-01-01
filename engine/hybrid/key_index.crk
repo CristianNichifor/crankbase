@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Offline primary-index fixture. B builds from immutable ROWS. Q opens one
+// checked snapshot and consumes little-endian u64 lookups until EOF.
+import "core:host"
+import "core:io"
+import key_build.{build}
+import key_read.{run}
+
+fn main(system: host.Host) -> i32 {
+    mut command = [1]u8 { 0 }
+    let n = io.read(ref system.stdin, mut command) catch { return 1 }
+    if n != 1 { return 1 }
+    if command[0] == 'B' {
+        let extra = io.read(ref system.stdin, mut command) catch { return 1 }
+        if extra != 0 { return 1 }
+        build(ref system.files) catch { return 1 }
+        return 0
+    }
+    if command[0] != 'Q' { return 1 }
+    run(ref system.files, ref system.stdin, ref system.stdout) catch { return 1 }
+    return 0
+}

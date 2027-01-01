@@ -18,7 +18,7 @@ CHECKS = {
     "tcp_faults": "Row and Hybrid TCP recovery after acknowledgement",
     "pressure": "Hybrid slow sync, delayed Busy retries and online 16/32/64 reservation limits",
     "generations": "Online CBJ2 live reads, pin churn and crash recovery through 128 eight-row generations",
-    "rotation": "CBJ2 checkpoint ancestry, interrupted rotation and history export",
+    "rotation": "CBJ2 rotation, archive replay and 4,096-key primary index with FIFO eviction",
     "journal_server": "Hybrid CBJ2 TCP durability and restart",
     "admission": "Hybrid admission, Busy retries and slot reuse",
     "tenants": "Tenant selection, checkpoint routing and snapshot pinning",

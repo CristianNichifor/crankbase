@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Reframe one full CBJ2 archive as assigned CBU1 records in LSN order.
+// Caller must discard partial output on any failure. The archive producer
+// verifies the source history. The builder checks key/version continuity.
+import "core:binary"
+import "core:host"
+import "core:io"
+import journal.{FRAME}
+import key_codec.{MAX_ROWS}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut row = buffer.fill(mut heap, FRAME, 0 as u8) catch { return 1 }
+    mut received: usize = 0
+    io.read_exact(ref system.stdin, mut row[0..20], mut received) catch { return 1 }
+    let width = binary.read_u16(row, 4, binary.Endian.Little) catch { return 1 }
+    let flags = binary.read_u16(row, 6, binary.Endian.Little) catch { return 1 }
+    let rows = binary.read_u32(row, 8, binary.Endian.Little) catch { return 1 }
+    let batch = binary.read_u64(row, 12, binary.Endian.Little) catch { return 1 }
+    if row[0..4] != "CBI1" or width != 1500 or flags != 0 or batch != 1 { return 1 }
+    if rows == 0 or rows as usize > MAX_ROWS { return 1 }
+    row[2] = 'U'
+    let count_end = binary.write_u32(mut row, 8, 1, binary.Endian.Little) catch { return 1 }
+    for i in 0..rows as usize {
+        io.read_exact(ref system.stdin, mut row[20..], mut received) catch { return 1 }
+        let end = binary.write_u64(mut row, count_end, i as u64 + 1, binary.Endian.Little) catch { return 1 }
+        io.write_stream(ref system.stdout, row) catch { return 1 }
+    }
+    let extra = io.read(ref system.stdin, mut row[0..1]) catch { return 1 }
+    if extra != 0 { return 1 }
+    return 0
+}

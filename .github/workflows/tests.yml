@@ -364,7 +364,7 @@ jobs:
           ../crank-lang/crank build engine/hybrid/updates.crk --target native --release --memory-limit 8MiB -o "$out/journal_server"
           clang -std=gnu11 -O1 "$out/journal_server/module.c" benchmarks/journal_gate.c -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$out/journal_server/gate"
           python3 benchmarks/test_journal_server.py ../crank-lang "$out/journal_server/program" "$out/journal_server/gate" "$out/updates/program"
-      - name: Hybrid · verify CBJ2 checkpoint ancestry and interrupted journal rotation
+      - name: Hybrid · verify CBJ2 rotation, archive and primary index recovery
         id: rotation
         run: |
           out="$RUNNER_TEMP/hybrid"
@@ -375,6 +375,10 @@ jobs:
             -Wl,--wrap=write -Wl,--wrap=fsync -Wl,--wrap=renameat -Wl,--wrap=unlinkat -lm -o "$out/rotate/gate"
           python3 benchmarks/test_rotation.py ../crank-lang "$out/journal_server/program" "$out/rotate/program" "$out/rotate/gate" "$out/journal_current/program" | tee "$out/rotation.txt"
           python3 benchmarks/test_journal_archive.py "$out/journal_archive/program" "$out/rotate/program" "$out/journal_sealed/program" "$out/journal_tail/program"
+          for entry in key_rows key_index; do
+            ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 1MiB -o "$out/$entry"
+          done
+          python3 benchmarks/test_key_index.py "$out/key_index/program"
       - name: Hybrid · verify live reads, pin churn and crash recovery through generation 128
         id: generations
         run: |

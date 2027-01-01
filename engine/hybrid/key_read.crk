@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module key_read
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import hot_index.{create, lookup, publish, retire, size, IndexError}
+import key_codec.{FRAME, INDEX_HEADER, ENTRY_BYTES, INDEX_FOOTER, MAX_KEYS, MAX_ROWS, Index, CodecError, decode_index, entry, validate_entry_frame, validate_frame}
+import layout.{SEED, hash_from}
+
+const CACHE: usize = 64
+
+pub error ReadError {
+    include fs.Error,
+    include io.Error,
+    include path.Error,
+    include CodecError,
+    include IndexError,
+    BadPartialKey,
+}
+
+// The unique count is also the miss sentinel. A decode error must never
+// masquerade as an absent key.
+fn find(index: Index, encoded: []u8, key: u64) -> ReadError!usize {
+    mut lo: usize = 0
+    mut hi = index.unique
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let item = try entry(encoded, mid)
+        if item.key == key { return mid }
+        if item.key < key { lo = mid + 1 } else { hi = mid }
+    }
+    return index.unique
+}
+
+// Check every history against the index before returning any lookup, even
+// a miss. A valid checksum on a stale winner cannot hide a later version.
+fn verify(source: mut host.FileAccess, rows: usize, encoded: []u8, frame: mut []u8) -> ReadError!Index {
+    let index = try decode_index(encoded, rows)
+    mut seen = [MAX_KEYS]u64 { repeat 0 }
+    mut digest = SEED
+    for i in 0..rows {
+        try fs.read_exact(mut source, mut frame)
+        try validate_frame(frame, i + 1)
+        digest = hash_from(digest, frame)
+        let key = try binary.read_u64(frame, 20, binary.Endian.Little)
+        let version = try binary.read_u64(frame, 28, binary.Endian.Little)
+        let slot = try find(index, encoded, key)
+        if slot == index.unique or version != seen[slot] + 1 { fail ReadError.BadIndex }
+        seen[slot] = version
+        let winner = try entry(encoded, slot)
+        if version > winner.version { fail ReadError.BadIndex }
+        if winner.version == version { try validate_entry_frame(frame, winner) }
+    }
+    if digest != index.rows_hash { fail ReadError.BadIndex }
+    for i in 0..index.unique {
+        let winner = try entry(encoded, i)
+        if seen[i] != winner.version { fail ReadError.BadIndex }
+    }
+    return index
+}
+
+pub fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream) -> ReadError!void {
+    mut heap = system_allocator()
+    let source_name = try path.parse(mut heap, "ROWS")
+    let target = try path.parse(mut heap, "PRIMARY")
+    mut source = try dir.open_read(ref folder, ref source_name)
+    defer fs.discard(move source)
+    mut file = try dir.open_read(ref folder, ref target)
+    defer fs.discard(move file)
+    let length = try fs.size(ref source)
+    let file_size = try fs.size(ref file)
+    if length == 0 or length > (MAX_ROWS * FRAME) as u64 or length % FRAME as u64 != 0 { fail ReadError.BadRows }
+    if file_size < (INDEX_HEADER + ENTRY_BYTES + INDEX_FOOTER) as u64 or file_size > (INDEX_HEADER + MAX_KEYS * ENTRY_BYTES + INDEX_FOOTER) as u64 { fail ReadError.BadIndex }
+    mut encoded = try buffer.fill(mut heap, file_size as usize, 0 as u8)
+    try fs.read_exact(mut file, mut encoded)
+    mut frame = try buffer.fill(mut heap, FRAME, 0 as u8)
+    let index = try verify(mut source, length as usize / FRAME, encoded, mut frame)
+    // An immutable snapshot makes a one-based slot a stable cache token.
+    mut hot = try create(mut heap, CACHE)
+    mut queue = [CACHE]u64 { repeat 0 }
+    mut next: usize = 0
+    mut request = [8]u8 { repeat 0 }
+    while true {
+        mut received: usize = 0
+        while received < request.len {
+            let count = try io.read(ref input, mut request[received..])
+            if count == 0 {
+                if received != 0 { fail ReadError.BadPartialKey }
+                return
+            }
+            received += count
+        }
+        let key = try binary.read_u64(request, 0, binary.Endian.Little)
+        let token = lookup(ref hot, key)
+        mut slot = index.unique
+        mut hit: u64 = 0
+        if token > 0 {
+            slot = (token - 1) as usize
+            hit = 1
+        } else {
+            slot = try find(index, encoded, key)
+            if slot < index.unique {
+                if size(ref hot) == CACHE {
+                    let victim = queue[next]
+                    let expected = lookup(ref hot, victim)
+                    try retire(mut hot, victim, expected)
+                }
+                try publish(mut hot, key, 0, slot as u64 + 1)
+                queue[next] = key
+                next = (next + 1) % CACHE
+            }
+        }
+        mut result = [32]u8 { repeat 0 }
+        if slot < index.unique {
+            let item = try entry(encoded, slot)
+            if item.key != key { fail ReadError.BadIndex }
+            try fs.read_exact_at(mut source, mut frame, (item.ordinal - 1) * FRAME as u64)
+            try validate_entry_frame(frame, item)
+            let a = try binary.write_u64(mut result, 0, item.version, binary.Endian.Little)
+            let b = try binary.write_u64(mut result, a, item.ordinal, binary.Endian.Little)
+            let c = try binary.write_u64(mut result, b, item.frame_hash, binary.Endian.Little)
+            let end = try binary.write_u64(mut result, c, hit, binary.Endian.Little)
+        }
+        try io.write_stream(ref output, result)
+    }
+}
