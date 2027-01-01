@@ -67,9 +67,7 @@ pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) ->
     query_context.check_read(ref grant, bound, refs[0..length]) catch {
         return try problem(mut out, "42501", "access denied")
     }
-    let empty = Bucket { key: 0, count: 0, total: 0, low: 0 }
-    mut groups = [LIMIT]Bucket { repeat empty }
-    mut used: usize = 0
+    mut result = begin_groups()
     mut peak: u64 = 0
     for i in 0..latest.len / STRIDE {
         let frame = latest[i * STRIDE..(i + 1) * STRIDE]
@@ -80,37 +78,60 @@ pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) ->
         if sequence > peak { peak = sequence }
         if !query_context.visible(ref grant, bound, bytes.read_le(u64, frame, HEADER_BYTES)) { continue }
         let key = cell(frame, plan.group_column)
-        if key > 9223372036854775807 { return try problem(mut out, "22003", "out of BIGINT range") }
-        mut pos: usize = 0
-        while pos < used and groups[pos].key < key { pos += 1 }
-        if pos == used or groups[pos].key != key {
-            if used == LIMIT { return try problem(mut out, "54000", "too many groups") }
-            mut j = used
-            while j > pos {
-                groups[j] = groups[j - 1]
-                j -= 1
-            }
-            groups[pos] = empty
-            groups[pos].key = key
-            used += 1
-        }
-        groups[pos].count += 1
-        if plan.kind == sql.Kind.Count { continue }
-        let value = cell(frame, plan.value_column)
-        if plan.kind == sql.Kind.Avg {
-            groups[pos].total += value / (SLOTS as u64)
-            groups[pos].low += value % (SLOTS as u64)
-        } else {
-            if value > 9223372036854775807 - groups[pos].total {
-                return try problem(mut out, "22003", "out of BIGINT range")
-            }
-            groups[pos].total += value
-        }
+        mut value: u64 = 0
+        if plan.kind != sql.Kind.Count { value = cell(frame, plan.value_column) }
+        accumulate(mut result, plan.kind, key, value) catch |why| { return try group_error(mut out, why) }
     }
     if peak != high { fail pgwire.WireError.BadFrame }
+    return try finish_groups(ref result, plan, mut out)
+}
+
+// Shared by the dense indexed store and the live PAX page. Each caller
+// authorizes every expression and supplies at most SLOTS visible winners.
+pub(package) type Aggregate { groups: [LIMIT]Bucket, used: usize }
+pub(package) error AggregateError { Overflow, Full }
+pub(package) fn begin_groups() -> Aggregate {
+    let empty = Bucket { key: 0, count: 0, total: 0, low: 0 }
+    return Aggregate { groups: [LIMIT]Bucket { repeat empty }, used: 0 }
+}
+
+pub(package) fn accumulate(result: mut Aggregate, kind: sql.Kind, key: u64, value: u64) -> AggregateError!void {
+    if key > 9223372036854775807 { fail AggregateError.Overflow }
+    mut pos: usize = 0
+    while pos < result.used and result.groups[pos].key < key { pos += 1 }
+    if pos == result.used or result.groups[pos].key != key {
+        if result.used == LIMIT { fail AggregateError.Full }
+        mut j = result.used
+        while j > pos {
+            result.groups[j] = result.groups[j - 1]
+            j -= 1
+        }
+        result.groups[pos] = Bucket { key: 0, count: 0, total: 0, low: 0 }
+        result.groups[pos].key = key
+        result.used += 1
+    }
+    result.groups[pos].count += 1
+    if kind == sql.Kind.Count { return }
+    if kind == sql.Kind.Avg {
+        result.groups[pos].total += value / (SLOTS as u64)
+        result.groups[pos].low += value % (SLOTS as u64)
+    } else {
+        if value > 9223372036854775807 - result.groups[pos].total {
+            fail AggregateError.Overflow
+        }
+        result.groups[pos].total += value
+    }
+}
+
+pub(package) fn group_error(out: mut []u8, why: AggregateError) -> pgwire.WireError!usize {
+    if why == AggregateError.Full { return try problem(mut out, "54000", "too many groups") }
+    return try problem(mut out, "22003", "out of BIGINT range")
+}
+
+pub(package) fn finish_groups(result: ref Aggregate, plan: sql.GroupedPlan, out: mut []u8) -> pgwire.WireError!usize {
     mut pos = try description(mut out, plan.group_column, plan.kind)
-    for i in 0..used {
-        let item = groups[i]
+    for i in 0..result.used {
+        let item = result.groups[i]
         mut body = [68]u8 { repeat 0 }
         mut at = try pgwire.put16(mut body, 0, 2)
         at = try number(mut body, at, item.key)
@@ -123,7 +144,7 @@ pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) ->
         }
         pos = try pgwire.message(mut out, pos, 'D', body[0..at])
     }
-    return try complete(mut out, pos, used)
+    return try complete(mut out, pos, result.used)
 }
 
 fn put(image: mut []u8, i: usize, key: u64, value: u64) {

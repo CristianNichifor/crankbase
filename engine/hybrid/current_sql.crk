@@ -80,7 +80,7 @@ fn referenced(plan: sql.Plan) -> [2]usize {
     return columns
 }
 
-fn matches(op: sql.Op, left: u64, right: u64) -> bool {
+pub(package) fn matches(op: sql.Op, left: u64, right: u64) -> bool {
     if op == sql.Op.Eq { return left == right }
     if op == sql.Op.Ne { return left != right }
     if op == sql.Op.Lt { return left < right }

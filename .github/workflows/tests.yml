@@ -441,6 +441,8 @@ jobs:
           python3 benchmarks/test_pg_current.py ../crank-lang "$out"
           python3 benchmarks/test_pg_indexed.py ../crank-lang "$out"
           python3 benchmarks/test_pg_anchored.py ../crank-lang "$out"
+          python3 benchmarks/test_wide_sql.py ../crank-lang "$out/pg_wide/program"
+          python3 benchmarks/test_wide_rotation.py ../crank-lang "$out"
           PATH="/usr/lib/postgresql/16/bin:$PATH" PYTHONPATH="$RUNNER_TEMP/driver-python" timeout 90s \
             python3 benchmarks/test_pg_publication.py ../crank-lang "$out"
           python3 benchmarks/test_index_snapshot.py ../crank-lang "$out"

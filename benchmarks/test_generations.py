@@ -62,7 +62,7 @@ def build(compiler, out):
                                timeout=120, check=True)
 
         modes = [f"sync{n}_generation" for n in SYNC_MODES]
-        for entry in ("online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", "pg_current", "pg_indexed",
+        for entry in ("online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", "pg_current", "pg_indexed", "pg_wide",
                       "init_anchored", "pg_anchored", "query_server", "indexed_current", "indexed_query_server", *modes):
             compile_entry(entry)
         # The 1 and 2 MiB modes already reach intermediate barriers on
