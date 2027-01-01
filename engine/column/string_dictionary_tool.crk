@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Native oracle adapter for the bounded byte-string dictionary codec.
+import "core:binary"
+import "core:host"
+import "core:io"
+import string_dictionary.{MAX_ENCODED_BYTES, DictError, encode, decode, equal_mask}
+
+const MAX_ROWS: usize = 256
+const MAX_VALUE_BYTES: usize = 65535
+const MAX_INPUT: usize = MAX_ENCODED_BYTES + 2 * MAX_VALUE_BYTES + 128
+
+fn read_u64(data: []u8, at: usize) -> DictError!u64 {
+    return try binary.read_u64(data, at, binary.Endian.Little)
+}
+
+fn rows(data: []u8) -> DictError!usize {
+    if data.len < 9 { fail DictError.BadRows }
+    let value = try read_u64(data, 1)
+    if value == 0 or value > MAX_ROWS as u64 { fail DictError.BadRows }
+    return value as usize
+}
+
+fn body(data: []u8, count: usize) -> DictError!usize {
+    let bitmap = (count + 7) / 8
+    if data.len < 9 + bitmap { fail DictError.BadNulls }
+    return bitmap
+}
+
+fn run(system: host.Host, request: []u8) -> i32 {
+    if request.len == 0 { return 1 }
+    let command = request[0]
+    let count = rows(request) catch { return 1 }
+    let bitmap_len = body(request, count) catch { return 1 }
+    let bitmap = request[9..9 + bitmap_len]
+    mut at = 9 + bitmap_len
+    mut heap = system_allocator()
+    if command == 'E' {
+        let offsets_bytes = (count + 1) * 2
+        if request.len < at + offsets_bytes { return 1 }
+        mut offsets = [257]u64 { repeat 0 }
+        for i in 0..count + 1 {
+            let value = binary.read_u16(request, at + i * 2, binary.Endian.Little) catch { return 1 }
+            offsets[i] = value as u64
+        }
+        at += offsets_bytes
+        if request.len - at > MAX_VALUE_BYTES { return 1 }
+        mut encoded = buffer.fill(mut heap, MAX_ENCODED_BYTES, 0 as u8) catch { return 1 }
+        let size = encode(offsets[0..count + 1], request[at..], bitmap, mut encoded) catch { return 1 }
+        io.write_stream(ref system.stdout, encoded[0..size]) catch { return 1 }
+        return 0
+    }
+    if command == 'Q' {
+        if request.len < at + 8 { return 1 }
+        let needle_len = read_u64(request, at) catch { return 1 }
+        if needle_len > MAX_VALUE_BYTES as u64 or needle_len as usize > request.len - at - 8 { return 1 }
+        let start = at + 8
+        let needle_end = start + needle_len as usize
+        let encoded = request[needle_end..]
+        mut mask = [4]u64 { repeat 0 }
+        let matches = equal_mask(encoded, bitmap, count, request[start..needle_end], mut mask) catch { return 1 }
+        mut output = [40]u8 { repeat 0 }
+        let first = binary.write_u64(mut output, 0, matches as u64, binary.Endian.Little) catch { return 1 }
+        for i in 0..4 {
+            let end = binary.write_u64(mut output, first + i * 8, mask[i], binary.Endian.Little) catch { return 1 }
+        }
+        io.write_stream(ref system.stdout, output) catch { return 1 }
+        return 0
+    }
+    if command == 'D' {
+        mut offsets = [257]u64 { repeat 0 }
+        mut values = buffer.fill(mut heap, MAX_VALUE_BYTES, 0 as u8) catch { return 1 }
+        let used = decode(request[at..], bitmap, mut offsets[0..count + 1], mut values) catch { return 1 }
+        mut output = buffer.fill(mut heap, (count + 1) * 2 + used, 0 as u8) catch { return 1 }
+        for i in 0..count + 1 {
+            if offsets[i] > MAX_VALUE_BYTES as u64 { return 1 }
+            let written = binary.write_u16(mut output, i * 2, offsets[i] as u16, binary.Endian.Little) catch { return 1 }
+            let _ = written
+        }
+        for i in 0..used { output[(count + 1) * 2 + i] = values[i] }
+        io.write_stream(ref system.stdout, output) catch { return 1 }
+        return 0
+    }
+    return 1
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut request = buffer.fill(mut heap, MAX_INPUT, 0 as u8) catch { return 1 }
+    mut used: usize = 0
+    while used < request.len {
+        let count = io.read(ref system.stdin, mut request[used..]) catch { return 1 }
+        if count == 0 { return run(move system, request[0..used]) }
+        used += count
+    }
+    return 1
+}

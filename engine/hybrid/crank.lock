@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:19805d85af1f273bbb5ba0b673c2e85d3fea5741c405a4cc5651385ec59b19cf"
+tree = "sha256:b3480f1903e8ee7fc6c6bbd39b81b1514d793f5544b065058383c9fde13071dc"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["catalog.crk", "sha256:4f5a2cfa5ee08c40261d0c3048f60c312ff630baf295f4982a7484a3012e9586"],
@@ -57,15 +57,18 @@ files = [
   ["sql_execute.crk", "sha256:fec29b0ab3edeadf17f0dec1316e100db60a52151a298215b99a34b90204f004"],
   ["sql_fixture.crk", "sha256:1b8fb45c1ce95534942dd2d1330849f8dcd14755d5d806c480678b80fc41f2ec"],
   ["store.crk", "sha256:b4f5a727584a293bdcedcfa8bb7caf5db9fc7763fc1b209ba8ad081155f99515"],
+  ["string_dictionary.crk", "sha256:3b372448a862bcaf45f5d4a92188d1a78bd5cc7a3e7abfa9ca05507b29ac0c5d"],
+  ["string_dictionary_tool.crk", "sha256:68452efcae27594bcac4b14c6f301d3a625b33efd9e712f87b7d983822515a4d"],
   ["stripes.crk", "sha256:237f2a1d8e29b9666cc2a5db4a5b21bd61e34d82d0b5f07989fa13c77be95416"],
   ["tail.crk", "sha256:dc290b3bd75e5a52d83dcfc34d54a0c2883e6f6b3e55da4268ff84cff71abb72"],
   ["timed.crk", "sha256:85a94d35c1f818892a2caa00d19ee9cc8a40d4dde0b283f52944dba9337235a0"],
   ["transpose.crk", "sha256:9f39d93bb4f746fd603e8898b5dbd98305109480e882698fae90cde997561778"],
   ["trials/generator_test.crk", "sha256:d0f954a40a7ad81be1ea66c5979fe4b4c344016f726f41d1de92c78f29c83b1d"],
   ["trials/wide.crk", "sha256:c31e41593d12b74693ba7d2dbd5d37479254464f8962bb9a7a5d2b9572fe9c0f"],
-  ["typed_block.crk", "sha256:e4de382af8761b0a3de1cac01e204cc232834950406e9dcdfa2b2e89da93c4c1"],
-  ["typed_codec.crk", "sha256:4800a0fffcfabb3ba592068a652c10be08e06f592c336d036bb86c553f7eb041"],
-  ["typed_page.crk", "sha256:9d039394d7f44d50a1cb73e784f235aedcea977d0a01e0a4acb39827013c614b"],
+  ["typed_block.crk", "sha256:67800c9cd4fee9d61cd1aa1972d918fcb499eec5ab87fba5156a5fb836f41f97"],
+  ["typed_codec.crk", "sha256:6f512310dde14a45e846f2507e1279e5ca70ea3d738bb2877f5170243b84e83c"],
+  ["typed_page.crk", "sha256:d2808ea8b3e679719809f2a2363eb136ab8d23b7eb675542f2562fdfa3364aa4"],
+  ["typed_text.crk", "sha256:8c64b3f2069b05bb60a94db46a3685789e3491ab700239f002f5f2f1ab19b027"],
   ["vector.crk", "sha256:34587c10ee8e345424c43e85685b8f66ba8a0bd0abfae8f47a8be0fa00e0180b"],
   ["zones.crk", "sha256:ac027b380202b6488e54825095fd7c94252ade82003670d6cd8a5dbbe8b68993"],
 ]
