@@ -161,3 +161,36 @@ It checks both reclaimed journals and reopens with a later active
 update. This exercises the writer's four visible keys. The barriers
 coordinate clients and cannot establish simultaneous device I/O,
 transaction isolation or sustained latency at scale.
+
+## Live Simple Query over pgwire
+
+The opt-in [pg_current](../engine/hybrid/pg_current.crk) owns the writer
+and serves its current winners to one through eight loopback peers.
+Use only on an isolated test host. Every peer gets the same grant for
+keys 0 through 3. Startup user and database are both `crankbase`.
+There is no authentication or TLS. This listener acquires
+`VERSIONS.WRITER` exclusively. After a crash confirm the writer has
+exited before clearing a stale lock.
+
+Use v3 Simple Query with one statement per message, autocommit and
+text BIGINT results. For example, send these as three separate queries.
+
+```sql
+INSERT INTO data (c0,c1,c2) VALUES (0,1,7)
+UPDATE data SET c2=8 WHERE c0=0 AND c1=1
+SELECT c2, SUM(c1) FROM data GROUP BY c2
+```
+
+The last response contains the pair (8, 2). The same current-state
+grant and version checks apply as above. Each mutation submits a full
+wide row. An exact retry of the latest version can succeed without
+another append. Capacity returns SQLSTATE 53300 and conflicting versions
+return 40001. A storage failure stops the service. Missing completion
+leaves the outcome uncertain, so retry the same version after recovery.
+
+The [publication checks](../benchmarks/test_pg_publication.py) hold a
+sync, inject a sync error, fill the shortened generation ring, export
+and restart. Driver checks use psql and psycopg with preparation disabled.
+This fixture serializes statements, including sync. It has no extended
+protocol, explicit transactions, general SQL planner or large-scale
+HTAP latency qualification.

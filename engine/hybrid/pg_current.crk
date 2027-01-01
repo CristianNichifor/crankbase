@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Opt-in trusted loopback simple-query service. One writer, one commit per statement.
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:format_digits"
+import "core:host"
+import "core:net_address"
+import "core:path"
+import "core:server"
+import "col:pgwire"
+import "col:sql"
+import "col:query_context"
+import online.{QueryOnline, open_current}
+import current_sql.{execute}
+import pg_groups.{respond}
+import sql_mutation.{compose}
+import transport.{WIDTH, REQUEST, LONG, Writer, Failure}
+import versions.{journal_high}
+
+const PG_CLIENTS: usize = 8
+const PG_INPUT: usize = sql.MAX_SQL_BYTES + 6
+const PG_OUTPUT: usize = 8192
+
+type PgClient {
+    peer: server.Peer
+    started: bool
+    declined: usize
+    want: usize
+    received: usize
+    sent: usize
+    length: usize
+}
+
+fn blank_pg(peer: server.Peer) -> PgClient {
+    return PgClient { peer, started: false, declined: 0, want: 4, received: 0, sent: 0, length: 0 }
+}
+
+fn pg_local(door: ref server.Server, peer: server.Peer) -> bool {
+    let address = server.address(ref door, peer) catch return false
+    match address {
+        net_address.Address.IPv4(ip) { return ip.octets[0] == 127 }
+        net_address.Address.IPv6(ip) { return false }
+    }
+}
+
+fn pg_error(out: mut []u8, code: []u8, detail: []u8) -> pgwire.WireError!usize {
+    let end = try pgwire.notice(mut out, 0, code, detail)
+    return try pgwire.ready(mut out, end)
+}
+
+fn pg_row(out: mut []u8, pos: usize, value: u64, missing: bool) -> pgwire.WireError!usize {
+    mut body = [32]u8 { repeat 0 }
+    mut at = try pgwire.put16(mut body, 0, 1)
+    if missing {
+        at = try pgwire.put32(mut body, at, int.max_value(u32))
+        return try pgwire.message(mut out, pos, 'D', body[0..at])
+    }
+    mut number = [20]u8 { repeat 0 }
+    let digits = format_digits.decimal_u64(mut number, 0, value) catch fail pgwire.WireError.Full
+    at = try pgwire.put32(mut body, at, digits as u32)
+    at = try pgwire.copy_bytes(mut body, at, number[0..digits])
+    return try pgwire.message(mut out, pos, 'D', body[0..at])
+}
+
+fn pg_bind_error(out: mut []u8, why: sql.SqlError) -> pgwire.WireError!usize {
+    if why == sql.SqlError.UnknownColumn { return try pg_error(mut out, "42703", "unknown column") }
+    if why == sql.SqlError.UnknownTable { return try pg_error(mut out, "42P01", "unknown table") }
+    if why == sql.SqlError.Overflow { return try pg_error(mut out, "22003", "integer overflow") }
+    if why == sql.SqlError.Syntax { return try pg_error(mut out, "42601", "syntax error") }
+    if why == sql.SqlError.TooLong { return try pg_error(mut out, "54000", "SQL exceeds byte limit") }
+    return try pg_error(mut out, "0A000", "unsupported query")
+}
+
+fn pg_select(query: mut QueryOnline, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+    if input.len == 0 or input[input.len - 1] != 0 { return try pg_error(mut out, "08P01", "invalid query frame") }
+    let text = input[0..input.len - 1]
+    for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
+    let query_plan = sql.bind(text, WIDTH) catch |why| {
+        let grouped_plan = sql.parse_grouped(text) catch {
+            return try pg_bind_error(mut out, why)
+        }
+        let watermark = journal_high(ref query.writer.writer.state) as u64
+        return try respond(query.writer.writer.latest, watermark, grouped_plan, mut out)
+    }
+    // Standard one-column queries share the current-state reader.
+
+    for i in 0..20 { query.scratch[i] = 0 }
+    for i in 20 + text.len..REQUEST { query.scratch[i] = 0 }
+    query.scratch[0] = 'C'; query.scratch[1] = 'Q'; query.scratch[2] = 'L'; query.scratch[3] = '1'
+    let _width = binary.write_u16(mut query.scratch, 4, WIDTH as u16, binary.Endian.Little) catch fail pgwire.WireError.Full
+    let _length = binary.write_u32(mut query.scratch, 8, text.len as u32, binary.Endian.Little) catch fail pgwire.WireError.Full
+    for i in 0..text.len { query.scratch[20 + i] = text[i] }
+    mut reply = [56]u8 { repeat 0 }
+    let high = journal_high(ref query.writer.writer.state) as u64
+    let _used = execute(query.writer.writer.latest, high, query.scratch, mut reply) catch {
+        return try pg_error(mut out, "58030", "snapshot read failed")
+    }
+    let status = binary.read_u64(reply, 16, binary.Endian.Little) catch fail pgwire.WireError.BadFrame
+    if status == 3 { return try pg_error(mut out, "42501", "access denied") }
+    if status == 4 { return try pg_error(mut out, "22003", "aggregate overflow") }
+    if status == 2 { return try pg_error(mut out, "0A000", "unsupported query") }
+    let count = binary.read_u64(reply, 0, binary.Endian.Little) catch fail pgwire.WireError.BadFrame
+    if query_plan.kind != sql.Kind.Project and count != 1 and !(count == 0 and query_plan.limit == 0) and status == 0 {
+        return try pg_error(mut out, "58030", "invalid query result")
+    }
+    if status == 1 and query_plan.kind != sql.Kind.Sum { return try pg_error(mut out, "58030", "invalid query result") }
+    mut column_name = [21]u8 { repeat 0 }
+    mut name_length: usize = 0
+    if query_plan.kind == sql.Kind.Count {
+        name_length = try pgwire.copy_bytes(mut column_name, 0, "count")
+    } else if query_plan.kind == sql.Kind.Sum {
+        name_length = try pgwire.copy_bytes(mut column_name, 0, "sum")
+    } else {
+        column_name[0] = 'c'
+        let digits = format_digits.decimal_u64(mut column_name, 1, query_plan.column as u64) catch fail pgwire.WireError.Full
+        name_length = 1 + digits
+    }
+    mut pos = try pgwire.describe(mut out, 0, column_name[0..name_length], 20, 0)
+    mut rows = count
+    if status == 1 { rows = 1 }
+    for i in 0..rows {
+        if status == 1 {
+            pos = try pg_row(mut out, pos, 0, true)
+        } else {
+            mut value: u64 = 0
+            if count > 0 { value = binary.read_u64(reply, 24 + (i as usize) * 8, binary.Endian.Little) catch fail pgwire.WireError.BadFrame }
+            if value > 9223372036854775807 { return try pg_error(mut out, "22003", "out of BIGINT range") }
+            pos = try pg_row(mut out, pos, value, false)
+        }
+    }
+    mut command = [40]u8 { repeat 0 }
+    let at = try pgwire.copy_bytes(mut command, 0, "SELECT ")
+    let digits = format_digits.decimal_u64(mut command, at, rows) catch fail pgwire.WireError.Full
+    let end = try pgwire.copy_bytes(mut command, at + digits, "\x00")
+    pos = try pgwire.message(mut out, pos, 'C', command[0..end])
+    return try pgwire.ready(mut out, pos)
+}
+
+fn starts(input: []u8, keyword: []u8) -> bool {
+    mut at: usize = 0
+    while at < input.len and (input[at] == ' ' or input[at] == '\t' or input[at] == '\r' or input[at] == '\n') { at += 1 }
+    if input.len - at < keyword.len { return false }
+    for i in 0..keyword.len {
+        mut c = input[at + i]
+        if c >= 'A' and c <= 'Z' { c += 32 }
+        if c != keyword[i] { return false }
+    }
+    return true
+}
+
+fn pg_mutation(query: mut QueryOnline, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+    if input.len == 0 or input[input.len - 1] != 0 { return try pg_error(mut out, "08P01", "invalid query frame") }
+    let text = input[0..input.len - 1]
+    for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
+    let mutation = sql.bind_mutation(text) catch |why| {
+        if why == sql.SqlError.UnknownTable { return try pg_error(mut out, "42P01", "unknown table") }
+        if why == sql.SqlError.Overflow { return try pg_error(mut out, "22003", "integer overflow") }
+        if why == sql.SqlError.Syntax { return try pg_error(mut out, "42601", "syntax error") }
+        if why == sql.SqlError.TooLong { return try pg_error(mut out, "54000", "SQL exceeds byte limit") }
+        return try pg_error(mut out, "0A000", "unsupported mutation")
+    }
+    query_context.check_write(ref query.writer.grant, query.writer.binding, mutation.key, query.writer.columns) catch {
+        return try pg_error(mut out, "42501", "access denied")
+    }
+    let ready = compose(mutation, query.writer.writer.latest, mut query.scratch) catch fail pgwire.WireError.Full
+    if !ready { return try pg_error(mut out, "40001", "row version conflict") }
+    let accepted = Writer.submit(mut query.writer, ref folder, query.scratch, LONG) catch {
+        query.fatal = true
+        fail pgwire.WireError.Full
+    }
+    if !accepted.accepted { return try pg_error(mut out, "40001", "row version conflict") }
+    if accepted.sequence == 0 { return try pg_error(mut out, "53300", "write capacity is full") }
+    let _high = Writer.publish(mut query.writer, ref folder) catch {
+        query.fatal = true
+        fail pgwire.WireError.Full
+    }
+    mut command = [32]u8 { repeat 0 }
+    mut n: usize = 0
+    if starts(text, "insert") {
+        n = try pgwire.copy_bytes(mut command, 0, "INSERT 0 1\x00")
+    } else {
+        n = try pgwire.copy_bytes(mut command, 0, "UPDATE 1\x00")
+    }
+    let end = try pgwire.message(mut out, 0, 'C', command[0..n])
+    return try pgwire.ready(mut out, end)
+}
+
+fn pg_dispatch(client: mut PgClient, request: []u8, out: mut []u8, query: mut QueryOnline, folder: ref host.DirectoryAccess) -> pgwire.WireError!usize {
+    if !client.started {
+        let n = try pgwire.startup(mut out, request[4..])
+        if n == 1 {
+            if client.declined == 2 { fail pgwire.WireError.BadFrame }
+            client.declined += 1
+        } else { client.started = true }
+        return n
+    }
+    if request[0] == 'X' { fail pgwire.WireError.BadFrame }
+    if request[0] != 'Q' or request.len < 6 { return try pg_error(mut out, "08P01", "unsupported protocol message") }
+    let sql_text = request[5..]
+    if starts(sql_text, "insert") or starts(sql_text, "update") {
+        return try pg_mutation(mut query, ref folder, sql_text, mut out)
+    }
+    return try pg_select(mut query, sql_text, mut out)
+}
+
+fn pg_step(door: mut server.Server, event: server.Event, client: mut PgClient, input: mut []u8, out: mut []u8, clock: time.Clock, query: mut QueryOnline, folder: ref host.DirectoryAccess) -> server.Error!void {
+    if event.expired { fail server.Error.Lost }
+    if client.length == 0 {
+        let n = try server.read(mut door, event.peer, mut input[client.received..client.want])
+        if n == 0 { fail server.Error.Lost }
+        client.received += n
+        if client.received < client.want { return }
+        mut total = client.want
+        if !client.started {
+            let size = binary.read_u32(input, 0, binary.Endian.Big) catch fail server.Error.Lost
+            if size < 8 or size as usize > PG_INPUT { fail server.Error.Lost }
+            total = size as usize
+        } else if client.want == 5 {
+            let size = binary.read_u32(input, 1, binary.Endian.Big) catch fail server.Error.Lost
+            if size < 4 or size as usize > PG_INPUT - 1 { fail server.Error.Lost }
+            total = size as usize + 1
+        }
+        if client.received < total {
+            client.want = total
+            return
+        }
+        client.length = pg_dispatch(mut client, input[0..total], mut out, mut query, ref folder) catch fail server.Error.Lost
+        server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
+    }
+    if client.sent < client.length {
+        let sent = server.write(mut door, event.peer, out[client.sent..client.length]) catch |why| {
+            if why == server.Error.NotReady { server.watch(mut door, event.peer, false, true) }
+            fail why
+        }
+        client.sent += sent
+    }
+    if client.sent < client.length {
+        server.watch(mut door, event.peer, false, true)
+        return
+    }
+    client.length = 0
+    client.sent = 0
+    client.received = 0
+    client.want = 4
+    if client.started { client.want = 5 }
+    server.watch(mut door, event.peer, true, false)
+    server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
+}
+
+fn pg_serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess, query: mut QueryOnline) -> Failure!void {
+    if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { fail Failure.Storage }
+    mut heap = system_allocator()
+    mut inputs = try buffer.fill(mut heap, PG_CLIENTS * PG_INPUT, 0 as u8)
+    mut outputs = try buffer.fill(mut heap, PG_CLIENTS * PG_OUTPUT, 0 as u8)
+    let none = server.nobody()
+    let idle = blank_pg(none.peer)
+    mut clients = [PG_CLIENTS]PgClient { repeat idle }
+    mut events = [PG_CLIENTS]server.Event { repeat none }
+    mut stopping = false
+    while !stopping or server.count(door) > 0 {
+        let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
+        for event in events[0..turn.count] {
+            let at = server.place(event.peer)
+            pg_step(mut door, event, mut clients[at], mut inputs[at * PG_INPUT..(at + 1) * PG_INPUT], mut outputs[at * PG_OUTPUT..(at + 1) * PG_OUTPUT], clock, mut query, ref folder) catch |why| {
+                if why == server.Error.NotReady { continue }
+                if query.fatal { fail why }
+                server.drop(mut door, event.peer)
+                clients[at] = idle
+                continue
+            }
+            if stopping and clients[at].length == 0 {
+                server.drop(mut door, event.peer)
+                clients[at] = idle
+            }
+        }
+        if turn.stopping and !stopping {
+            stopping = true
+            server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
+            for client in clients {
+                if client.length == 0 and server.place(client.peer) < PG_CLIENTS { server.drop(mut door, client.peer) }
+            }
+        }
+        if turn.incoming and !stopping {
+            for i in 0..PG_CLIENTS {
+                let peer = server.accept(mut door) catch |why| {
+                    if why == server.Error.NotReady or why == server.Error.Full or why == server.Error.Stopping { break }
+                    fail why
+                }
+                if !pg_local(ref door, peer) {
+                    server.drop(mut door, peer)
+                    continue
+                }
+                clients[server.place(peer)] = blank_pg(peer)
+                server.watch(mut door, peer, true, false)
+                server.deadline(mut door, peer, time.now(clock) + time.from_seconds(30))
+            }
+        }
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    mut query = open_current(ref folder, clock) catch { return 3 }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { return 2 }
+    pg_serve(mut door, clock, ref folder, mut query) catch { return 3 }
+    return 0
+}

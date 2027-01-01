@@ -202,9 +202,10 @@ impl Writer for Scoped {
 // The opt-in SQL listener shares the normal online writer and its durable
 // publication path. CQL1 reads current rows. CQM1 and CBU1 writes check
 // the full grant on the four fixture keys before touching prior values.
-type QueryOnline {
+pub(package) type QueryOnline {
     writer: Scoped
     scratch: Buffer(u8)
+    fatal: bool
 }
 
 impl Writer for QueryOnline {
@@ -248,6 +249,19 @@ impl Writer for QueryOnline {
     }
 }
 
+// The caller owns the exclusive writer lock for the entire connection service.
+pub(package) fn open_current(folder: ref host.DirectoryAccess, clock: time.Clock) -> Failure!QueryOnline {
+    let prepared = reopen(0, ref folder, ref folder, clock) catch fail Failure.Storage
+    let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
+    mut columns = [WIDTH]usize { repeat 0 }
+    for i in 0..WIDTH { columns[i] = i }
+    let grant = query_context.issue(binding, columns[0..0], columns, 0, 4) catch fail Failure.Storage
+    mut restricted = Scoped { writer: move prepared, binding, grant, columns }
+    mut writer_heap = system_allocator()
+    let scratch = buffer.fill(mut writer_heap, REQUEST, 0 as u8) catch fail Failure.Storage
+    return QueryOnline { writer: move restricted, scratch: move scratch, fatal: false }
+}
+
 fn serve(comptime limit: usize, comptime scoped_keys: usize, comptime queries: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
     mut heap = system_allocator()
     let lock = try path.parse(mut heap, "VERSIONS.WRITER")
@@ -269,7 +283,7 @@ fn run_writer(comptime limit: usize, comptime scoped_keys: usize, comptime queri
         mut restricted = Scoped { writer: move writer, binding, grant, columns }
         if queries > 0 {
             mut scratch = try buffer.fill(mut heap, REQUEST, 0 as u8)
-            mut query = QueryOnline { writer: move restricted, scratch: move scratch }
+            mut query = QueryOnline { writer: move restricted, scratch: move scratch, fatal: false }
             try run(QueryOnline, CLIENTS, mut query, mut door, clock, ref folder)
         } else {
             try run(Scoped, CLIENTS, mut restricted, mut door, clock, ref folder)
