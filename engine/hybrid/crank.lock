@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:c45199aa14f04fba9d328a807e663821d9e104702cf85142c447117450d7a423"
+tree = "sha256:b2d375b3a916e462d15eae19b77d906aac6a5a429dbb95a06819d4559892a77c"
 files = [
   ["bitpack.crk", "sha256:09f2efdfca8479411b4e747c88412c558c9275ff706c069f792c1ea4886c8d80"],
   ["crc_wide.crk", "sha256:d8deabe221fc34ff254baf5050b75129804a430e85e82cb0709ec533815d08f5"],
@@ -25,6 +25,7 @@ files = [
   ["projection.crk", "sha256:6b20d95841a4ddf0720150c67c0a0a5768b9378cbb6b06ac7c1d73c69290e78e"],
   ["publication.crk", "sha256:20c11c764615d8990d635cf9e848654ffc31dead392d2095b5f158cd65051e91"],
   ["query.crk", "sha256:f274e49f5edde6916c969e2fe75b33c7d90001060ede40882a91f7d641a8b0e0"],
+  ["query_context.crk", "sha256:8fae72f40e8101cec0a177f0450f5b15ee8437b7b03961ce6b1341e30d0b8ab1"],
   ["reader.crk", "sha256:9844918b39294ad05b618e4f5c17f22b635631bd817abb19e371c611d733d50b"],
   ["report.crk", "sha256:35ba399d8ac4619efff24fe3f9c9f36a44b516d14a8891f6bc4aabe9d66eff4c"],
   ["rle.crk", "sha256:5a7158d5b5196a52f0acfa5d9f9d46d1fbbf7bfd20809cb446827c59a91504c5"],

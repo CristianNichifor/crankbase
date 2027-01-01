@@ -11,6 +11,9 @@ This document distinguishes the [working MVP](mvp.md) from proposed work.
 The [storage contract](storage.md) describes the bytes currently accepted.
 The [roadmap](roadmap.md) gives the order for Column, Row and Hybrid.
 
+The [experimental query context](query-context.md) defines the grant checks
+for new execution paths. Existing storage tools retain direct access.
+
 ## What exists
 
 ```text

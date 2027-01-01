@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module query_context
+import pax.{COLUMNS}
+
+// Authoritative inputs from the authenticated session and pinned store.
+// Epoch changes on policy changes. Snapshot identifies one immutable row
+// ordering. The caller must pass the current binding again on every retry.
+pub type Binding {
+    tenant: u64
+    subject: u64
+    epoch: u64
+    snapshot: u64
+    width: usize
+}
+
+pub error PolicyError { Denied = "access denied" }
+
+const WORDS: usize = (COLUMNS + 63) / 64
+
+pub type QueryContext {
+    private bound: Binding
+    private reads: [WORDS]u64
+    private writes: [WORDS]u64
+    private can_read: bool
+    private first: u64
+    private limit: u64
+}
+
+fn bit(column: usize) -> u64 {
+    return (1 as u64) << ((column % 64) as u64)
+}
+
+fn grants(width: usize, columns: []usize) -> PolicyError![WORDS]u64 {
+    if columns.len > width { fail PolicyError.Denied }
+    mut words = [WORDS]u64 { repeat 0 }
+    for column in columns {
+        if column >= width { fail PolicyError.Denied }
+        let index = column / 64
+        let mask = bit(column)
+        if words[index] & mask != 0 { fail PolicyError.Denied }
+        words[index] |= mask
+    }
+    return words
+}
+
+// Only the trusted host issues grants. Neither SQL nor client parameters
+// supply the binding or the lists. Copy the lists into independent masks.
+pub fn issue(binding: Binding, readable: []usize, writable: []usize, first: u64, limit: u64) -> PolicyError!QueryContext {
+    if binding.tenant == 0 or binding.subject == 0 or binding.epoch == 0 or binding.snapshot == 0 {
+        fail PolicyError.Denied
+    }
+    if binding.width == 0 or binding.width > COLUMNS or limit < first { fail PolicyError.Denied }
+    let reads = try grants(binding.width, readable)
+    let writes = try grants(binding.width, writable)
+    return QueryContext { bound: binding, reads, writes, can_read: readable.len > 0, first, limit }
+}
+
+fn matches(ctx: ref QueryContext, binding: Binding) -> bool {
+    return ctx.bound.tenant == binding.tenant and ctx.bound.subject == binding.subject and ctx.bound.epoch == binding.epoch and ctx.bound.snapshot == binding.snapshot and ctx.bound.width == binding.width
+}
+
+fn check_columns(width: usize, words: []u64, columns: []usize) -> PolicyError!void {
+    for column in columns {
+        if column >= width { fail PolicyError.Denied }
+        if words[column / 64] & bit(column) == 0 { fail PolicyError.Denied }
+    }
+}
+
+// Preflight the complete set of referenced columns, including predicates,
+// before touching payload bytes. COUNT(*) still requires a read grant.
+pub fn check_read(ctx: ref QueryContext, binding: Binding, columns: []usize) -> PolicyError!void {
+    if !ctx.can_read or !matches(ref ctx, binding) { fail PolicyError.Denied }
+    try check_columns(binding.width, ctx.reads, columns)
+}
+
+// Apply before evaluating any user predicate, aggregate or LIMIT.
+// Ordinals are global within the pinned snapshot, never page offsets.
+pub fn visible(ctx: ref QueryContext, binding: Binding, ordinal: u64) -> bool {
+    return ctx.can_read and matches(ref ctx, binding) and ordinal >= ctx.first and ordinal < ctx.limit
+}
+
+// Check the whole mutation before staging any column or returning a cached
+// acknowledgement. Empty column sets cannot stand in for delete authority.
+pub fn check_write(ctx: ref QueryContext, binding: Binding, ordinal: u64, columns: []usize) -> PolicyError!void {
+    if columns.len == 0 or !matches(ref ctx, binding) { fail PolicyError.Denied }
+    if ordinal < ctx.first or ordinal >= ctx.limit { fail PolicyError.Denied }
+    try check_columns(binding.width, ctx.writes, columns)
+}
+
+fn session() -> Binding {
+    return Binding { tenant: 15, subject: 9, epoch: 5, snapshot: 21, width: COLUMNS }
+}
+
+fn invalid(binding: Binding, reads: []usize, writes: []usize, first: u64, limit: u64) -> bool {
+    let _ = issue(binding, reads, writes, first, limit) catch |why| { return why == PolicyError.Denied }
+    return false
+}
+
+fn read_denied(ctx: ref QueryContext, binding: Binding, columns: []usize) -> bool {
+    check_read(ref ctx, binding, columns) catch |why| { return why == PolicyError.Denied }
+    return false
+}
+
+fn write_denied(ctx: ref QueryContext, binding: Binding, ordinal: u64, columns: []usize) -> bool {
+    check_write(ref ctx, binding, ordinal, columns) catch |why| { return why == PolicyError.Denied }
+    return false
+}
+
+test "empty grants deny count, projection, visibility and mutation" {
+    let binding = session()
+    let one = [1]usize { 0 }
+    let empty = one[0..0]
+    let ctx = try issue(binding, empty, empty, 0, 100)
+    assert(read_denied(ref ctx, binding, empty))
+    assert(read_denied(ref ctx, binding, one))
+    assert(!visible(ref ctx, binding, 0))
+    assert(write_denied(ref ctx, binding, 0, empty))
+    assert(write_denied(ref ctx, binding, 0, one))
+    let blind = try issue(binding, empty, one, 0, 100)
+    assert(!visible(ref blind, binding, 0))
+    assert(read_denied(ref blind, binding, one))
+    assert(read_denied(ref blind, binding, empty))
+    try check_write(ref blind, binding, 0, one)
+    assert(write_denied(ref blind, binding, 0, empty))
+    let reader = try issue(binding, one, empty, 0, 100)
+    try check_read(ref reader, binding, empty)
+    assert(write_denied(ref reader, binding, 0, one))
+}
+
+test "invalid bindings and malformed grant lists fail closed" {
+    let binding = session()
+    let one = [1]usize { 0 }
+    mut bad = binding
+    bad.tenant = 0
+    assert(invalid(bad, one, one, 0, 1))
+    bad = binding
+    bad.subject = 0
+    assert(invalid(bad, one, one, 0, 1))
+    bad = binding
+    bad.epoch = 0
+    assert(invalid(bad, one, one, 0, 1))
+    bad = binding
+    bad.snapshot = 0
+    assert(invalid(bad, one, one, 0, 1))
+    bad = binding
+    bad.width = 0
+    assert(invalid(bad, one, one, 0, 1))
+    bad.width = COLUMNS + 1
+    assert(invalid(bad, one, one, 0, 1))
+    bad.width = 1
+    assert(invalid(bad, one, [1]usize { 1 }, 0, 1))
+    assert(invalid(binding, one, one, 2, 1))
+    assert(invalid(binding, [1]usize { int.max_value(usize) }, one, 0, 1))
+    assert(invalid(binding, one, [1]usize { COLUMNS }, 0, 1))
+    assert(invalid(binding, [2]usize { 63, 63 }, one, 0, 1))
+    assert(invalid(binding, one, [3]usize { 64, 0, 64 }, 0, 1))
+}
+
+test "column masks own their grants and reject a restricted predicate or mixed write" {
+    let binding = session()
+    mut reads = [4]usize { 0, 63, 64, COLUMNS - 1 }
+    mut writes = [3]usize { 62, 64, 128 }
+    let ctx = try issue(binding, reads, writes, 0, 1)
+    reads[0] = 62
+    writes[0] = 63
+    assert(read_denied(ref ctx, binding, reads))
+    assert(write_denied(ref ctx, binding, 0, writes))
+    try check_read(ref ctx, binding, [2]usize { 63, 63 })
+    assert(read_denied(ref ctx, binding, [2]usize { 63, 62 }))
+    assert(write_denied(ref ctx, binding, 0, [2]usize { 64, 63 }))
+    assert(read_denied(ref ctx, binding, [1]usize { int.max_value(usize) }))
+    assert(write_denied(ref ctx, binding, 0, [1]usize { int.max_value(usize) }))
+    for i in 0..COLUMNS + 1 {
+        let column = [1]usize { i }
+        assert(read_denied(ref ctx, binding, column) == !(i == 0 or i == 63 or i == 64 or i == COLUMNS - 1))
+        assert(write_denied(ref ctx, binding, 0, column) == !(i == 62 or i == 64 or i == 128))
+    }
+}
+
+fn stale(ctx: ref QueryContext, changed: Binding) {
+    let column = [1]usize { 0 }
+    assert(read_denied(ref ctx, changed, column))
+    assert(read_denied(ref ctx, changed, column[0..0]))
+    assert(!visible(ref ctx, changed, 0))
+    assert(write_denied(ref ctx, changed, 0, column))
+}
+
+test "retries need the same tenant, subject, policy epoch, snapshot and schema" {
+    let binding = session()
+    let column = [1]usize { 0 }
+    let ctx = try issue(binding, column, column, 0, 1)
+    try check_write(ref ctx, binding, 0, column)
+    mut next = binding
+    next.tenant += 1
+    stale(ref ctx, next)
+    next = binding
+    next.subject += 1
+    stale(ref ctx, next)
+    next = binding
+    next.epoch += 1
+    stale(ref ctx, next)
+    next = binding
+    next.snapshot += 1
+    stale(ref ctx, next)
+    next = binding
+    next.width -= 1
+    stale(ref ctx, next)
+    try check_write(ref ctx, binding, 0, column)
+}
+
+test "row visibility uses global snapshot ordinals across short pages" {
+    let binding = session()
+    let column = [1]usize { 0 }
+    let ctx = try issue(binding, column, column, 255, 257)
+    for row in 0..515 {
+        let allowed = row == 255 or row == 256
+        assert(visible(ref ctx, binding, row as u64) == allowed)
+        assert(write_denied(ref ctx, binding, row as u64, column) != allowed)
+    }
+    let empty = try issue(binding, column, column, 3, 3)
+    assert(!visible(ref empty, binding, 3))
+    assert(write_denied(ref empty, binding, 3, column))
+    let top = int.max_value(u64)
+    let last = try issue(binding, column, column, top - 1, top)
+    assert(visible(ref last, binding, top - 1))
+    assert(!visible(ref last, binding, top))
+    assert(write_denied(ref last, binding, top, column))
+}
