@@ -50,7 +50,7 @@ def build(compiler, out):
                                timeout=120, check=True)
 
         modes = [f"sync{n}_generation" for n in SYNC_MODES]
-        for entry in ("online", "export_generation", "pinned_current", "paced_generation", *modes):
+        for entry in ("online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", *modes):
             compile_entry(entry)
         # A padded page is smaller than either production interval. Use
         # smaller intervals to hit multiple syncs within the same page.

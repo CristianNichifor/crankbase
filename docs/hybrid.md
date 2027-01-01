@@ -239,6 +239,8 @@ unchanged between them. Overwritten rows are retained in the history.
 
 ## Online CBJ2 generations
 
+[SQL over published Hybrid history](hybrid-sql.md)
+
 Use a separate empty `store/` for this experiment. Run each executable
 from its parent directory. The online format has a different recovery
 root from the default bounded writer. There is no migration between them.
