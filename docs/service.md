@@ -290,6 +290,30 @@ against 6 and 8 MiB. Kernel socket buffers and driver memory are separate.
 The chunk run needs a hard file descriptor limit of at least 4,160.
 The driver temporarily raises a lower soft limit and then restores it.
 
+### Online intake experiment
+
+The separate `intake16.crk`, `intake32.crk` and `intake64.crk` writers
+use the [online CBJ2 store](hybrid.md#online-cbj2-generations). All allow
+64 loopback sockets. They reserve 16, 32 or 64 input frames, respectively
+192,320, 384,640 or 769,280 bytes. Each has one additional 12,020-byte
+discard frame. The WAL batch, latest versions, live response, peer state
+and kernel queues are separate costs.
+
+One reservation covers one CBU1 or CBL1 request from first readable event
+through publication. Fragments can consume the entire pool. When a new
+event arrives, the writer releases expired reservations and drains the
+remaining refused bytes to preserve framing. It refuses unsubmitted work
+older than 10 ms and applies 10 ms of backpressure after a slow publishing
+turn. An admitted write always waits for its durability barrier. A blocked
+writer cannot send Busy during a sync. This age budget excludes time in
+the socket before the first event and provides no wall-clock latency bound.
+
+For CBU1, Busy is the little-endian u64 pair `(2^64 - 1, high_lsn)`.
+A zero sequence still means storage capacity exhausted. For CBL1, Busy
+remains `(65, high_lsn)` without a body. Retry the identical request after
+backoff and keep each key's updates in order. Other entry points preserve
+their own response conventions.
+
 ## Checksum comparison
 
 The checksum trial uses eight distinct 384,640-byte inputs and rotates

@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Experimental CBJ2 admission with up to 32 outstanding frames.
+import "core:host"
+import online.{launch}
+
+fn main(system: host.Host) -> i32 {
+    return launch(32, move system)
+}

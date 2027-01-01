@@ -2,6 +2,7 @@
 // Repeated bounded CBJ2 cutovers. Only the empty successor, its directory
 // entry and ACTIVE publication run synchronously on the foreground thread.
 // The exporter and pinned readers run in separate processes.
+module online
 import "core:dir"
 import "core:file_lock"
 import "core:fs"
@@ -13,7 +14,7 @@ import journal.{CBJ2, HEADER, FOOTER64, LIMIT, seal_after}
 import layout.{SEED, hash_from}
 import pins.{PinError, acquire_pin, pin_name, release_pin}
 import live_current.{valid_live, encode_live}
-import transport.{REQUEST, CLIENTS, LONG, LIVE, Failure, Reply, Writer, run}
+import transport.{REQUEST, CLIENTS, LONG, LIVE, Failure, Reply, Writer, run, run_intake}
 import versions.{KEYS, GROUP, VersionError, Versions, from_generation, journal_high, mark_synced, stage_bounded, valid_update}
 
 error OpenError { include VersionError, include GenError, include PinError, include Failure }
@@ -195,13 +196,17 @@ fn reopen(folder: ref host.DirectoryAccess, clock: time.Clock) -> OpenError!Onli
     return move writer
 }
 
-fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+fn serve(comptime limit: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
     mut heap = system_allocator()
     let lock = try path.parse(mut heap, "VERSIONS.WRITER")
     try file_lock.acquire(ref folder, ref lock)
     defer file_lock.discard(ref folder, ref lock)
     mut writer = try reopen(ref folder, clock)
-    try run(Online, CLIENTS, mut writer, mut door, clock, ref folder)
+    if limit > 0 {
+        try run_intake(Online, limit, mut writer, mut door, clock, ref folder)
+    } else {
+        try run(Online, CLIENTS, mut writer, mut door, clock, ref folder)
+    }
     for i in 0..MAX {
         if writer.durations[i] > 0 {
             print((i + 1) * SPAN)
@@ -210,7 +215,7 @@ fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryA
     }
 }
 
-fn main(system: host.Host) -> i32 {
+pub fn launch(comptime limit: usize, system: host.Host) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -219,6 +224,10 @@ fn main(system: host.Host) -> i32 {
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if SPAN == 0 or SPAN > LIMIT or server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
-    serve(mut door, clock, ref folder) catch { return 3 }
+    serve(limit, mut door, clock, ref folder) catch { return 3 }
     return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    return launch(0, move system)
 }
