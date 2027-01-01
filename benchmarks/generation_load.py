@@ -62,11 +62,11 @@ def export(work, bins):
     return int(subprocess.check_output(latency.worker_command(bins["export_generation"]), cwd=work, timeout=240))
 
 
-def seals(store, generation, run):
+def seals(store, generation, run, *, clients=CLIENTS):
     # Capture the checksummed headers and footers while the raw journal
     # remains pinned. The PAX oracle independently verifies every cell.
     buf = bytearray()
-    _, sizes = stress.verify_schedule(run, CLIENTS, sustained.PERIOD, SPAN,
+    _, sizes = stress.verify_schedule(run, clients, sustained.PERIOD, SPAN,
                                       len(sustained.sample_points(SPAN)), sustained.DRAIN,
                                       base=(generation - 1) * SPAN)
     with (store / f"j{generation:016x}").open("rb") as stream:
@@ -105,7 +105,7 @@ def collect(work, compiler, bins, profile, plan):
         pid = children[0].pid
         masks = latency.writer_masks(pid)
         initial = drive(peers, pid, 0)
-        # Reuse the same immutable input in two isolated diagnostic stores.
+        # Reuse the same immutable input in isolated diagnostic stores.
         seed = (store / "ACTIVE").read_bytes()
         with process(work, bins["pinned_current"], plan["worker"]) as reader:
             snapshot(reader, SPAN)
