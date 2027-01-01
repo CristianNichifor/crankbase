@@ -189,7 +189,7 @@ def run(args, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
-    parser.add_argument("--profile", choices=(*PROFILES, "realistic"), default="smoke")
+    parser.add_argument("--profile", choices=(*PROFILES, "realistic", "realistic_sparse", "realistic-business"), default="smoke")
     parser.add_argument("--timed", action="store_true",
                         help="also measure generation and scan in a separate process")
     parser.add_argument("--peers", type=Path, help="CrankScope checkout containing C and Rust sources")
@@ -202,6 +202,26 @@ def main():
         parser.error("--assembly requires --peers")
     if platform.system() != "Linux":
         parser.error("requires Linux and GNU time")
+    if args.profile in ("realistic-business", "realistic_sparse"):
+        if args.baseline or args.peers or args.timed:
+            parser.error("mixed profiles have their own controls and timing boundaries")
+        if args.profile == "realistic-business":
+            import realistic_business as experiment
+        else:
+            import realistic_sparse as experiment
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work) / "mixed"
+            entry = args.profile.replace("-", "_")
+            engine, compiler = revision(ROOT), revision(args.compiler)
+            if engine["dirty"] or compiler["dirty"]:
+                parser.error("mixed receipts require clean engine and compiler checkouts")
+            subprocess.run([sys.executable, args.compiler / "crank", "build",
+                            f"engine/column/{entry}.crk", "--target", "native", "--release",
+                            "--memory-limit", "1048576", "-o", folder], cwd=ROOT, check=True,
+                           stdout=sys.stderr, timeout=180)
+            data = experiment.collect(folder / "program", engine["commit"], compiler["commit"])
+            print(json.dumps(data, indent=2, sort_keys=True))
+        return
     if args.profile == "realistic":
         if args.baseline or args.peers or args.timed:
             parser.error("realistic has its own control and timing boundaries")

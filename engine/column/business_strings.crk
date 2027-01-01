@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module business_strings
+import front_strings.{FrontError, encode_front, decode_front}
+import null_mode.{encode_mode, decode_mode}
+import pax.{PAGE_ROWS}
+
+// A dictionary shares the compact null header. Bit 7 selects up to
+// sixteen length-prefixed values in first-use order followed by two
+// four-bit indices per byte, low nibble first. NULLs consume no code.
+const LIMIT: usize = 16
+pub const MAX_ENCODED_BYTES: usize = 33 + PAGE_ROWS + PAGE_ROWS * 128
+
+fn missing(nulls: []u8, row: usize) -> bool {
+    return (nulls[row / 8] & ((1 as u8) << ((row % 8) as u8))) != 0
+}
+
+fn copy(dest: mut []u8, at: usize, source: []u8) -> usize {
+    for i in 0..source.len { dest[at + i] = source[i] }
+    return at + source.len
+}
+
+// encode_front checks every offset and value before it can return
+// ShortOutput. A shorter dictionary can still fit in that case.
+fn limit_front(offsets: []u64, data: []u8, nulls: []u8, dest: mut []u8) -> FrontError!usize {
+    return encode_front(offsets, data, nulls, mut dest) catch |why| {
+        if why != FrontError.ShortOutput { fail why }
+        return dest.len + 1
+    }
+}
+
+pub fn encode_strings(offsets: []u64, data: []u8, nulls: []u8, dest: mut []u8) -> FrontError!usize {
+    let baseline = try limit_front(offsets, data, nulls, mut dest)
+    mut entries = [LIMIT]usize { repeat 0 }
+    mut indices = [128]u8 { repeat 0 }
+    mut count: usize = 0
+    mut present: usize = 0
+    mut mode = [33]u8 { repeat 0 }
+    let head = encode_mode(nulls, offsets.len - 1, mut mode) catch fail FrontError.BadShape
+    mut size = head + 1
+    for row in 0..offsets.len - 1 {
+        if missing(nulls, row) { continue }
+        let value = data[offsets[row] as usize..offsets[row + 1] as usize]
+        mut index: usize = 0
+        while index < count {
+            let first = entries[index]
+            if value == data[offsets[first] as usize..offsets[first + 1] as usize] { break }
+            index += 1
+        }
+        if index == count {
+            if count == LIMIT {
+                if baseline > dest.len { fail FrontError.ShortOutput }
+                return baseline
+            }
+            entries[count] = row
+            size += 1 + value.len
+            count += 1
+        }
+        indices[present / 2] |= (index as u8) << (4 * (present % 2) as u8)
+        present += 1
+    }
+    let bytes = (present + 1) / 2
+    if count == 0 or size + bytes >= baseline {
+        if baseline > dest.len { fail FrontError.ShortOutput }
+        return baseline
+    }
+    mode[0] |= 128
+    copy(mut dest, 0, mode[0..head])
+    dest[head] = count as u8
+    mut at = head + 1
+    for first in entries[0..count] {
+        let value = data[offsets[first] as usize..offsets[first + 1] as usize]
+        dest[at] = value.len as u8
+        at = copy(mut dest, at + 1, value)
+    }
+    return copy(mut dest, at, indices[0..bytes])
+}
+
+fn code(indices: []u8, i: usize) -> usize {
+    return ((indices[i / 2] >> (4 * (i % 2) as u8)) & 15) as usize
+}
+
+pub fn decode_strings(encoded: []u8, nulls: mut []u8, offsets: mut []u64, data: mut []u8) -> FrontError!usize {
+    if encoded.len == 0 { fail FrontError.BadBlock }
+    if encoded[0] & 128 == 0 { return try decode_front(encoded, mut nulls, mut offsets, mut data) }
+    if offsets.len < 2 or offsets.len > PAGE_ROWS + 1 { fail FrontError.BadShape }
+    let rows = offsets.len - 1
+    if nulls.len != (rows + 7) / 8 { fail FrontError.BadShape }
+    mut bitmap = [32]u8 { repeat 0 }
+    mut mode = [33]u8 { repeat 0 }
+    mode[0] = encoded[0] & 127
+    mut head: usize = 1
+    if mode[0] == 2 {
+        if encoded.len < 1 + nulls.len { fail FrontError.BadBlock }
+        head = copy(mut mode, 1, encoded[1..1 + nulls.len])
+    }
+    decode_mode(mode[0..head], rows, mut bitmap[0..nulls.len]) catch fail FrontError.BadBlock
+    if encoded.len <= head { fail FrontError.BadBlock }
+    let count = encoded[head] as usize
+    if count == 0 or count > LIMIT { fail FrontError.BadBlock }
+    mut starts = [LIMIT]usize { repeat 0 }
+    mut ends = [LIMIT]usize { repeat 0 }
+    mut at = head + 1
+    for i in 0..count {
+        if at >= encoded.len { fail FrontError.BadBlock }
+        let size = encoded[at] as usize
+        at += 1
+        if size > 128 or size > encoded.len - at { fail FrontError.BadBlock }
+        starts[i] = at
+        ends[i] = at + size
+        for j in 0..i {
+            if encoded[starts[j]..ends[j]] == encoded[at..at + size] { fail FrontError.BadBlock }
+        }
+        at += size
+    }
+
+    // Reject invalid references, noncanonical padding and expansion
+    // before publishing anything to caller buffers.
+    let indices = encoded[at..encoded.len]
+    mut present: usize = 0
+    for row in 0..rows { if !missing(bitmap, row) { present += 1 } }
+    if indices.len != (present + 1) / 2 { fail FrontError.BadBlock }
+    if present % 2 == 1 and indices[indices.len - 1] >= 16 { fail FrontError.BadBlock }
+    mut used: usize = 0
+    mut expanded: usize = 0
+    for i in 0..present {
+        let index = code(indices, i)
+        if index >= count or index > used { fail FrontError.BadBlock }
+        if index == used { used += 1 }
+        expanded += ends[index] - starts[index]
+    }
+    if used != count or encoded.len >= head + present + expanded { fail FrontError.BadBlock }
+    if data.len < expanded { fail FrontError.ShortOutput }
+    copy(mut nulls, 0, bitmap[0..(rows + 7) / 8])
+    offsets[0] = 0
+    mut i: usize = 0
+    mut pos: usize = 0
+    for row in 0..rows {
+        if !missing(bitmap, row) {
+            let index = code(indices, i)
+            pos = copy(mut data, pos, encoded[starts[index]..ends[index]])
+            i += 1
+        }
+        offsets[row + 1] = pos as u64
+    }
+    return pos
+}
+
+fn refused(block: []u8) -> bool {
+    mut bitmap = [1]u8 { 77 }
+    mut offsets = [7]u64 { repeat 77 }
+    mut raw = [5]u8 { repeat 77 }
+    decode_strings(block, mut bitmap, mut offsets, mut raw) catch |why| {
+        return why == FrontError.BadBlock and bitmap[0] == 77 and offsets == [7]u64 { repeat 77 } and raw == [5]u8 { repeat 77 }
+    }
+    return false
+}
+
+test "packed codes skip nulls and preserve odd tail and first occurrence order" {
+    let offsets = [7]u64 { 0, 1, 2, 3, 3, 4, 5 }
+    mut block = [10]u8 { repeat 0 }
+    assert_equal(try encode_strings(offsets, "ababa", [1]u8 { 8 }, mut block), 10)
+    assert(block == [10]u8 { 130, 8, 2, 1, 'a', 1, 'b', 16, 16, 0 })
+    mut bitmap = [1]u8 { 0 }
+    mut starts = [7]u64 { repeat 0 }
+    mut raw = [5]u8 { repeat 0 }
+    assert_equal(try decode_strings(block, mut bitmap, mut starts, mut raw), 5)
+    assert(bitmap[0] == 8 and starts == offsets and raw[0..5] == "ababa")
+    assert(refused(block[0..9]))
+    block[9] = 16
+    assert(refused(block))
+    block[9] = 2
+    assert(refused(block))
+    block[9] = 0
+    block[7] = 1
+    assert(refused(block))
+    block[7] = 16
+    block[6] = 'a'
+    assert(refused(block))
+}
+
+test "dictionary admits all sixteen packed codes and falls back without expansion" {
+    mut offsets = [33]u64 { repeat 0 }
+    for i in 0..33 { offsets[i] = i as u64 }
+    mut encoded = [65]u8 { repeat 0 }
+    let nulls = [4]u8 { repeat 0 }
+    assert_equal(try encode_strings(offsets, "abcdefghijklmnopabcdefghijklmnop", nulls, mut encoded), 50)
+    assert(encoded[0] == 128 and encoded[1] == 16 and encoded[49] == 254)
+    assert_equal(try encode_strings(offsets, "abcdefghijklmnopabcdefghijklmnox", nulls, mut encoded), 65)
+    assert(encoded[0] == 0)
+}

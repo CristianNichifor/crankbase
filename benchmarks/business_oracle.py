@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regenerate business blocks and check every native encoding and scan result."""
+
+from bisect import bisect_right
+from copy import deepcopy
+from functools import lru_cache
+from hashlib import sha256
+from itertools import accumulate, chain
+import struct
+
+from density import candidates
+from realistic_model import COLUMNS, PAGES, ROWS_PER_PAGE, SEED, Xoshiro256StarStar
+from test_decimal_float import bits_of, encode_words, float_of, write_words
+from test_delta_pack import checksum, pack_deltas
+import test_front_strings as strings
+from test_xor_float import encode as xor
+
+
+FRAME = struct.Struct("<5Q")
+WORD = struct.Struct("<Q")
+ZIPF8 = list(accumulate(840 // i for i in range(1, 9)))
+ZIPF16 = list(accumulate(720720 // i for i in range(1, 17)))
+
+
+def _values(rng, page, column):
+    rows = range(page * ROWS_PER_PAGE, (page + 1) * ROWS_PER_PAGE)
+    if column < 20:
+        return "constant", [page * 100 + column] * ROWS_PER_PAGE
+    if column < 60:
+        return "timestamp", [1_700_000_000_000 + 1000 * r + 10 * column + rng.below(10)
+                             for r in rows]
+    if column < 100:
+        return "zipf", [bisect_right(ZIPF8, rng.below(ZIPF8[-1])) for _ in rows]
+    if column < 500:
+        factor = 100 if column % 2 == 0 else 10000
+        return "decimal", [bits_of((rng.next_u64() % 100000) / factor) for _ in rows]
+    if column < 900:
+        ticks = column * 4096 + page * ROWS_PER_PAGE
+        result = []
+        for _ in rows:
+            ticks += rng.below(5) - 1
+            result.append(bits_of(ticks / 4096))
+        return "drift", result
+    if column < 1200:
+        return "category", [b"category-%02d" % bisect_right(ZIPF16, rng.below(ZIPF16[-1]))
+                            for _ in rows]
+    return "path", [None if rng.below(100) < 70 else
+                    b"https://api.crankbase.io/v1/tenants/eu-central/%04d/events/%04d" % (column, r)
+                    for r in rows]
+
+
+def _density(values):
+    return write_words(min(candidates(values), key=lambda pair: len(pair[1]))[1])
+
+
+def _decimal(bits):
+    for scale in (2, 4):
+        factor = 10 ** scale
+        integers = []
+        for word in bits:
+            scaled = float_of(word) * factor
+            if not 0 <= scaled <= 99999.5:
+                break
+            value = int(scaled + 0.5)
+            if bits_of(value / factor) != word:
+                break
+            integers.append(value)
+        else:
+            return bytes((4, scale)) + _density(integers)
+    return b"\x05" + write_words(encode_words(bits))
+
+
+def _numeric(column, values):
+    raw = write_words(values)
+    options = [b"\x00" + raw]
+    if column < 100:
+        options.append(b"\x02" + _density(values))
+        if all(a <= b for a, b in zip(values, values[1:])):
+            options.append(b"\x03" + pack_deltas(values))
+    else:
+        options.append(xor(values))
+        options.append(_decimal(values) if column < 500 else b"\x02" + _density(values))
+    block = min(options, key=len)
+    codec = ("raw", "xor", "density", "delta", "scaled_decimal", "decimal_exceptions")[block[0]]
+    return raw, block, codec, checksum(values), len(raw)
+
+
+def _strings(values):
+    direct = strings.raw(values)
+    block = strings.encode(values)
+    present = [v for v in values if v is not None]
+    table = dict.fromkeys(present)
+    if 1 <= len(table) <= 16:
+        codes = {value: index for index, value in enumerate(table)}
+        head = 33 if direct[0] == 2 else 1
+        dictionary = bytes([direct[0] | 128]) + direct[1:head] + bytes([len(table)])
+        dictionary += b"".join(bytes([len(v)]) + v for v in table)
+        packed = sum(codes[value] << (4 * i) for i, value in enumerate(present))
+        dictionary += packed.to_bytes((len(present) + 1) // 2, "little")
+        block = min(block, dictionary, key=len)
+    codec = {0: "direct", 64: "front", 128: "dictionary4"}[block[0] & 192]
+    offsets = accumulate((len(v or b"") for v in values), initial=0)
+    data = b"".join(present)
+    digest = checksum(chain(strings.bitmap(values), offsets, data))
+    return direct, block, codec, digest, len(data)
+
+
+def _count(dest, key, before, after):
+    row = dest.setdefault(key, dict(blocks=0, raw_bytes=0, encoded_bytes=0, savings_bytes=0))
+    row["blocks"] += 1
+    row["raw_bytes"] += before
+    row["encoded_bytes"] += after
+    row["savings_bytes"] += before - after
+
+
+@lru_cache(maxsize=1)
+def _oracle():
+    rng = Xoshiro256StarStar()
+    expected = []
+    raw_hash, encoded_hash, query = sha256(), sha256(), sha256()
+    nulls = logical_bytes = raw_bytes = encoded_bytes = 0
+    codecs, families = {}, {}
+    for page in range(PAGES):
+        for column in range(COLUMNS):
+            family, values = _values(rng, page, column)
+            if column < 900:
+                raw, body, codec, digest, logical = _numeric(column, values)
+            else:
+                nulls += values.count(None)
+                raw, body, codec, digest, logical = _strings(values)
+            if len(body) > len(raw) + int(column < 900):
+                raise ValueError("raw fallback bound exceeded")
+            raw_hash.update(raw)
+            encoded_hash.update(body)
+            query.update(WORD.pack(digest))
+            expected.append((body, digest))
+            logical_bytes += logical
+            raw_bytes += len(raw)
+            encoded_bytes += len(body)
+            _count(codecs, codec, len(raw), len(body))
+            _count(families, family, len(raw), len(body))
+
+    return expected, dict(seed=SEED, pages=PAGES, rows=PAGES * ROWS_PER_PAGE,
+                          rows_per_page=ROWS_PER_PAGE, columns=COLUMNS, blocks=len(expected),
+                          nulls=nulls, logical_bytes=logical_bytes, raw_bytes=raw_bytes,
+                          encoded_bytes=encoded_bytes, savings_bytes=raw_bytes - encoded_bytes,
+                          codecs=codecs, families=families, input_sha256=raw_hash.hexdigest(),
+                          encoded_sha256=encoded_hash.hexdigest(), query_sha256=query.hexdigest())
+
+
+def summary():
+    """Exclude the measurement transport header from the encoded block sizes."""
+    return deepcopy(_oracle()[1])
+
+
+def verify_stream(raw, timed=True):
+    """Check all bodies, scans and timing mode before returning measured totals."""
+    expected, stats = _oracle()
+    cursor = plain_ns = decoded_ns = 0
+    for i, (body, digest) in enumerate(expected):
+        if len(raw) - cursor < FRAME.size:
+            raise ValueError(f"short header at block {i}")
+        length, plain, decoded, first, second = FRAME.unpack_from(raw, cursor)
+        cursor += FRAME.size
+        if length != len(body) or raw[cursor:cursor + length] != body:
+            raise ValueError(f"wrong encoding at block {i} (column {i % COLUMNS})")
+        if plain != digest or decoded != digest:
+            raise ValueError(f"wrong scan digest at block {i}")
+        if not timed and (first or second):
+            raise ValueError(f"unexpected timing at block {i}")
+        plain_ns += first
+        decoded_ns += second
+        cursor += length
+    if cursor != len(raw):
+        raise ValueError("unexpected trailing data")
+    if timed and not (plain_ns and decoded_ns):
+        raise ValueError("missing scan timings")
+    return dict(blocks=len(expected), plain_ns=plain_ns, decoded_ns=decoded_ns,
+                query_sha256=stats["query_sha256"])

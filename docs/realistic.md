@@ -166,3 +166,50 @@ database file format.
 * Each block has at most 256 rows. A present string has at most 128
   bytes. These limits bound scratch space. They do not imply a limit
   on overall process RSS or a guarantee of faster scans.
+
+## Synthetic business profile
+
+Run `python3 benchmarks/column.py --profile realistic-business --compiler ../crank-lang`
+on clean Linux checkouts, or select `realistic-business` in Benchmarks.
+The existing high-entropy fixture remains a control under
+`--profile realistic_sparse`. Use the same revisions when comparing runs.
+
+The seed drives four pages of 256 rows in column order. Each numeric
+page stores 256 binary64 bit patterns or unsigned integers.
+
+| Columns | Values | Candidate encodings |
+| --- | --- | --- |
+| 0–99 | 20 constants, 40 jittered timestamps and 40 Zipf-distributed ranks | Density and delta |
+| 100–499 | Cents and ten-thousandths | Exact rescaling and integer packing, XOR |
+| 500–899 | Drifting measurements with increments of 1/4096, reanchored per page | XOR and density |
+| 900–1199 | Sixteen Zipf-distributed category labels | Four-bit dictionary and front coding |
+| 1200–1499 | Approximately 70% nulls and structured API paths | Front coding and small dictionaries |
+
+The decimal candidate uses two known scales and checks bitwise reconstruction.
+It implements a subset of the techniques used by ALP. Numeric fallback
+adds at most one selector byte to 2,048 raw bytes. Strings keep selector
+bits in their existing mode byte. Each chosen string body is bounded by
+direct encoding, including null and length metadata.
+
+The independent model checks encoded bytes and a checksum of original
+and restored values for every block. The query digest hashes those
+checksums in order. The numerator counts eight bytes per numeric value
+and present string bytes. The headline denominator adds two modeled
+length bytes per block to all encoded bodies. Diagnostic framing in the
+test stream takes 40 bytes per block including length, digests and times.
+It is excluded from that model. Neither number represents a database
+file with indexes and durability metadata.
+
+Four fresh processes alternate which scan runs first. Timers surround
+the plain checksum or decode plus checksum on hot blocks. The report
+compares medians of the summed timers and includes the highest GNU time
+RSS for the native children. Output, encoding and generation are outside
+scan timing. The 1 MiB allocator cap and 2.5 MiB RSS goal are separate.
+Threshold misses remain visible in valid receipts. Replay verifies the
+deterministic fields and recomputes metrics from recorded trials. It
+cannot independently reproduce timestamps or RSS.
+
+```sh
+python3 benchmarks/realistic_business.py --receipt realistic-business.json \
+  --engine "$ENGINE_REV" --compiler "$COMPILER_REV"
+```

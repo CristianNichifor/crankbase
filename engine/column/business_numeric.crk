@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module business_numeric
+import "core:bytes"
+import decimal_float.{encode, decode}
+import density.{cb_density_encode, cb_density_decode}
+import numeric.{numeric_encode_block, numeric_decode_block}
+import pax.{PAGE_ROWS}
+import xor_float.{encode_xor, decode_xor}
+
+// Fixed 256-row pages. Mode zero is always a legal raw fallback. The
+// standalone XOR controls already reserve modes zero and one.
+const NULL_BYTES: usize = PAGE_ROWS / 8
+const RAW_SIZE: usize = PAGE_ROWS * 8 + 1
+const DENSITY: u8 = 2
+const DELTA: u8 = 3
+const SCALED: u8 = 4
+const EXCEPTIONS: u8 = 5
+pub error NumericError { BadShape, BadBlock, ShortOutput }
+
+fn raw(values: []u64, encoded: mut []u8) -> usize {
+    encoded[0] = 0
+    for i in 0..PAGE_ROWS { bytes.write_le(u64, mut encoded, 1 + i * 8, values[i]) }
+    return RAW_SIZE
+}
+
+// For the two nonnegative business scales, multiplication by the decimal
+// factor can land just above or below the integer. Accept the rounded
+// candidate only if division reproduces the original 64 bits, including
+// the sign of zero. Inspect exceptional patterns before any float cast.
+fn convert(values: []u64, factor: f64, scaled: mut []u64) -> bool {
+    for i in 0..PAGE_ROWS {
+        if values[i] >> 63 != 0 or values[i] >> 52 == 2047 { return false }
+        let value = f64_from_bits(values[i])
+        if value > 1000.0 { return false }
+        let product = value * factor
+        if product > 99999.5 { return false }
+        let candidate = (product + 0.5) as u64
+        if f64_to_bits((candidate as f64) / factor) != values[i] { return false }
+        scaled[i] = candidate
+    }
+    return true
+}
+
+pub fn encode_numeric(column: usize, values: []u64, encoded: mut []u8) -> NumericError!usize {
+    if column >= 900 or values.len != PAGE_ROWS { fail NumericError.BadShape }
+    if encoded.len < RAW_SIZE { fail NumericError.ShortOutput }
+    if column < 100 {
+        let nulls = [NULL_BYTES]u8 { repeat 0 }
+        mut block = [1 + (PAGE_ROWS + 2) * 8]u8 { repeat 0 }
+        let size = numeric_encode_block(values, nulls, true, mut block) catch fail NumericError.BadBlock
+        if size >= RAW_SIZE { return raw(values, mut encoded) }
+        encoded[0] = DENSITY + block[0]
+        for i in 1..size { encoded[i] = block[i] }
+        return size
+    }
+
+    let best = encode_xor(values, mut encoded) catch fail NumericError.BadBlock
+    mut words = [PAGE_ROWS + 5]u64 { repeat 0 }
+    mut count: usize = 0
+    mut mode = DENSITY
+    mut scale: u8 = 0
+    if column < 500 {
+        mut scaled = [PAGE_ROWS]u64 { repeat 0 }
+        if convert(values, 100.0, mut scaled) { scale = 2 }
+        else if convert(values, 10000.0, mut scaled) { scale = 4 }
+        if scale > 0 {
+            mode = SCALED
+            count = cb_density_encode(scaled, mut words) catch fail NumericError.BadBlock
+        } else {
+            mode = EXCEPTIONS
+            count = encode(values, mut words) catch fail NumericError.BadBlock
+        }
+    } else {
+        count = cb_density_encode(values, mut words) catch fail NumericError.BadBlock
+    }
+    mut start: usize = 1
+    if mode == SCALED { start = 2 }
+    let size = start + count * 8
+    if size >= best { return best }
+    encoded[0] = mode
+    if mode == SCALED { encoded[1] = scale }
+    for i in 0..count { bytes.write_le(u64, mut encoded, start + i * 8, words[i]) }
+    return size
+}
+
+pub fn decode_numeric(encoded: []u8, values: mut []u64) -> NumericError!void {
+    if encoded.len == 0 or encoded.len > RAW_SIZE or values.len != PAGE_ROWS { fail NumericError.BadShape }
+    let mode = encoded[0]
+    if mode <= 1 {
+        decode_xor(encoded, mut values) catch fail NumericError.BadBlock
+        return
+    }
+    if mode > EXCEPTIONS or encoded.len >= RAW_SIZE { fail NumericError.BadBlock }
+    if mode == DELTA {
+        mut block = [RAW_SIZE]u8 { repeat 0 }
+        block[0] = 1
+        for i in 1..encoded.len { block[i] = encoded[i] }
+        let nulls = [NULL_BYTES]u8 { repeat 0 }
+        numeric_decode_block(block[0..encoded.len], nulls, PAGE_ROWS, true, mut values) catch fail NumericError.BadBlock
+        return
+    }
+    mut start: usize = 1
+    mut factor = 100.0
+    if mode == SCALED {
+        if encoded.len < 2 { fail NumericError.BadShape }
+        start = 2
+        if encoded[1] == 4 { factor = 10000.0 }
+        else if encoded[1] != 2 { fail NumericError.BadBlock }
+    }
+    if (encoded.len - start) % 8 != 0 { fail NumericError.BadShape }
+    let count = (encoded.len - start) / 8
+    mut words = [PAGE_ROWS]u64 { repeat 0 }
+    for i in 0..count { words[i] = bytes.read_le(u64, encoded, start + i * 8) }
+    if mode == EXCEPTIONS {
+        if count < 2 or words[1] != PAGE_ROWS as u64 { fail NumericError.BadShape }
+        decode(words[0..count], mut values) catch fail NumericError.BadBlock
+        return
+    }
+    mut staged = [PAGE_ROWS]u64 { repeat 0 }
+    cb_density_decode(words[0..count], mut staged) catch fail NumericError.BadBlock
+    for i in 0..PAGE_ROWS {
+        if mode == SCALED {
+            if staged[i] > 99999 { fail NumericError.BadBlock }
+            staged[i] = f64_to_bits((staged[i] as f64) / factor)
+        }
+    }
+    for i in 0..PAGE_ROWS { values[i] = staged[i] }
+}
+
+fn check_page(column: usize, source: []u64, mode: u8, scale: u8) -> NumericError!void {
+    mut encoded = [RAW_SIZE]u8 { repeat 255 }
+    let size = try encode_numeric(column, source, mut encoded)
+    assert(size <= RAW_SIZE and encoded[0] == mode)
+    if mode == SCALED { assert(encoded[1] == scale) }
+    if mode == 0 { assert(size == RAW_SIZE) }
+    mut restored = [PAGE_ROWS]u64 { repeat 0 }
+    try decode_numeric(encoded[0..size], mut restored)
+    for i in 0..PAGE_ROWS { assert(restored[i] == source[i]) }
+}
+
+test "business decimals round to an integer only after verifying all original bits" {
+    mut source = [PAGE_ROWS]u64 { repeat 0 }
+    for i in 0..PAGE_ROWS { source[i] = f64_to_bits(((i * 371 + 29) as f64) / 100.0) }
+    try check_page(100, source, SCALED, 2)
+    for i in 0..PAGE_ROWS { source[i] = f64_to_bits(((i * 371 + 29) as f64) / 10000.0) }
+    try check_page(101, source, SCALED, 4)
+    for i in 0..PAGE_ROWS { source[i] = f64_to_bits(((i % 19) as f64) / 4.0) }
+    source[2] = 0x8000000000000000
+    source[3] = 0x7ff8000000000042
+    try check_page(100, source, EXCEPTIONS, 0)
+}
+
+test "business selectors bound noisy input and preserve monotone and repeated values" {
+    mut source = [PAGE_ROWS]u64 { repeat 0 }
+    try check_page(0, source, DENSITY, 0)
+    for i in 0..PAGE_ROWS { source[i] = f64_to_bits(((i / 4) as f64) / 10.0) }
+    try check_page(500, source, 1, 0)
+    for i in 0..PAGE_ROWS { source[i] = 1720000000000 + i as u64 }
+    try check_page(39, source, DELTA, 0)
+    mut next: u64 = 1234567
+    for i in 0..PAGE_ROWS {
+        next = int.wrapping_add(int.wrapping_mul(next, 6364136223846793005 as u64), 1 as u64)
+        source[i] = next
+    }
+    try check_page(60, source, 0, 0)
+    try check_page(899, source, 0, 0)
+}
+
+fn refused(block: []u8) -> bool {
+    mut output = [PAGE_ROWS]u64 { repeat 7 }
+    decode_numeric(block, mut output) catch {
+        for value in output { if value != 7 { return false } }
+        return true
+    }
+    return false
+}
+
+test "business decimal errors do not publish partial blocks" {
+    mut source = [PAGE_ROWS]u64 { repeat 0 }
+    for i in 0..PAGE_ROWS { source[i] = f64_to_bits(((i * 371 + 29) as f64) / 100.0) }
+    mut encoded = [RAW_SIZE]u8 { repeat 0 }
+    let size = try encode_numeric(100, source, mut encoded)
+    assert(refused(encoded[0..1]))
+    assert(refused(encoded[0..size - 1]))
+    encoded[1] = 3
+    assert(refused(encoded[0..size]))
+    encoded[1] = 2
+    encoded[size - 1] ^= 1
+    assert(refused(encoded[0..size]))
+}

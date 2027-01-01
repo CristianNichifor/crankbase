@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Consume one shared generator in page, column, row order.
+module business_data
+import "core:random"
+import pax.{COLUMNS, PAGE_ROWS}
+import realistic.{SEED, ProfileError, PAGES, NUMERIC_COLUMNS, NULL_BYTES}
+
+// An integer weight of lcm(1..n) / rank gives exact reciprocal weights.
+// With n = 8 the total is 2283, with n = 16 it is 2436559.
+fn zipf(rank: u64, unit: u64, count: usize) -> usize {
+    mut draw = rank
+    for i in 0..count {
+        let weight = unit / ((i + 1) as u64)
+        if draw < weight { return i }
+        draw -= weight
+    }
+    return count - 1
+}
+
+pub fn numeric(rng: mut random.Random, page: usize, column: usize, values: mut []u64) -> ProfileError!void {
+    if page >= PAGES or column >= NUMERIC_COLUMNS or values.len != PAGE_ROWS { fail ProfileError.InvalidProfile }
+    let base = page * PAGE_ROWS
+    // Restart at the trend line each page. Dyadic steps preserve all
+    // increments exactly, including the occasional negative increment.
+    mut ticks = column * 4096 + base
+    for i in 0..PAGE_ROWS {
+        if column < 20 {
+            values[i] = (page * 100 + column) as u64
+        } else if column < 60 {
+            values[i] = 1700000000000 + ((base + i) * 1000 + column * 10) as u64 + random.below(mut rng, 10)
+        } else if column < 100 {
+            values[i] = zipf(random.below(mut rng, 2283), 840, 8) as u64
+        } else if column < 500 {
+            let units = (random.next_u64(mut rng) % 100000) as f64
+            mut divisor = 100.0
+            if column % 2 == 1 { divisor = 10000.0 }
+            values[i] = f64_to_bits(units / divisor)
+        } else {
+            ticks = ticks + random.below(mut rng, 5) as usize - 1
+            values[i] = f64_to_bits(ticks as f64 / 4096.0)
+        }
+    }
+}
+
+fn append(data: mut []u8, used: mut usize, text: []u8) -> ProfileError!void {
+    if data.len - used < text.len { fail ProfileError.InvalidProfile }
+    for i in 0..text.len { data[used + i] = text[i] }
+    used += text.len
+}
+
+fn digits(data: mut []u8, used: mut usize, value: usize, width: usize) -> ProfileError!void {
+    if data.len - used < width { fail ProfileError.InvalidProfile }
+    mut n = value
+    for i in 0..width {
+        data[used + width - 1 - i] = '0' + (n % 10) as u8
+        n /= 10
+    }
+    used += width
+}
+
+pub fn strings(rng: mut random.Random, page: usize, column: usize, data: mut []u8, nulls: mut []u8, offsets: mut []u64) -> ProfileError!usize {
+    if page >= PAGES or column < NUMERIC_COLUMNS or column >= COLUMNS or nulls.len != NULL_BYTES or offsets.len != PAGE_ROWS + 1 {
+        fail ProfileError.InvalidProfile
+    }
+    for i in 0..NULL_BYTES { nulls[i] = 0 }
+    offsets[0] = 0
+    mut used: usize = 0
+    for row in 0..PAGE_ROWS {
+        if column < 1200 {
+            let category = zipf(random.below(mut rng, 2436559), 720720, 16)
+            try append(mut data, mut used, "category-")
+            try digits(mut data, mut used, category, 2)
+        } else if random.below(mut rng, 100) < 70 {
+            nulls[row / 8] |= (1 as u8) << ((row % 8) as u8)
+        } else {
+            try append(mut data, mut used, "https://api.crankbase.io/v1/tenants/eu-central/")
+            try digits(mut data, mut used, column, 4)
+            try append(mut data, mut used, "/events/")
+            try digits(mut data, mut used, page * PAGE_ROWS + row, 4)
+        }
+        offsets[row + 1] = used as u64
+    }
+    return used
+}
+
+test "business profile numeric draws preserve decimal and drift bits" {
+    mut rng = random.from_seed(SEED)
+    mut values = [PAGE_ROWS]u64 { repeat 0 }
+    try numeric(mut rng, 3, 19, mut values)
+    assert_equal(values[255], 319)
+    try numeric(mut rng, 3, 20, mut values)
+    assert_equal(values[0], 1700000768204)
+    assert_equal(values[255], 1700001023207)
+    try numeric(mut rng, 3, 60, mut values)
+    assert_equal(values[0], 1)
+    try numeric(mut rng, 3, 100, mut values)
+    assert_equal(values[0], 0x408bb95c28f5c28f)
+    try numeric(mut rng, 3, 101, mut values)
+    assert_equal(values[255], 0x401da76c8b439581)
+    try numeric(mut rng, 3, 500, mut values)
+    assert_equal(values[255], 0x407f43db00000000)
+}
+
+test "business profile resets nulls and offsets between string columns" {
+    mut urls = random.from_seed(SEED)
+    mut data = [4788]u8 { repeat 0 }
+    mut nulls = [NULL_BYTES]u8 { repeat 255 }
+    mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+    let used = try strings(mut urls, 3, 1499, mut data, mut nulls, mut offsets)
+    assert_equal(used, 4788)
+    assert_equal(nulls[0], 93)
+    assert_equal(offsets[1], 0)
+    assert_equal(offsets[2], 63)
+    assert_equal(data[0..63], "https://api.crankbase.io/v1/tenants/eu-central/1499/events/0769")
+    mut categories = random.from_seed(SEED)
+    let size = try strings(mut categories, 0, 900, mut data, mut nulls, mut offsets)
+    assert_equal(size, 2816)
+    assert_equal(data[0..11], "category-02")
+    assert(nulls == [NULL_BYTES]u8 { repeat 0 })
+}
