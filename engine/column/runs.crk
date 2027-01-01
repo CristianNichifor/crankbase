@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module runs
+
+pub error RunError { BadShape, BadRun }
+
+// Caller has counted maximal runs and reserved two words per run.
+pub fn write_runs(values: []u64, output: mut []u64) -> usize {
+    mut used: usize = 0
+    mut first: usize = 0
+    while first < values.len {
+        let value = values[first]
+        mut end = first + 1
+        while end < values.len and values[end] == value { end += 1 }
+        output[used] = (end - first) as u64
+        output[used + 1] = value
+        used += 2
+        first = end
+    }
+    return used
+}
+
+// Bound each length by the remaining capacity before adding or casting.
+// Check the entire stream before publishing any decoded value.
+fn validate_runs(payload: []u64, rows: usize) -> RunError!void {
+    if payload.len == 0 or payload.len >= rows or payload.len % 2 != 0 {
+        fail RunError.BadShape
+    }
+    mut remaining = rows
+    mut i: usize = 0
+    while i < payload.len {
+        let count = payload[i]
+        if count == 0 or count > remaining as u64 { fail RunError.BadRun }
+        if i > 0 and payload[i + 1] == payload[i - 1] { fail RunError.BadRun }
+        remaining -= count as usize
+        i += 2
+    }
+    if remaining != 0 { fail RunError.BadRun }
+}
+
+pub fn read_runs(payload: []u64, output: mut []u64) -> RunError!void {
+    try validate_runs(payload, output.len)
+    mut i: usize = 0
+    mut offset: usize = 0
+    while i < payload.len {
+        let end = offset + (payload[i] as usize)
+        let value = payload[i + 1]
+        for row in offset..end { output[row] = value }
+        offset = end
+        i += 2
+    }
+}

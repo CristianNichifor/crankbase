@@ -174,7 +174,7 @@ jobs:
       - name: Build freestanding exports and record object sizes
         id: exports
         run: |
-          for entry in freestanding pack rle tail dictionary bitpack; do
+          for entry in freestanding pack rle tail dictionary bitpack density; do
             src="engine/column/$entry.crk"
             out="$RUNNER_TEMP/$entry"
             ../crank-lang/crank build "$src" --profile freestanding --target native --release -o "$out"
@@ -439,7 +439,7 @@ jobs:
           clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/rle.c "$out/module.so" -o "$out/trial"
           "$out/trial" > "$out/decode.csv"
           test "$(wc -l < "$out/decode.csv")" -eq 61
-      - name: Verify dictionary and packed columns against independent models
+      - name: Verify dictionary, packing and adaptive block selection against independent models
         id: codecs
         run: |
           for codec in dictionary bitpack; do
@@ -451,6 +451,10 @@ jobs:
             "$RUNNER_TEMP"/{rle,dictionary,bitpack}/module.so -o "$RUNNER_TEMP/codecs"
           "$RUNNER_TEMP/codecs" > "$RUNNER_TEMP/codecs.csv"
           test "$(wc -l < "$RUNNER_TEMP/codecs.csv")" -eq 193
+          out="$RUNNER_TEMP/density"
+          python3 benchmarks/test_density.py "$out"
+          clang -std=c11 -O3 -Wall -Wextra -Werror -I"$out" benchmarks/density.c "$out/module.so" -o "$out/trial"
+          python3 benchmarks/density.py "$out/trial" > "$out/trial.json"
       - name: Check compact page tails and measure both conversions
         id: tails
         run: |
@@ -518,6 +522,7 @@ jobs:
             ${{ runner.temp }}/dictionary/sizes.json
             ${{ runner.temp }}/bitpack/sizes.json
             ${{ runner.temp }}/codecs.csv
+            ${{ runner.temp }}/density/trial.json
             ${{ runner.temp }}/tail/lengths.json
             ${{ runner.temp }}/evidence.json
             ${{ runner.temp }}/mvp.json

@@ -21,7 +21,7 @@ TEST_FILES = """row-store/tcp.txt hybrid/checkpoint-recovery.txt hybrid/rotation
 hybrid/recovery.txt query/stages.csv indexer/recovery.txt loader/recovery.txt
 loader/ingest-recovery.txt row-store/recovery.txt row-store/schedule.json
 row-store/session-recovery.txt vector/host.txt vector/disassembly.txt vector/samples.csv
-rle/sizes.json rle/decode.csv dictionary/sizes.json bitpack/sizes.json codecs.csv
+rle/sizes.json rle/decode.csv dictionary/sizes.json bitpack/sizes.json codecs.csv density/trial.json
 tail/lengths.json tail/conversions.csv""".split()
 OPTIONS = ("databases", "kernel_trials", "append_matrix")
 
@@ -111,10 +111,12 @@ def replay(root, meta):
         recomputed = check_summary.inspect_checks(root, report["checks"], engine, compiler)
         require(recomputed["passed"] and report == recomputed, "check outcomes or traces disagree")
         summary.render_snapshot(receipt("mvp.json"), scan)
+        import density
+        blocks = density.render(load_json(root / "density/trial.json"))
         counts = units["counts"]
         return (f"### Python coverage after native builds\n\n"
                 f"{counts['passed']} passed in discovery and {native} deferred methods passed with native binaries. "
-                f"All {counts['discovered']} method IDs accounted for. Fault injections are counted separately.\n")
+                f"All {counts['discovered']} method IDs accounted for. Fault injections are counted separately.\n\n" + blocks + "\n")
     if chunk:
         for name in (*summary.CHUNK_FILES, "resident.json"):
             receipt(name)

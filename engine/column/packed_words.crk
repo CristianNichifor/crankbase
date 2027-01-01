@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module packed_words
+
+pub fn value_width(value: u64) -> usize {
+    return (64 - int.leading_zeros(value)) as usize
+}
+
+pub fn payload_words(rows: usize, width: usize) -> usize {
+    if width == 0 { return 0 }
+    return (rows * width + 63) / 64
+}
+
+pub fn width_mask(width: usize) -> u64 {
+    if width == 64 { return int.max_value(u64) }
+    if width == 0 { return 0 }
+    return ((1 as u64) << (width as u64)) - 1
+}
+
+pub fn unpack_value(encoded: []u64, row: usize, width: usize, mask: u64) -> u64 {
+    let bit = row * width
+    let word = bit / 64
+    let offset = bit % 64
+    mut value = encoded[word] >> (offset as u64)
+    if offset != 0 and width > 64 - offset {
+        value |= int.wrapping_shift_left(encoded[word + 1], (64 - offset) as u64)
+    }
+    return value & mask
+}
+
+// Width and base come from the caller's min/max pass.
+pub fn write_bits(values: []u64, base: u64, width: usize, output: mut []u64) {
+    for i in 0..output.len { output[i] = 0 }
+    if width == 0 { return }
+    for row in 0..values.len {
+        let bit = row * width
+        let word = bit / 64
+        let offset = bit % 64
+        let delta = values[row] - base
+        output[word] |= int.wrapping_shift_left(delta, offset as u64)
+        if offset != 0 and width > 64 - offset {
+            output[word + 1] |= delta >> ((64 - offset) as u64)
+        }
+    }
+}

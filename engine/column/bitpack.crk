@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 module bitpack
 import pax.{PAGE_ROWS}
+import packed_words.{value_width, payload_words, width_mask, unpack_value, write_bits}
 
 pub error CodecError {
     BadRows = "expected one through 256 live rows",
@@ -9,38 +10,6 @@ pub error CodecError {
     BadShape = "invalid packed payload size",
     NonMinimal = "bit width does not minimally represent the values",
     BadPadding = "unused high payload bits must be zero",
-}
-
-fn value_width(value: u64) -> usize {
-    mut width: usize = 0
-    mut remaining = value
-    while remaining != 0 {
-        width += 1
-        remaining >>= 1
-    }
-    return width
-}
-
-fn payload_words(rows: usize, width: usize) -> usize {
-    if width == 0 { return 0 }
-    return (rows * width + 63) / 64
-}
-
-fn width_mask(width: usize) -> u64 {
-    if width == 64 { return int.max_value(u64) }
-    if width == 0 { return 0 }
-    return ((1 as u64) << (width as u64)) - 1
-}
-
-fn unpack_value(encoded: []u64, row: usize, width: usize, mask: u64) -> u64 {
-    let bit = row * width
-    let word = bit / 64
-    let offset = bit % 64
-    mut value = encoded[word + 1] >> (offset as u64)
-    if offset != 0 and width > 64 - offset {
-        value |= int.wrapping_shift_left(encoded[word + 2], (64 - offset) as u64)
-    }
-    return value & mask
 }
 
 // Header is the minimal bit width. Values follow low bit first across words.
@@ -53,17 +22,7 @@ export extern "C" fn cb_bits_encode(values: []u64, output: mut []u64) -> CodecEr
     let width = value_width(combined)
     output[0] = width as u64
     let words = payload_words(values.len, width)
-    for i in 0..words { output[i + 1] = 0 }
-    if width == 0 { return 1 }
-    for row in 0..values.len {
-        let bit = row * width
-        let word = bit / 64
-        let offset = bit % 64
-        output[word + 1] |= int.wrapping_shift_left(values[row], offset as u64)
-        if offset != 0 and width > 64 - offset {
-            output[word + 2] |= values[row] >> ((64 - offset) as u64)
-        }
-    }
+    write_bits(values, 0, width, mut output[1..words + 1])
     return words + 1
 }
 
@@ -87,14 +46,14 @@ export extern "C" fn cb_bits_decode(encoded: []u64, output: mut []u64) -> CodecE
     let top = (1 as u64) << ((width - 1) as u64)
     mut minimal = false
     for row in 0..output.len {
-        if unpack_value(encoded, row, width, mask) >= top {
+        if unpack_value(encoded[1..], row, width, mask) >= top {
             minimal = true
             break
         }
     }
     if !minimal { fail CodecError.NonMinimal }
     for row in 0..output.len {
-        output[row] = unpack_value(encoded, row, width, mask)
+        output[row] = unpack_value(encoded[1..], row, width, mask)
     }
 }
 
