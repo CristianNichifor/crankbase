@@ -224,6 +224,8 @@ jobs:
           python3 benchmarks/test_delta_pack.py ../crank-lang "$out"
           ../crank-lang/crank build engine/column/byte_shuffle_tool.crk --target native --release --memory-limit 2MiB -o "$out/byte_shuffle_tool"
           python3 benchmarks/test_byte_shuffle.py ../crank-lang "$out"
+          ../crank-lang/crank build engine/column/decimal_tool.crk --target native --release --memory-limit 1MiB -o "$out/decimal_tool"
+          python3 benchmarks/test_decimal_float.py ../crank-lang "$out"
           python3 benchmarks/test_typed_publication.py ../crank-lang "$out"
       - name: Reopen immutable snapshots and reject corrupt files
         id: snapshots

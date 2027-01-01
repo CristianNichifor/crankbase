@@ -211,6 +211,9 @@ See [proposed profile interfaces and scale tests](architecture.md#interfaces-bey
    on clustered, random, skewed and incompressible data. Include metadata,
    validation and decode cost. Retain plain fallback and reject malformed
    encodings. Require evidence before adding a layout to persisted segments.
+   Compare [packed range scans](integer-scan.md), [lossless decimal blocks](codecs.md#exact-decimal-float-experiment)
+   and the [offline cold control](cold-columns.md). Track the [mixed stream](realistic.md)
+   separately from [schema-bound pages](catalog.md).
 2. **Row.** [Bounded WAL replay](row.md) now supports atomic batches,
    historical point reads and exact retries. Test the acknowledgement
    boundary with seeded schedules, torn writes, OOM and failed syncs.
