@@ -16,6 +16,11 @@ exporter and sealed reader in native release mode with an 8 MiB tracked
 heap limit per program. The run allows 90 minutes overall, including up
 to 75 minutes for collection and verification.
 
+The [first full run](evidence/endurance-e1debfb.md) verified 1,114,112
+acknowledged writes. Each window had 64 clients. Only the first two
+generations were exported. The recovery probe excludes restart from
+scheduled client latency.
+
 ## Resource requirements
 
 The runner needs at least 20 GiB free in `RUNNER_TEMP` both before LLVM

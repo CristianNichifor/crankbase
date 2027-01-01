@@ -7,6 +7,38 @@ checks and evidence appropriate to its scope. Start native SQL, transaction
 semantics and authorization in parallel with storage work. Keep experimental
 features isolated until their dependencies and correctness gates pass.
 
+## Delivery record
+
+All 16 planned batches merged into dev. The [sixteenth test run](https://github.com/CristianNichifor/crankbase/actions/runs/53090017528)
+accounted for 471 methods. Follow-ups 17–19 added matched controls,
+smaller sync intervals and [full-size rollover evidence](evidence/endurance-e1debfb.md).
+The [nineteenth test run](https://github.com/CristianNichifor/crankbase/actions/runs/53096426174)
+accounted for 477 methods and 612 fixed fault cases. Other injections
+inside individual methods have separate scopes. The
+[roadmap](roadmap.md#access-paths) describes which features work together.
+
+| Batch | PR | Merge | Topic |
+| ---: | --- | --- | --- |
+| 01 | [#45](https://github.com/CristianNichifor/crankbase/pull/45) | [52cb5bd](https://github.com/CristianNichifor/crankbase/commit/52cb5bd66611c250c24ed5d8d48fa56674bf315c) | export evidence |
+| 02 | [#46](https://github.com/CristianNichifor/crankbase/pull/46) | [c00bbac](https://github.com/CristianNichifor/crankbase/commit/c00bbaccef1ddbe278e2a8c85a7856078dd9bd27) | periodic export |
+| 03 | [#47](https://github.com/CristianNichifor/crankbase/pull/47) | [981dd5e](https://github.com/CristianNichifor/crankbase/commit/981dd5efbb0d676b8ea4da029f9f1edcced034ac) | online intake |
+| 04 | [#48](https://github.com/CristianNichifor/crankbase/pull/48) | [92c8de0](https://github.com/CristianNichifor/crankbase/commit/92c8de019b8869fe328690e72c802849cf9454f4) | retry evidence |
+| 05 | [#49](https://github.com/CristianNichifor/crankbase/pull/49) | [a4208b0](https://github.com/CristianNichifor/crankbase/commit/a4208b0b9d77b1217aa442b2c331f8726a5aa1da) | reader churn |
+| 06 | [#50](https://github.com/CristianNichifor/crankbase/pull/50) | [6f10253](https://github.com/CristianNichifor/crankbase/commit/6f10253d10daa4728f39e269add895057f458923) | hot index |
+| 07 | [#51](https://github.com/CristianNichifor/crankbase/pull/51) | [8563242](https://github.com/CristianNichifor/crankbase/commit/8563242ed5ddf7a2d824e0cd6c9f5933073ce676) | sparse directory |
+| 08 | [#52](https://github.com/CristianNichifor/crankbase/pull/52) | [d1c34f3](https://github.com/CristianNichifor/crankbase/commit/d1c34f3fcd6a7d5602e5d1b1ad9af6921a64d5c1) | sparse deltas |
+| 09 | [#53](https://github.com/CristianNichifor/crankbase/pull/53) | [28d66c9](https://github.com/CristianNichifor/crankbase/commit/28d66c9c8412297c177581b6a26f654f5a2663c3) | row transactions |
+| 10 | [#54](https://github.com/CristianNichifor/crankbase/pull/54) | [f159935](https://github.com/CristianNichifor/crankbase/commit/f15993537a4cef74283451cf03cbe10f1d0ee841) | query grants |
+| 11 | [#55](https://github.com/CristianNichifor/crankbase/pull/55) | [836323d](https://github.com/CristianNichifor/crankbase/commit/836323dc8b8d1c761021d08bd3baf39fccd0225a) | sql bind |
+| 12 | [#56](https://github.com/CristianNichifor/crankbase/pull/56) | [4defb66](https://github.com/CristianNichifor/crankbase/commit/4defb664f7b8785af1a32c3dad164e12f65666d8) | sql execute |
+| 13 | [#57](https://github.com/CristianNichifor/crankbase/pull/57) | [df02ec8](https://github.com/CristianNichifor/crankbase/commit/df02ec8353f156b9433e760f5e62595e042df7e7) | pg simple |
+| 14 | [#58](https://github.com/CristianNichifor/crankbase/pull/58) | [1f989e9](https://github.com/CristianNichifor/crankbase/commit/1f989e9854ecab6db9115dc9514f18072e035202) | pg extended |
+| 15 | [#59](https://github.com/CristianNichifor/crankbase/pull/59) | [d605ee5](https://github.com/CristianNichifor/crankbase/commit/d605ee5e5533718d56553cd55f50da138151cd9c) | adaptive density |
+| 16 | [#60](https://github.com/CristianNichifor/crankbase/pull/60) | [97e45dd](https://github.com/CristianNichifor/crankbase/commit/97e45ddb3a3e8ed5c47a7c595ab161f555da2f9f) | mixed qualification |
+| 17 | [#61](https://github.com/CristianNichifor/crankbase/pull/61) | [bc0f89b](https://github.com/CristianNichifor/crankbase/commit/bc0f89b8642e354d1ee937dce018449095fa3010) | export control |
+| 18 | [#62](https://github.com/CristianNichifor/crankbase/pull/62) | [8b51d3c](https://github.com/CristianNichifor/crankbase/commit/8b51d3cdf57216cc641237ede3ed7d9919a2804d) | short syncs |
+| 19 | [#63](https://github.com/CristianNichifor/crankbase/pull/63) | [e1debfb](https://github.com/CristianNichifor/crankbase/commit/e1debfb3611254e582b4cc80a1de5f14ff48c821) | generation endurance |
+
 ## Baseline and decision
 
 Use [merged dev f59b888](https://github.com/CristianNichifor/crankbase/commit/f59b88890209cba2910e748860624ca3286555ad)

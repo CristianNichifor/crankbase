@@ -4,8 +4,16 @@ An experimental database written in [Crank](https://github.com/CristianNichifor/
 The first question is how much work a scan can skip when only a few columns
 of a wide table matter.
 
-**Status** · Experimental Column queries, [loopback Row and Hybrid inserts](docs/service.md) and compact partial checkpoints on Linux. Load a batch, reopen a
-snapshot and verify its projected sums. The file format is experimental.
+**Status** · Experimental Linux database with [indexed Column scans](docs/column.md),
+[bounded Row transactions](docs/row.md) and [Hybrid journal recovery](docs/hybrid.md).
+The [full-size rollover trial](docs/evidence/endurance-e1debfb.md) verified
+1,114,112 writes and two journal slot reuses. The file formats remain experimental.
+
+The [native SQL subset](docs/sql.md) supports a single projection, COUNT or SUM.
+Try [psql](docs/pgwire.md#reproduce-the-client-check) or
+[psycopg and pgx](docs/pg-extended.md) on an isolated test host. The fixtures
+use fixed loopback grants without authentication or TLS. SQL sees a pinned
+Column snapshot or [published Hybrid history](docs/hybrid-sql.md).
 
 [Benchmark scorecard](docs/scorecard.md) · [Indexed projections](docs/database-comparison.md#indexed-projection-trial) · [Local server](docs/storage.md#pinned-projection-server) · [Persisted benchmark](docs/mvp.md) · [Streaming receipts](docs/streaming.md) · [Storage and recovery](docs/storage.md)
 

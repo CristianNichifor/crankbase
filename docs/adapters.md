@@ -62,9 +62,10 @@ exclude failure detection, election, transfer and client reconnection.
 
 ## Session and tenant limits
 
-The [native pgwire experiment](pgwire.md) runs read-only simple queries
-against a single pinned Column fixture on IPv4 loopback. Its fixed grant
-is for isolated client tests only.
+The [native pgwire experiment](pgwire.md) supports simple and
+[extended queries](pg-extended.md) on IPv4 loopback. It serves a pinned
+Column fixture or [published Hybrid history](hybrid-sql.md). Its fixed
+grants are for isolated client tests only.
 
 The [admission experiment](service.md#bounded-peer-admission) leases
 one frame buffer at a time. A connection carries one ordered stream.
