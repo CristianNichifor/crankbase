@@ -52,7 +52,7 @@ measures correctness only. It provides no sustained-load latency result.
 ## Current state queries
 
 The separate [query server](../engine/hybrid/query_server.crk) accepts
-CBU1 writes and [bounded SELECT](sql.md) on the same trusted loopback
+CBU1 writes, SQL mutations and [bounded SELECT](sql.md) on the same trusted loopback
 endpoint. Use it only with an isolated fixture directory. The fixed
 identity can write full rows on keys 0 through 3 and read those keys
 through c0, c1, c2 and c1499. It cannot request the unrestricted CBL1
@@ -65,7 +65,7 @@ processed in the same turn. The writer has already selected one winner
 per key in its 64-slot cache. Recovery reconstructs that image from
 sealed generations and the active journal. Predicates see only those
 winners. Projection follows ascending key order. LIMIT counts output
-rows. There is no client-selected historical snapshot, SQL mutation,
+rows. There is no client-selected historical snapshot,
 transaction-local state or tombstone support here. The pgwire history
 reader above keeps its existing visibility rules.
 
@@ -93,3 +93,36 @@ and on restart with the corresponding journal removed. One key remains
 unchanged across all three eight-row generations. These shortened
 cutovers test visibility and retry semantics. They provide no timing
 or full-size endurance evidence.
+
+## Conditional mutations on the current query server
+
+The native CQM1 envelope uses the CQL1 layout with different magic.
+Only the opt-in loopback query server accepts these two statement shapes.
+The PostgreSQL wire history server remains read-only.
+
+```sh
+python3 clients/current_sql.py --mutate "$PORT" 'INSERT INTO data (c0,c1,c2) VALUES (0,1,7)'
+python3 clients/current_sql.py --mutate "$PORT" 'UPDATE data SET c2=8 WHERE c0=0 AND c1=1'
+```
+
+All literals are unsigned 64-bit integers. INSERT starts at version one
+and fills the remaining columns with zero. UPDATE requires a positive
+version that can be incremented. It preserves c3 through c1499, checks
+the full write grant before accessing the previous image and stages one
+full CBU1 row. Both paths share the normal version and publication checks.
+A request that reproduces the latest version and entire row receives the
+original sequence, even across CBU1 and CQM1. This identifies a resulting
+row, not the originating client. A different result at the same version
+conflicts. The server closes that peer on conflict, invalid SQL, malformed
+padding or denied writes.
+
+Replies contain two little-endian u64 words, the assigned sequence and
+current high watermark. Zero sequence indicates capacity refusal.
+The all-ones sequence is transient backpressure. Neither acknowledges
+a write. There are no multi-statement transactions or deletes.
+
+The [mutation suite](../benchmarks/test_sql_mutations.py) checks withheld
+replies at the sync gate, competing updates, recovery after SIGKILL,
+retries after export and a full 16-slot ring with eight-row generations.
+The harness reaps the killed writer before removing its stale
+`VERSIONS.WRITER` marker. Automatic stale-lock recovery remains open.

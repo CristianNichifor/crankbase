@@ -33,6 +33,8 @@ pub type Prepared {
     parameter: bool
 }
 
+pub type Mutation { key: u64, expected: u64, value: u64 }
+
 fn fold(byte: u8) -> u8 {
     if byte >= 'A' and byte <= 'Z' { return byte + 32 }
     return byte
@@ -175,9 +177,89 @@ pub fn bind(input: []u8, columns: usize) -> SqlError!Plan {
     return try bind_values(result, empty[0..0])
 }
 
+// Bind only the two row mutations used by the live SQL endpoint. Keeping this
+// separate from SELECT plans prevents partially supported SQL from becoming a
+// write operation.
+pub fn bind_mutation(input: []u8) -> SqlError!Mutation {
+    if input.len > MAX_SQL_BYTES { fail SqlError.TooLong }
+    mut at: usize = 0
+    let command = take(input, mut at)
+    mut result = Mutation { key: 0, expected: 0, value: 0 }
+    if matches(command, "insert") {
+        if !matches(take(input, mut at), "into") { fail SqlError.Syntax }
+        if !matches(take(input, mut at), "data") { fail SqlError.UnknownTable }
+        if take(input, mut at) != "(" { fail SqlError.Syntax }
+        if !matches(take(input, mut at), "c0") { fail SqlError.Syntax }
+        if take(input, mut at) != "," { fail SqlError.Syntax }
+        if !matches(take(input, mut at), "c1") { fail SqlError.Syntax }
+        if take(input, mut at) != "," { fail SqlError.Syntax }
+        if !matches(take(input, mut at), "c2") { fail SqlError.Syntax }
+        if take(input, mut at) != ")" or !matches(take(input, mut at), "values") or take(input, mut at) != "(" {
+            fail SqlError.Syntax
+        }
+        result.key = try number(take(input, mut at))
+        if take(input, mut at) != "," { fail SqlError.Syntax }
+        if try number(take(input, mut at)) != 1 { fail SqlError.Syntax }
+        if take(input, mut at) != "," { fail SqlError.Syntax }
+        result.value = try number(take(input, mut at))
+        if take(input, mut at) != ")" { fail SqlError.Syntax }
+    } else if matches(command, "update") {
+        if !matches(take(input, mut at), "data") { fail SqlError.UnknownTable }
+        if !matches(take(input, mut at), "set") or !matches(take(input, mut at), "c2") or take(input, mut at) != "=" {
+            fail SqlError.Syntax
+        }
+        result.value = try number(take(input, mut at))
+        if !matches(take(input, mut at), "where") or !matches(take(input, mut at), "c0") or take(input, mut at) != "=" {
+            fail SqlError.Syntax
+        }
+        result.key = try number(take(input, mut at))
+        if !matches(take(input, mut at), "and") or !matches(take(input, mut at), "c1") or take(input, mut at) != "=" {
+            fail SqlError.Syntax
+        }
+        result.expected = try number(take(input, mut at))
+        if result.expected == 0 or result.expected == int.max_value(u64) { fail SqlError.Syntax }
+    } else {
+        fail SqlError.Unsupported
+    }
+    let tail = take(input, mut at)
+    if tail == ";" and take(input, mut at).len != 0 { fail SqlError.Unsupported }
+    else if tail.len != 0 and tail != ";" { fail SqlError.Unsupported }
+    return result
+}
+
 fn rejected(input: []u8, columns: usize, expected: SqlError) -> bool {
     let result = bind(input, columns) catch |why| { return why == expected }
     return false
+}
+
+fn rejected_mutation(input: []u8, expected: SqlError) -> bool {
+    let result = bind_mutation(input) catch |why| { return why == expected }
+    return false
+}
+
+test "bounded insert and update mutation grammar binds exact values" {
+    let inserted = try bind_mutation(" INSERT INTO data (c0, c1, c2) VALUES (18446744073709551615, 1, 42); ")
+    assert(inserted.key == int.max_value(u64) and inserted.expected == 0 and inserted.value == 42)
+    let updated = try bind_mutation("uPdAtE DATA SET C2=99 WHERE c0=7 AND c1=18446744073709551614")
+    assert(updated.key == 7 and updated.expected == int.max_value(u64) - 1 and updated.value == 99)
+    let zeroes = try bind_mutation("insert into data(c0,c1,c2)values(0,1,0)")
+    assert(zeroes.key == 0 and zeroes.value == 0)
+}
+
+test "mutation binder rejects grammar drift, stale version sentinels, and overflow" {
+    assert(rejected_mutation("", SqlError.Unsupported))
+    assert(rejected_mutation("delete from data", SqlError.Unsupported))
+    assert(rejected_mutation("insert into other (c0,c1,c2) values (1,1,2)", SqlError.UnknownTable))
+    assert(rejected_mutation("insert into data (c0,c1,c2) values (1,2,3)", SqlError.Syntax))
+    assert(rejected_mutation("insert into data (c0,c2,c1) values (1,1,3)", SqlError.Syntax))
+    assert(rejected_mutation("insert into data (c0,c1,c2) values (-1,1,3)", SqlError.Syntax))
+    assert(rejected_mutation("insert into data (c0,c1,c2) values (18446744073709551616,1,3)", SqlError.Overflow))
+    assert(rejected_mutation("update data set c0=3 where c0=1 and c1=1", SqlError.Syntax))
+    assert(rejected_mutation("update data set c2=3 where c0=1 and c1=0", SqlError.Syntax))
+    assert(rejected_mutation("update data set c2=3 where c0=1 and c1=18446744073709551615", SqlError.Syntax))
+    assert(rejected_mutation("update data set c2=3 where c0=1 and c1=18446744073709551616", SqlError.Overflow))
+    assert(rejected_mutation("update data set c2=3 where c0=1 and c1=2 returning c2", SqlError.Unsupported))
+    assert(rejected_mutation("update data set c2=3 where c0=1 and c1=2;;", SqlError.Unsupported))
 }
 
 test "case insensitive keywords and canonical bounded column references" {

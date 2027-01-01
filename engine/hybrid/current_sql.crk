@@ -18,10 +18,10 @@ const STATUS_INVALID: u64 = 2
 const STATUS_DENIED: u64 = 3
 const STATUS_OVERFLOW: u64 = 4
 
-// CQL1 has the same fixed-size envelope as CBU1. The declared SQL length
+// CQL1 and CQM1 share the fixed-size envelope. The declared SQL length
 // identifies the only nonzero body bytes; all remaining bytes must be zero.
-pub fn valid_header(request: []u8) -> bool {
-    if request.len != SQL_AT or request[0..4] != "CQL1" { return false }
+pub fn valid_header_for(request: []u8, magic: []u8) -> bool {
+    if request.len != SQL_AT or request[0..4] != magic { return false }
     let width = binary.read_u16(request, 4, binary.Endian.Little) catch return false
     let flags = binary.read_u16(request, 6, binary.Endian.Little) catch return false
     let length = binary.read_u32(request, 8, binary.Endian.Little) catch return false
@@ -30,8 +30,12 @@ pub fn valid_header(request: []u8) -> bool {
     return true
 }
 
-pub fn valid(request: []u8) -> bool {
-    if request.len != REQUEST or !valid_header(request[0..SQL_AT]) { return false }
+pub fn valid_header(request: []u8) -> bool {
+    return valid_header_for(request, "CQL1")
+}
+
+pub fn valid_for(request: []u8, magic: []u8) -> bool {
+    if request.len != REQUEST or !valid_header_for(request[0..SQL_AT], magic) { return false }
     let length = binary.read_u32(request, 8, binary.Endian.Little) catch return false
     let padding = request[SQL_AT + length as usize..]
     let words = padding.len / 8
@@ -41,6 +45,8 @@ pub fn valid(request: []u8) -> bool {
     for i in words * 8..padding.len { if padding[i] != 0 { return false } }
     return true
 }
+
+pub fn valid(request: []u8) -> bool { return valid_for(request, "CQL1") }
 
 fn write_header(dest: mut []u8, count: u64, high: u64, status: u64) -> Failure!void {
     let a = try binary.write_u64(mut dest, 0, count, binary.Endian.Little)

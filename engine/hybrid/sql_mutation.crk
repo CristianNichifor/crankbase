@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Translate the bounded native SQL mutation subset to one canonical CBU1 row.
+module sql_mutation
+import "core:binary"
+import "col:sql"
+import transport.{WIDTH, REQUEST, Failure}
+import versions.{KEYS}
+
+const SQL_AT: usize = 20
+
+pub fn plan(request: []u8) -> sql.SqlError!sql.Mutation {
+    if request.len != REQUEST { fail sql.SqlError.Syntax }
+    let length = binary.read_u32(request, 8, binary.Endian.Little) catch { fail sql.SqlError.Syntax }
+    if length as usize > REQUEST - SQL_AT { fail sql.SqlError.TooLong }
+    return try sql.bind_mutation(request[SQL_AT..SQL_AT + length as usize])
+}
+
+// Leave version checks and full-row retry equality to stage_bounded, which
+// also handles a prior write staged in this readiness turn. An UPDATE must
+// have an existing row, and changes only its version and c2.
+pub fn compose(mutation: sql.Mutation, latest: []u8, dest: mut []u8) -> Failure!bool {
+    if latest.len != KEYS * REQUEST or dest.len != REQUEST or mutation.key >= KEYS as u64 {
+        return false
+    }
+    for i in 0..SQL_AT { dest[i] = 0 }
+    let next = mutation.expected + 1
+    if mutation.expected == 0 {
+        for i in 44..REQUEST { dest[i] = 0 }
+    } else {
+        let start = (mutation.key as usize) * REQUEST
+        let old = latest[start..start + REQUEST]
+        if try binary.read_u64(old, 12, binary.Endian.Little) == 0 { return false }
+        for i in 44..REQUEST { dest[i] = old[i] }
+    }
+    dest[0] = 'C'
+    dest[1] = 'B'
+    dest[2] = 'U'
+    dest[3] = '1'
+    let width = try binary.write_u16(mut dest, 4, WIDTH as u16, binary.Endian.Little)
+    let rows = try binary.write_u32(mut dest, 8, 1, binary.Endian.Little)
+    let key_written = try binary.write_u64(mut dest, 20, mutation.key, binary.Endian.Little)
+    let version = try binary.write_u64(mut dest, 28, next, binary.Endian.Little)
+    let value = try binary.write_u64(mut dest, 36, mutation.value, binary.Endian.Little)
+    return true
+}
