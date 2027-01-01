@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Page-major evidence stream. The timing envelope is separate from the
+// encoded block. Generation, encoding, full equality and I/O are untimed.
+import "core:bytes"
+import "core:host"
+import "core:io"
+import "core:random"
+import business_data.{numeric, strings}
+import business_numeric.{encode_numeric, decode_numeric}
+import business_strings.{encode_strings, decode_strings}
+import front_strings.{MAX_DATA_BYTES, MAX_ENCODED_BYTES}
+import layout.{mix}
+import pax.{COLUMNS, PAGE_ROWS}
+import realistic.{ProfileError, PAGES, NUMERIC_COLUMNS, NULL_BYTES, SEED}
+
+const BASIS: u64 = 14695981039346656037
+
+type Trial { clock: time.Clock, epoch: time.Instant, mode: u8 }
+
+fn start(trial: Trial) -> time.Instant {
+    if trial.mode == 0 { return trial.epoch }
+    return time.now(trial.clock)
+}
+
+fn elapsed(trial: Trial, before: time.Instant) -> u64 {
+    if trial.mode == 0 { return 0 }
+    return time.as_nanos(time.now(trial.clock) - before) as u64
+}
+
+fn digest_numbers(values: []u64) -> u64 {
+    mut state = BASIS
+    for value in values { state = mix(state, value) }
+    return state
+}
+
+fn digest_strings(nulls: []u8, offsets: []u64, data: []u8) -> u64 {
+    mut state = BASIS
+    for byte in nulls { state = mix(state, byte as u64) }
+    for value in offsets { state = mix(state, value) }
+    for byte in data { state = mix(state, byte as u64) }
+    return state
+}
+
+// Index zero always denotes the original data, regardless of scan order.
+fn emit(output: ref host.Stream, encoded: []u8, digests: []u64, times: []u64) -> ProfileError!void {
+    if digests[0] != digests[1] { fail ProfileError.InvalidProfile }
+    mut header = [40]u8 { repeat 0 }
+    bytes.write_le(u64, mut header, 0, encoded.len as u64)
+    for i in 0..2 {
+        bytes.write_le(u64, mut header, 8 + i * 8, digests[i])
+        bytes.write_le(u64, mut header, 24 + i * 8, times[i])
+    }
+    try io.write_stream(ref output, header)
+    try io.write_stream(ref output, encoded)
+}
+
+fn write_numbers(output: ref host.Stream, trial: Trial, rng: mut random.Random, page: usize, column: usize) -> ProfileError!void {
+    mut values = [PAGE_ROWS]u64 { repeat 0 }
+    mut decoded = [PAGE_ROWS]u64 { repeat 0 }
+    mut encoded = [1 + PAGE_ROWS * 8]u8 { repeat 0 }
+    try numeric(mut rng, page, column, mut values)
+    let size = encode_numeric(column, values, mut encoded) catch fail ProfileError.InvalidProfile
+    mut digests = [2]u64 { repeat 0 }
+    mut times = [2]u64 { repeat 0 }
+    for pass in 0..2 {
+        let lane = (page + column + pass + (trial.mode as usize) / 2) % 2
+        let before = start(trial)
+        if lane == 0 {
+            digests[0] = digest_numbers(values)
+        } else {
+            decode_numeric(encoded[0..size], mut decoded) catch fail ProfileError.InvalidProfile
+            digests[1] = digest_numbers(decoded)
+        }
+        times[lane] = elapsed(trial, before)
+    }
+    if values != decoded { fail ProfileError.InvalidProfile }
+    try emit(ref output, encoded[0..size], digests, times)
+}
+
+fn write_strings(output: ref host.Stream, trial: Trial, rng: mut random.Random, page: usize, column: usize, data: mut []u8, encoded: mut []u8, decoded: mut []u8) -> ProfileError!void {
+    mut bitmap = [NULL_BYTES]u8 { repeat 0 }
+    mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+    let used = try strings(mut rng, page, column, mut data, mut bitmap, mut offsets)
+    let size = encode_strings(offsets, data[0..used], bitmap, mut encoded) catch fail ProfileError.InvalidProfile
+    mut restored = [NULL_BYTES]u8 { repeat 0 }
+    mut starts = [PAGE_ROWS + 1]u64 { repeat 0 }
+    mut count: usize = 0
+    mut digests = [2]u64 { repeat 0 }
+    mut times = [2]u64 { repeat 0 }
+    for pass in 0..2 {
+        let lane = (page + column + pass + (trial.mode as usize) / 2) % 2
+        let before = start(trial)
+        if lane == 0 {
+            digests[0] = digest_strings(bitmap, offsets, data[0..used])
+        } else {
+            count = decode_strings(encoded[0..size], mut restored, mut starts, mut decoded) catch fail ProfileError.InvalidProfile
+            digests[1] = digest_strings(restored, starts, decoded[0..count])
+        }
+        times[lane] = elapsed(trial, before)
+    }
+    if count != used or bitmap != restored or offsets != starts or data[0..used] != decoded[0..count] {
+        fail ProfileError.InvalidProfile
+    }
+    try emit(ref output, encoded[0..size], digests, times)
+}
+
+fn main(system: host.Host) -> i32 {
+    mut request = [1]u8 { 0 }
+    let n = io.read(ref system.stdin, mut request) catch { return 1 }
+    if n != 1 or request[0] > 2 { return 1 }
+    let mode = request[0]
+    let extra = io.read(ref system.stdin, mut request) catch { return 1 }
+    if extra != 0 { return 1 }
+    mut heap = system_allocator()
+    mut data = buffer.fill(mut heap, MAX_DATA_BYTES, 0 as u8) catch { return 1 }
+    mut encoded = buffer.fill(mut heap, MAX_ENCODED_BYTES, 0 as u8) catch { return 1 }
+    mut decoded = buffer.fill(mut heap, MAX_DATA_BYTES, 0 as u8) catch { return 1 }
+    mut rng = random.from_seed(SEED)
+    let clock = time.monotonic(system)
+    let trial = Trial { clock, epoch: time.now(clock), mode }
+    for page in 0..PAGES {
+        for column in 0..COLUMNS {
+            if column < NUMERIC_COLUMNS {
+                write_numbers(ref system.stdout, trial, mut rng, page, column) catch { return 1 }
+            } else {
+                write_strings(ref system.stdout, trial, mut rng, page, column, mut data, mut encoded, mut decoded) catch { return 1 }
+            }
+        }
+    }
+    return 0
+}
