@@ -15,7 +15,8 @@ pub const PEERS: usize = 4096
 pub const SHORT: usize = 8
 pub const LONG: usize = 16
 pub const LIVE: usize = LONG + CLIENTS * REQUEST
-pub const QUERY: usize = 24 + 4 * 8
+// The largest query result holds four (group, aggregate) pairs.
+pub const QUERY: usize = 24 + 4 * 16
 // The matched benchmark control waits for a writable event on every reply.
 const EAGER: bool = true
 

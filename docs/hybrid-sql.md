@@ -126,3 +126,38 @@ replies at the sync gate, competing updates, recovery after SIGKILL,
 retries after export and a full 16-slot ring with eight-row generations.
 The harness reaps the killed writer before removing its stale
 `VERSIONS.WRITER` marker. Automatic stale-lock recovery remains open.
+
+## Grouped current reads
+
+Run the following against the trusted query server. The first column
+must match the GROUP BY column. Both columns must be readable. The
+parser accepts one group column and one SUM or COUNT(*) per query.
+
+```sh
+python3 clients/current_sql.py --grouped "$PORT" 'SELECT c2, SUM(c1499) FROM data GROUP BY c2'
+python3 clients/current_sql.py --grouped "$PORT" 'SELECT c2, COUNT(*) FROM data GROUP BY c2'
+```
+
+CGQ1 uses the CQL1 request layout and the same response header of
+three little-endian u64 words for group count, durable high watermark
+and status. On success, zero through four pairs of u64 words follow,
+each containing a group key and its aggregate. Keys increase strictly.
+The CLI returns `high` and `groups`. A group disappears when its last
+visible winner moves away. COUNT(*) accumulates no value column.
+Overflow rejects the entire SUM result. The bounded reply pool reserves
+88 bytes for each of 64 peers. Existing CQL1 responses retain their
+wire layout. These commands do not enable GROUP BY on history readers.
+
+### Concurrent correctness checks
+
+The test server shortens each journal generation to eight writes while
+retaining all 1,500 columns. Two mutation clients and a separate SUM
+client start each round at a barrier. The verifier reconstructs each
+published prefix in assigned sequence order before comparing sums.
+A second schedule stops the exporter before the first PAX header,
+moves winners between groups, checks an independent client immediately
+after each acknowledgement and retry, then releases the exporter.
+It checks both reclaimed journals and reopens with a later active
+update. This exercises the writer's four visible keys. The barriers
+coordinate clients and cannot establish simultaneous device I/O,
+transaction isolation or sustained latency at scale.

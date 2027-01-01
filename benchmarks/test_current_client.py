@@ -2,7 +2,7 @@
 """Check the small loopback client independently of native server builds."""
 
 from importlib.util import module_from_spec, spec_from_file_location
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import struct
@@ -50,6 +50,49 @@ class CurrentClient(unittest.TestCase):
         for words, expected in [((0, 0, 0), []), ((0, 0, 1), [None]), ((1, 0, 0, 0), [0])]:
             self.assertEqual(client.query(Peer(*words), "SELECT SUM(c1) FROM data")["values"], expected)
 
+    def test_fragmented_grouped_and_empty_result(self):
+        sql = "SELECT c2, SUM(c1) FROM data GROUP BY c2"
+        maximum = 2**64 - 1
+        peer = Peer(4, 17, 0, 0, 0, 1, maximum, 2**63, 3, maximum, 4)
+        self.assertEqual(client.grouped(peer, sql), {
+            "high": 17, "groups": [[0, 0], [1, maximum], [2**63, 3], [maximum, 4]],
+        })
+        self.assertEqual(peer.sent[:20], struct.pack("<4sHHIQ", b"CGQ1", 1500, 0, len(sql), 0))
+        self.assertEqual(peer.sent[20:], sql.encode().ljust(12000, b"\0"))
+        self.assertFalse(peer.reply)
+        self.assertEqual(client.grouped(Peer(0, 9, 0), sql), {"high": 9, "groups": []})
+
+    def test_grouped_reply_rejections(self):
+        for words, error in [
+            ((0, 7), "truncated"), ((1, 7, 0, 9), "truncated"),
+            ((2, 7, 0, 4, 7, 4, 3), "strictly increasing"),
+            ((2, 7, 0, 9, 3, 5, 6), "strictly increasing"),
+            ((5, 7), "unexpected result size"), ((65, 7), "server busy"),
+            ((0, 7, 1), "invalid response status"), ((1, 7, 1), "invalid response status"),
+            ((0, 7, 2), "invalid SQL"), ((0, 7, 3), "access denied"),
+            ((0, 7, 4), "sum overflow"), ((0, 7, 5), "invalid response status"),
+        ]:
+            with self.subTest(words=words), self.assertRaisesRegex(ValueError, error):
+                client.grouped(Peer(*words), "SELECT c2, SUM(c1) FROM data GROUP BY c2")
+
+    def test_cli_grouped_selects_cgq1_and_excludes_mutate(self):
+        sql = "SELECT c2, COUNT(*) FROM data GROUP BY c2"
+        peer = Peer(1, 19, 0, 2, 4)
+        output = StringIO()
+        with patch.object(sys, "argv", ["current_sql.py", "--grouped", "54321", sql]), \
+             patch.object(client.socket, "create_connection", return_value=peer), \
+             redirect_stdout(output):
+            client.main()
+        self.assertEqual(output.getvalue(), '{"high": 19, "groups": [[2, 4]]}\n')
+        self.assertEqual(peer.sent[:4], b"CGQ1")
+
+        with patch.object(sys, "argv", ["current_sql.py", "--grouped", "--mutate", "54321", sql]), \
+             patch.object(client.socket, "create_connection") as connect, \
+             redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+            client.main()
+        self.assertEqual(exc.exception.code, 2)
+        connect.assert_not_called()
+
     def test_fragmented_mutation(self):
         peer = Peer(8, 11)
         sql = "UPDATE data SET c2=9 WHERE c0=4 AND c1=2"
@@ -88,7 +131,8 @@ class CurrentClient(unittest.TestCase):
 
     def test_invalid_input_never_sent(self):
         for sql in ["", "a" * 4097, "£"]:
-            peer = Peer()
-            with self.assertRaises(ValueError):
-                client.query(peer, sql)
-            self.assertFalse(peer.sent)
+            for operation in (client.query, client.grouped):
+                peer = Peer()
+                with self.subTest(operation=operation.__name__), self.assertRaises(ValueError):
+                    operation(peer, sql)
+                self.assertFalse(peer.sent)

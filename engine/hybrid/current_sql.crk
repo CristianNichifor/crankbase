@@ -6,6 +6,7 @@ import "col:query_context"
 import "col:sql"
 import transport.{WIDTH, REQUEST, Failure}
 import versions.{KEYS}
+import grouped.{Groups, GroupError, grouped_sum, grouped_count}
 
 const SQL_AT: usize = 20
 const SQL_CAPACITY: usize = REQUEST - SQL_AT
@@ -88,10 +89,42 @@ fn matches(op: sql.Op, left: u64, right: u64) -> bool {
     return op == sql.Op.Ge and left >= right
 }
 
+fn aggregate(latest: []u8, high: u64, plan: sql.GroupedPlan) -> GroupError!Groups {
+    if plan.kind == sql.Kind.Count { return try grouped_count(latest, high, plan.group_column) }
+    return try grouped_sum(latest, high, plan.group_column, plan.value_column)
+}
+
+fn execute_groups(latest: []u8, high: u64, request: []u8, dest: mut []u8) -> Failure!usize {
+    if !valid_for(request, "CGQ1") { return try fail_status(mut dest, high, STATUS_INVALID) }
+    let size = try binary.read_u32(request, 8, binary.Endian.Little)
+    let plan = sql.parse_grouped(request[SQL_AT..SQL_AT + size as usize]) catch {
+        return try fail_status(mut dest, high, STATUS_INVALID)
+    }
+    let groups = aggregate(latest, high, plan) catch |why| {
+        if why == GroupError.Overflow { return try fail_status(mut dest, high, STATUS_OVERFLOW) }
+        if why == GroupError.Denied { return try fail_status(mut dest, high, STATUS_DENIED) }
+        fail Failure.Storage
+    }
+    let needed = 24 + groups.len * 16
+    if dest.len < needed { fail Failure.Storage }
+    try write_header(mut dest, groups.len as u64, high, STATUS_OK)
+    for i in 0..groups.len {
+        let item = groups.items[i]
+        mut value = item.total
+        if plan.kind == sql.Kind.Count { value = item.count }
+        try write_value(mut dest, i * 2, item.key)
+        try write_value(mut dest, i * 2 + 1, value)
+    }
+    return needed
+}
+
 // Evaluate against one published 64-key image. Each occupied slot already
 // contains that key's latest CBU1 winner, so scanning slots yields key order.
 pub fn execute(latest: []u8, high: u64, request: []u8, dest: mut []u8) -> Failure!usize {
     if latest.len != KEYS * REQUEST or dest.len < 24 { fail Failure.Storage }
+    if request.len == REQUEST and request[0..4] == "CGQ1" {
+        return try execute_groups(latest, high, request, mut dest)
+    }
     if !valid(request) { return try fail_status(mut dest, high, STATUS_INVALID) }
     if high == int.max_value(u64) { return try fail_status(mut dest, high, STATUS_OVERFLOW) }
 
