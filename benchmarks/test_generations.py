@@ -42,7 +42,12 @@ def build(compiler, out):
             subprocess.run([sys.executable, compiler / "crank", "build", src / f"{entry}.crk",
                             "--target", "native", "--release", "--memory-limit", "8MiB", "-o", target],
                            stdout=sys.stderr, timeout=180, check=True)
-            if entry != "paced_generation":
+            if entry == "indexed_current":
+                subprocess.run(["clang", "-std=gnu11", "-O1", target / "module.c",
+                                Path(__file__).with_name("index_snapshot_gate.c"),
+                                "-Wl,--wrap=renameat", "-lm", "-o", target / "gate"],
+                               timeout=120, check=True)
+            elif entry not in ("paced_generation", "indexed_query_server"):
                 subprocess.run(["clang", "-std=gnu11", "-O1", target / "module.c",
                                 Path(__file__).with_name("generation_gate.c"), "-Wl,--wrap=write",
                                 "-Wl,--wrap=renameat", "-Wl,--wrap=unlinkat", "-Wl,--wrap=fsync",
@@ -51,7 +56,7 @@ def build(compiler, out):
                                timeout=120, check=True)
 
         modes = [f"sync{n}_generation" for n in SYNC_MODES]
-        for entry in ("online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", "query_server", *modes):
+        for entry in ("online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", "query_server", "indexed_current", "indexed_query_server", *modes):
             compile_entry(entry)
         # The 1 and 2 MiB modes already reach intermediate barriers on
         # one padded page. Scale only the two longer intervals for faults.

@@ -38,8 +38,9 @@ beyond generation 128. Keep the online writer and sync policies opt-in.
 | [Column SQL](sql-execution.md) | One projection, COUNT or SUM with a bounded predicate and LIMIT | Fixed unsigned schema, maximum 1,024 projected values |
 | [PostgreSQL wire](pg-extended.md) | Loopback psql, psycopg and pgx over a pinned indexed snapshot | Fixed grants, no login or TLS, one statement and portal, 256 output values |
 | [Hybrid history](hybrid-sql.md) | SQL over a published prefix while the same store accepts authorized writes | Active journal updates require the separate live reader |
-| [Hybrid current SQL](hybrid-sql.md#current-state-queries) | SELECT against the online writer after publication | Trusted CQL1 fixture, four visible keys, separate from pgwire |
+| [Hybrid current SQL](hybrid-sql.md#current-state-queries) | SELECT, INSERT and version-conditional UPDATE | Trusted CQL1/CQM1 fixture, four visible keys, separate from pgwire |
 | [Immutable primary index](hybrid.md#immutable-primary-index) | Lookup over 4,096 keys with 64 FIFO slots | Full validation on open, separate from online updates |
+| [Checkpoint index](hybrid.md#checkpoint-index-and-journal-replay) | Opt-in current SQL recovery from a checked winner image plus later sealed and active records | Offline rebuild, full prefix validation, 64 live keys |
 | [Row transactions](row.md) | Bounded local atomic mutation batches, conflicts and pinned reads | Separate from SQL and Hybrid writes |
 
 The [typed catalog](catalog.md) persists additive schema revisions and

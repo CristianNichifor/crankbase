@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Immutable current-key image for a contiguous checkpointed CBJ2 prefix.
+module index_snapshot
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "base:mem"
+import generations.{GenError, Head, MAX, SPAN, checkpoint, replay_one}
+import journal.{FRAME}
+import layout.{SEED, hash_from}
+import versions.{KEYS}
+
+const HEADER: usize = 5 * 8
+const FOOTER: usize = 8
+const MAGIC: u64 = 0x31303030494c4243
+const NAME: []u8 = "PRIMARY.live"
+
+pub error SnapshotError {
+    include binary.Error,
+    include fs.Error,
+    include mem.Error,
+    include path.Error,
+    include GenError,
+    BadSnapshot,
+}
+
+type Prefix { gen: usize, high: u64, chain: u64 }
+
+fn chain_step(chain: u64, head: ref Head, gen: usize, digest: u64) -> SnapshotError!u64 {
+    mut fields = [32]u8 { repeat 0 }
+    let a = try binary.write_u64(mut fields, 0, gen as u64, binary.Endian.Little)
+    let b = try binary.write_u64(mut fields, a, head.sizes[gen - 1], binary.Endian.Little)
+    let c = try binary.write_u64(mut fields, b, head.seals[gen - 1], binary.Endian.Little)
+    let d = try binary.write_u64(mut fields, c, digest, binary.Endian.Little)
+    return hash_from(chain, fields)
+}
+
+fn prefix(folder: ref host.DirectoryAccess, head: ref Head, versions: mut []u64, latest: mut []u8) -> SnapshotError!Prefix {
+    if head.gen == 0 or head.gen > MAX or versions.len != KEYS or latest.len != KEYS * FRAME {
+        fail SnapshotError.BadSnapshot
+    }
+    mut result = Prefix { gen: 0, high: 0, chain: SEED }
+    mut gap = false
+    for gen in 1..head.gen {
+        let digest = try checkpoint(ref folder, ref head, gen)
+        if digest == 0 {
+            gap = true
+            continue
+        }
+        if gap { fail SnapshotError.BadSnapshot }
+        result.chain = try chain_step(result.chain, ref head, gen, digest)
+        try replay_one(ref folder, ref head, gen, digest, mut versions, mut latest)
+        result.gen = gen
+        result.high = (gen * SPAN) as u64
+    }
+    mut total: u64 = 0
+    for version in versions {
+        if version > result.high - total { fail SnapshotError.BadSnapshot }
+        total += version
+    }
+    if total != result.high { fail SnapshotError.BadSnapshot }
+    return result
+}
+
+fn encode(parent: ref host.DirectoryAccess, snapshot: Prefix, versions: []u64, latest: []u8) -> SnapshotError!usize {
+    mut count: usize = 0
+    for version in versions { if version > 0 { count += 1 } }
+    let size = HEADER + count * FRAME + FOOTER
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, size, 0 as u8)
+    let w0 = try binary.write_u64(mut data, 0, MAGIC, binary.Endian.Little)
+    let w1 = try binary.write_u64(mut data, w0, snapshot.gen as u64, binary.Endian.Little)
+    let w2 = try binary.write_u64(mut data, w1, snapshot.high, binary.Endian.Little)
+    let w3 = try binary.write_u64(mut data, w2, snapshot.chain, binary.Endian.Little)
+    let w4 = try binary.write_u64(mut data, w3, count as u64, binary.Endian.Little)
+    mut at = HEADER
+    for key in 0..KEYS {
+        if versions[key] == 0 { continue }
+        for i in 0..FRAME { data[at + i] = latest[key * FRAME + i] }
+        at += FRAME
+    }
+    let digest = hash_from(SEED, data[0..size - FOOTER])
+    let end = try binary.write_u64(mut data, size - FOOTER, digest, binary.Endian.Little)
+    let target = try path.parse(mut heap, NAME)
+    try dir.replace_file(ref parent, ref target, data)
+    try dir.sync(ref parent)
+    return snapshot.gen
+}
+
+pub fn build(parent: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, head: ref Head) -> SnapshotError!usize {
+    mut heap = system_allocator()
+    mut latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    mut versions = [KEYS]u64 { repeat 0 }
+    let selected = try prefix(ref folder, ref head, mut versions, mut latest)
+    if selected.gen == 0 { fail SnapshotError.BadSnapshot }
+    return try encode(ref parent, selected, versions, latest)
+}
+
+fn read_word(data: []u8, at: usize) -> SnapshotError!u64 {
+    return try binary.read_u64(data, at, binary.Endian.Little)
+}
+
+pub fn load(parent: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, head: ref Head, versions: mut []u64, latest: mut []u8) -> SnapshotError!usize {
+    if versions.len != KEYS or latest.len != KEYS * FRAME or head.gen == 0 or head.gen > MAX {
+        fail SnapshotError.BadSnapshot
+    }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, NAME)
+    mut file = try dir.open_read(ref parent, ref name)
+    defer fs.discard(move file)
+    let length = try fs.size(ref file)
+    if length < (HEADER + FOOTER) as u64 or length > (HEADER + KEYS * FRAME + FOOTER) as u64 {
+        fail SnapshotError.BadSnapshot
+    }
+    mut data = try buffer.fill(mut heap, length as usize, 0 as u8)
+    try fs.read_exact(mut file, mut data)
+    let digest = try read_word(data, data.len - FOOTER)
+    if digest != hash_from(SEED, data[0..data.len - FOOTER]) or try read_word(data, 0) != MAGIC {
+        fail SnapshotError.BadSnapshot
+    }
+    let gen_word = try read_word(data, 8)
+    let high = try read_word(data, 16)
+    let chain = try read_word(data, 24)
+    let count_word = try read_word(data, 32)
+    if gen_word == 0 or gen_word >= head.gen as u64 or gen_word >= MAX as u64 or high != gen_word * SPAN as u64 or count_word > KEYS as u64 {
+        fail SnapshotError.BadSnapshot
+    }
+    let count = count_word as usize
+    if data.len != HEADER + count * FRAME + FOOTER or (high == 0) != (count == 0) {
+        fail SnapshotError.BadSnapshot
+    }
+
+    mut temporary_versions = [KEYS]u64 { repeat 0 }
+    mut temporary_latest = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    mut calculated_chain = SEED
+    for gen in 1..gen_word as usize + 1 {
+        let checkpoint_digest = try checkpoint(ref folder, ref head, gen)
+        if checkpoint_digest == 0 { fail SnapshotError.BadSnapshot }
+        calculated_chain = try chain_step(calculated_chain, ref head, gen, checkpoint_digest)
+    }
+    if calculated_chain != chain { fail SnapshotError.BadSnapshot }
+
+    mut total: u64 = 0
+    mut previous_key: u64 = 0
+    mut seen_sequences = [KEYS]u64 { repeat 0 }
+    for i in 0..count {
+        let at = HEADER + i * FRAME
+        let frame = data[at..at + FRAME]
+        if frame[0..4] != "CBU1" or
+        try binary.read_u16(frame, 4, binary.Endian.Little) != 1500 or
+        try binary.read_u16(frame, 6, binary.Endian.Little) != 0 or
+        try binary.read_u32(frame, 8, binary.Endian.Little) != 1 {
+            fail SnapshotError.BadSnapshot
+        }
+        let sequence = try binary.read_u64(frame, 12, binary.Endian.Little)
+        let key = try binary.read_u64(frame, 20, binary.Endian.Little)
+        let version = try binary.read_u64(frame, 28, binary.Endian.Little)
+        if sequence == 0 or sequence > high or key >= KEYS as u64 or version == 0 or version > high or
+        (i > 0 and key <= previous_key) or version > high - total {
+            fail SnapshotError.BadSnapshot
+        }
+        for prior in 0..i { if seen_sequences[prior] == sequence { fail SnapshotError.BadSnapshot } }
+        previous_key = key
+        seen_sequences[i] = sequence
+        temporary_versions[key as usize] = version
+        total += version
+        for byte in 0..FRAME { temporary_latest[key as usize * FRAME + byte] = frame[byte] }
+    }
+    if total != high { fail SnapshotError.BadSnapshot }
+    for i in 0..KEYS { versions[i] = temporary_versions[i] }
+    for i in 0..KEYS * FRAME { latest[i] = temporary_latest[i] }
+    return gen_word as usize
+}

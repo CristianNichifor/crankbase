@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Offline fixture. Read a bounded batch before taking the writer lock.
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:io"
+import "core:path"
+import journal_files.{inspect, require_absent}
+import generations.{MAX, SPAN, active, replay_log}
+import index_snapshot.{build}
+import index_overlay.{restore}
+import journal.{FRAME}
+import pins.{acquire_pin, release_pin}
+import versions.{KEYS}
+
+fn main(system: host.Host) -> i32 {
+    mut input = [514]u8 { repeat 0 }
+    mut size: usize = 0
+    while size < input.len {
+        let count = io.read(ref system.stdin, mut input[size..]) catch { return 1 }
+        if count == 0 { break }
+        size += count
+    }
+    if input[0] == 'B' {
+        if size != 1 { return 1 }
+    } else if input[0] != 'Q' or size < 9 or (size - 1) % 8 != 0 { return 1 }
+    mut heap = system_allocator()
+    mut header = [16]u8 { repeat 0 }
+    mut latest = buffer.fill(mut heap, KEYS * FRAME, 0 as u8) catch { return 3 }
+    let status = capture(ref system.files, input[0] == 'B', mut header, mut latest)
+    if status != 0 { return status }
+    if input[0] == 'B' {
+        io.write_stream(ref system.stdout, header[0..8]) catch { return 4 }
+        return 0
+    }
+    io.write_stream(ref system.stdout, header) catch { return 4 }
+    let absent = buffer.fill(mut heap, FRAME, 0 as u8) catch { return 3 }
+    for i in 0..(size - 1) / 8 {
+        let key = binary.read_u64(input, 1 + 8 * i, binary.Endian.Little) catch { return 1 }
+        if key < KEYS as u64 {
+            let start = (key as usize) * FRAME
+            io.write_stream(ref system.stdout, latest[start..start + FRAME]) catch { return 4 }
+        } else {
+            io.write_stream(ref system.stdout, absent) catch { return 4 }
+        }
+    }
+    return 0
+}
+
+// Release the pin and writer lock before a slow caller can block on stdout.
+fn capture(parent: ref host.DirectoryAccess, building: bool, header: mut []u8, latest: mut []u8) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref parent, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let slot = acquire_pin(ref folder) catch { return 2 }
+    defer release_pin(ref folder, slot)
+    let head = active(ref folder) catch { return 3 }
+    inspect(ref folder, ref head, false) catch { return 3 }
+    if building {
+        let gen = build(ref parent, ref folder, ref head) catch { return 3 }
+        let end = binary.write_u64(mut header, 0, (gen * SPAN) as u64, binary.Endian.Little) catch { return 3 }
+        return 0
+    }
+    mut versions = [KEYS]u64 { repeat 0 }
+    let base = restore(ref parent, ref folder, ref head, mut versions, mut latest) catch { return 3 }
+    let prefix = replay_log(ref folder, head.gen, mut versions, mut latest) catch { return 3 }
+    if head.gen < MAX and prefix.rows < head.gen * SPAN {
+        require_absent(ref folder, head.gen + 1) catch { return 3 }
+    }
+    let at = binary.write_u64(mut header, 0, (base * SPAN) as u64, binary.Endian.Little) catch { return 3 }
+    let end = binary.write_u64(mut header, at, prefix.rows as u64, binary.Endian.Little) catch { return 3 }
+    return 0
+}
