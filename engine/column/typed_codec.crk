@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module typed_codec
+import "core:binary"
+import catalog.{Catalog, MAX_COLUMNS, empty_catalog, ColumnType}
+import catalog_values.{MAX_VALUE_BYTES}
+import layout.{SEED, mix}
+import typed_block.{encode, decode, encoded_size, decoded_size}
+
+const MAGIC: u64 = 0x3130303050544243 // CBTP0001
+const HEADER: usize = 6 * 8
+const FOOTER: usize = 8
+// A maximum-length variable column dominates any 256-slot numeric block.
+// Include the length prefix, four identity words and null bitmap.
+const FIXED: usize = 8 + 32 + 32
+pub const MAX_RAW_BYTES: usize = MAX_COLUMNS * (FIXED + 257 * 8 + MAX_VALUE_BYTES)
+pub const MAX_PAGE_BYTES: usize = HEADER + MAX_COLUMNS * (FIXED + 257 * 2 + MAX_VALUE_BYTES) + FOOTER
+
+pub error PageError {
+    include binary.Error,
+    BadSchema,
+    BadHeader,
+    BadExtent,
+    BadColumn,
+    BadRows,
+    BadBlock,
+    BadChecksum,
+    ShortOutput,
+}
+
+pub fn hash_from(seed: u64, data: []u8) -> u64 {
+    mut hash = seed
+    for byte in data { hash = mix(hash, byte as u64) }
+    return hash
+}
+
+fn read(data: []u8, offset: usize) -> PageError!u64 {
+    return try binary.read_u64(data, offset, binary.Endian.Little)
+}
+
+// The caller supplies a reopened catalog and its exact byte fingerprint.
+// Record both sets of boundaries before publishing any destination bytes.
+type Plan {
+    rows: u64
+    source_end: [MAX_COLUMNS]usize
+    dest_end: [MAX_COLUMNS]usize
+    bytes: usize
+}
+
+fn inspect(schema: ref Catalog, source: []u8, rows: u64, packing: bool) -> PageError!Plan {
+    if schema.table_id == 0 or schema.revision == 0 or schema.column_count == 0 or schema.column_count > MAX_COLUMNS {
+        fail PageError.BadSchema
+    }
+    mut plan = Plan {
+        rows, source_end: [MAX_COLUMNS]usize { repeat 0 }, dest_end: [MAX_COLUMNS]usize { repeat 0 }, bytes: 0,
+    }
+    mut at: usize = 0
+    for i in 0..schema.column_count {
+        if source.len - at < 8 { fail PageError.BadExtent }
+        let length = try read(source, at)
+        at += 8
+        // Bound by the remaining extent before narrowing or adding.
+        if length < 32 or length > (source.len - at) as u64 { fail PageError.BadExtent }
+        let end = at + length as usize
+        let block = source[at..end]
+        if try read(block, 16) != schema.columns[i].id { fail PageError.BadColumn }
+        let count = try read(block, 24)
+        if count == 0 or count > 256 { fail PageError.BadRows }
+        if packing and i == 0 { plan.rows = count }
+        if count != plan.rows { fail PageError.BadRows }
+        mut size: usize = 0
+        if packing {
+            size = encoded_size(ref schema, block) catch fail PageError.BadBlock
+        } else {
+            size = decoded_size(ref schema, block) catch fail PageError.BadBlock
+        }
+        // Per-column validation limits size before accumulating across 64 columns.
+        plan.bytes += 8 + size
+        plan.dest_end[i] = plan.bytes
+        plan.source_end[i] = end
+        at = end
+    }
+    if at != source.len { fail PageError.BadExtent }
+    return plan
+}
+
+fn convert(schema: ref Catalog, source: []u8, plan: ref Plan, dest: mut []u8, packing: bool) -> PageError!void {
+    mut at: usize = 0
+    mut out: usize = 0
+    for i in 0..schema.column_count {
+        let block = source[at + 8..plan.source_end[i]]
+        let end = plan.dest_end[i]
+        let size = end - out - 8
+        mut used: usize = 0
+        if packing {
+            used = encode(ref schema, block, mut dest[out + 8..end]) catch fail PageError.BadBlock
+        } else {
+            used = decode(ref schema, block, mut dest[out + 8..end]) catch fail PageError.BadBlock
+        }
+        if used != size { fail PageError.BadBlock }
+        try binary.write_u64(mut dest, out, size as u64, binary.Endian.Little)
+        at = plan.source_end[i]
+        out = end
+    }
+}
+
+pub fn pack(schema: ref Catalog, schema_hash: u64, raw: []u8, dest: mut []u8) -> PageError!usize {
+    if raw.len > MAX_RAW_BYTES { fail PageError.BadExtent }
+    let plan = try inspect(ref schema, raw, 0, true)
+    let end = HEADER + plan.bytes
+    if dest.len < end + FOOTER { fail PageError.ShortOutput }
+    let header = [6]u64 { MAGIC, schema.table_id, schema.revision, schema_hash, schema.column_count as u64, plan.rows }
+    for i in 0..header.len { try binary.write_u64(mut dest, i * 8, header[i], binary.Endian.Little) }
+    try convert(ref schema, raw, ref plan, mut dest[HEADER..end], true)
+    let digest = hash_from(SEED, dest[0..end])
+    return try binary.write_u64(mut dest, end, digest, binary.Endian.Little)
+}
+
+pub fn unpack(schema: ref Catalog, schema_hash: u64, page: []u8, dest: mut []u8) -> PageError!usize {
+    if page.len < HEADER + FOOTER or page.len > MAX_PAGE_BYTES { fail PageError.BadExtent }
+    let expected = [5]u64 { MAGIC, schema.table_id, schema.revision, schema_hash, schema.column_count as u64 }
+    for i in 0..expected.len {
+        if try read(page, i * 8) != expected[i] { fail PageError.BadHeader }
+    }
+    let rows = try read(page, 40)
+    let end = page.len - FOOTER
+    if try read(page, end) != hash_from(SEED, page[0..end]) { fail PageError.BadChecksum }
+    let body = page[HEADER..end]
+    let plan = try inspect(ref schema, body, rows, false)
+    if dest.len < plan.bytes { fail PageError.ShortOutput }
+    try convert(ref schema, body, ref plan, mut dest[0..plan.bytes], false)
+    return plan.bytes
+}
+
+fn rejected_page(schema: ref Catalog, page: []u8, dest: mut []u8) -> bool {
+    let count = unpack(ref schema, 0x56, page, mut dest) catch { return true }
+    return false
+}
+
+fn rejected_raw(schema: ref Catalog, raw: []u8, dest: mut []u8) -> bool {
+    let count = pack(ref schema, 0x56, raw, mut dest) catch { return true }
+    return false
+}
+
+test "catalog page has fixed bytes, strict column order and atomic rejection" {
+    mut schema = empty_catalog()
+    schema.table_id = 9
+    schema.revision = 7
+    schema.column_count = 2
+    schema.columns[0].id = 19
+    schema.columns[1].id = 5
+    schema.columns[1].kind = ColumnType.Bytes
+    schema.columns[1].nullable = true
+    mut raw = [125]u8 { repeat 0 }
+    raw[0] = 49
+    raw[57] = 59
+    for at in [2]usize { 8, 65 } {
+        raw[at] = 9
+        raw[at + 8] = 7
+        raw[at + 24] = 2
+    }
+    raw[24] = 19
+    raw[81] = 5
+    raw[97] = 1
+    raw[114] = 2
+    raw[123] = 255
+    mut page = [163]u8 { repeat 99 }
+    assert_equal(try pack(ref schema, 0x56, raw[0..124], mut page), 162)
+    assert(page[0..8] == "CBTP0001")
+    assert_equal(try read(page, 154), 0x805cd1d7d9f17919)
+    assert_equal(page[162], 99)
+    mut output = [125]u8 { repeat 99 }
+    assert_equal(try unpack(ref schema, 0x56, page[0..162], mut output), 124)
+    assert(output[0..124] == raw[0..124])
+    assert_equal(output[124], 99)
+
+    let original = page
+    assert(rejected_raw(ref schema, raw, mut page))
+    assert(rejected_raw(ref schema, raw[0..124], mut page[0..161]))
+    raw[89] = 1
+    assert(rejected_raw(ref schema, raw[0..124], mut page))
+    raw[89] = 2
+    raw[81] = 19
+    assert(rejected_raw(ref schema, raw[0..124], mut page))
+    assert(page[0..] == original[0..])
+
+    for i in 0..output.len { output[i] = 55 }
+    assert(rejected_page(ref schema, page[0..162], mut output[0..123]))
+    assert(rejected_page(ref schema, page[0..161], mut output))
+    // Recompute the page seal so malformed lengths, identity and row
+    // counts exercise structural validation beyond the checksum.
+    for offset in [4]usize { 24, 105, 129, 137 } {
+        page = original
+        try binary.write_u64(mut page, offset, int.max_value(u64), binary.Endian.Little)
+        let seal = hash_from(SEED, page[0..154])
+        try binary.write_u64(mut page, 154, seal, binary.Endian.Little)
+        assert(rejected_page(ref schema, page[0..162], mut output))
+    }
+    page = original
+    let extra = hash_from(SEED, page[0..155])
+    try binary.write_u64(mut page, 155, extra, binary.Endian.Little)
+    assert(rejected_page(ref schema, page, mut output))
+    for value in output { assert_equal(value, 55) }
+}

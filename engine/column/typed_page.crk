@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// One immutable, catalog-bound page per isolated fixture directory.
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import catalog.{MAX_CATALOG_BYTES, empty_catalog}
+import catalog_store.{read}
+import layout.{SEED}
+import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, pack, unpack, hash_from}
+
+// Reserve four bytes for the command and one extra byte to detect overflow.
+const LIMIT: usize = MAX_RAW_BYTES + 4
+const ABSENT: usize = LIMIT + 1
+
+fn read_page(folder: ref host.DirectoryAccess, dest: mut []u8) -> usize {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "PAGE") catch { return 0 }
+    mut file = dir.open_read(ref folder, ref name) catch |why| {
+        if why == fs.Error.NotFound { return ABSENT }
+        return 0
+    }
+    defer fs.discard(move file)
+    let size = fs.size(ref file) catch { return 0 }
+    if size == 0 or size > dest.len as u64 { return 0 }
+    fs.read_exact(mut file, mut dest[0..size as usize]) catch { return 0 }
+    return size as usize
+}
+
+fn publish(folder: ref host.DirectoryAccess, request: mut []u8, used_bytes: usize, encoded: mut []u8) -> i32 {
+    mut heap = system_allocator()
+    let marker = path.parse(mut heap, "CATALOG.LOCK") catch { return 1 }
+    file_lock.acquire(ref folder, ref marker) catch { return 1 }
+    defer file_lock.discard(ref folder, ref marker)
+    mut schema = empty_catalog()
+    mut stored = [MAX_CATALOG_BYTES]u8 { repeat 0 }
+    let used = read(ref folder, mut stored, mut schema) catch { return 1 }
+    if used == 0 { return 1 }
+    let digest = hash_from(SEED, stored[0..used])
+    let size = pack(ref schema, digest, request[4..used_bytes], mut encoded) catch { return 1 }
+    // A retry compares the complete deterministic encoding. Never repair
+    // or overwrite an unreadable or conflicting page.
+    let previous = read_page(ref folder, mut request)
+    if previous != ABSENT {
+        if previous == 0 or previous != size or request[0..previous] != encoded[0..size] { return 1 }
+        dir.sync(ref folder) catch { return 1 }
+        return 0
+    }
+    let name = path.parse(mut heap, "PAGE") catch { return 1 }
+    dir.sync(ref folder) catch { return 1 }
+    dir.replace_file(ref folder, ref name, encoded[0..size]) catch { return 1 }
+    dir.sync(ref folder) catch { return 1 }
+    return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut raw = buffer.fill(mut heap, LIMIT + 1, 0 as u8) catch { return 1 }
+    mut used: usize = 0
+    while used < raw.len {
+        let n = io.read(ref system.stdin, mut raw[used..]) catch { return 1 }
+        if n == 0 { break }
+        used += n
+    }
+    if used < 4 or used > LIMIT { return 1 }
+    mut page = buffer.fill(mut heap, MAX_PAGE_BYTES, 0 as u8) catch { return 1 }
+    if raw[0..4] == "put\n" {
+        return publish(ref system.files, mut raw[0..LIMIT], used, mut page)
+    }
+    let single = raw[0..4] == "col\n" and used == 12
+    if !single and (raw[0..4] != "get\n" or used != 4) { return 1 }
+    let id = binary.read_u64(raw, 4, binary.Endian.Little) catch { return 1 }
+    mut schema = empty_catalog()
+    mut stored = [MAX_CATALOG_BYTES]u8 { repeat 0 }
+    let length = read(ref system.files, mut stored, mut schema) catch { return 1 }
+    if length == 0 { return 1 }
+    let size = read_page(ref system.files, mut page)
+    if size == 0 or size > page.len { return 1 }
+    let digest = hash_from(SEED, stored[0..length])
+    let total = unpack(ref schema, digest, page[0..size], mut raw) catch { return 1 }
+    if !single {
+        io.write_stream(ref system.stdout, raw[0..total]) catch { return 1 }
+        return 0
+    }
+    mut at: usize = 0
+    for i in 0..schema.column_count {
+        let bytes = binary.read_u64(raw, at, binary.Endian.Little) catch { return 1 }
+        at += 8
+        if schema.columns[i].id == id {
+            io.write_stream(ref system.stdout, raw[at..at + bytes as usize]) catch { return 1 }
+            return 0
+        }
+        at += bytes as usize
+    }
+    return 1
+}
