@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Deterministic realistic mixed-type profile. Binary blocks are streamed as
+// page order, then column order. Each block reuses bounded scratch space.
+import "core:binary"
+import "core:host"
+import "core:io"
+import "core:random"
+import catalog.{Column, ColumnType}
+import catalog_values.{MAX_VALUE_BYTES, validate}
+import density.{cb_density_encode, cb_density_decode}
+import pax.{COLUMNS, PAGE_ROWS}
+
+const PAGES: usize = 4
+const SEED: u64 = 0x4352414e4b424153
+const NULL_BYTES: usize = PAGE_ROWS / 8
+const RAW_BYTES: usize = PAGE_ROWS * 8
+const OFFSET_BYTES: usize = (PAGE_ROWS + 1) * 8
+const ZIPF_TOTAL: usize = 2283
+
+pub error ProfileError {
+    include binary.Error,
+    include io.Error,
+    InvalidProfile,
+}
+
+fn field(id: usize, kind: ColumnType, nullable: bool) -> Column {
+    return Column {
+        id: id as u64 + 1, kind, nullable,
+        name: [64]u8 { repeat 0 }, name_len: 0,
+    }
+}
+
+fn zipf_code(rank: usize) -> u64 {
+    if rank < 840 { return 0 }
+    if rank < 1260 { return 1 }
+    if rank < 1540 { return 2 }
+    if rank < 1750 { return 3 }
+    if rank < 1918 { return 4 }
+    if rank < 2058 { return 5 }
+    if rank < 2178 { return 6 }
+    return 7
+}
+
+fn numeric_value(rng: mut random.Random, column: usize, row: usize) -> u64 {
+    if column < 100 {
+        let group = column % 5
+        if group == 0 { return 1700000000 + (row * 60 + column) as u64 }
+        if group == 1 {
+            let rank = (row * 37 + column) % ZIPF_TOTAL
+            return zipf_code(rank)
+        }
+        if group == 2 {
+            let rank = (row * 37 + column + 7 * column) % ZIPF_TOTAL
+            return zipf_code(rank)
+        }
+        if group == 3 { return ((row + column / 5) % 5) as u64 }
+        return ((row + column) % 2) as u64
+    }
+    let bits = random.next_u64(mut rng)
+    if column % 2 == 1 {
+        return (row / 4 + column) as u64 + bits % 3
+    }
+    if bits % 257 == 0 { return 0x7ff8000000000042 }
+    if bits % 263 == 0 { return 0x8000000000000000 }
+    let noise = (bits >> 11) as f64 * 0.00000000000000011102230246251565
+    let value = row as f64 * 0.125 + (column - 100) as f64 * 0.01 + noise
+    return f64_to_bits(value)
+}
+
+fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize) -> ProfileError!void {
+    mut values = [PAGE_ROWS]u64 { repeat 0 }
+    let base_row = page * PAGE_ROWS
+    for row in 0..PAGE_ROWS { values[row] = numeric_value(mut rng, column, base_row + row) }
+
+    mut encoded = [PAGE_ROWS + 2]u64 { repeat 0 }
+    let words = cb_density_encode(values, mut encoded) catch fail ProfileError.InvalidProfile
+    mut decoded = [PAGE_ROWS]u64 { repeat 0 }
+    cb_density_decode(encoded[0..words], mut decoded) catch fail ProfileError.InvalidProfile
+    for row in 0..PAGE_ROWS {
+        if decoded[row] != values[row] { fail ProfileError.InvalidProfile }
+    }
+
+    let nulls = [NULL_BYTES]u8 { repeat 0 }
+    mut raw = [RAW_BYTES]u8 { repeat 0 }
+    for row in 0..PAGE_ROWS {
+        let _written = try binary.write_u64(mut raw, row * 8, values[row], binary.Endian.Little)
+    }
+    mut size = [8]u8 { repeat 0 }
+    let _size_written = try binary.write_u64(mut size, 0, (words * 8) as u64, binary.Endian.Little)
+    let no_offsets = [0]u64 { }
+    validate(field(column, ColumnType.U64, false), PAGE_ROWS, nulls, no_offsets, raw) catch fail ProfileError.InvalidProfile
+    try io.write_stream(ref output, nulls)
+    try io.write_stream(ref output, raw)
+    try io.write_stream(ref output, size)
+}
+
+fn append_category(data: mut []u8, used: mut usize, category: usize) -> ProfileError!void {
+    if data.len - used < 5 { fail ProfileError.InvalidProfile }
+    data[used] = 'c'
+    data[used + 1] = 'a'
+    data[used + 2] = 't'
+    data[used + 3] = '0' + (category / 10) as u8
+    data[used + 4] = '0' + (category % 10) as u8
+    used += 5
+}
+
+fn write_sparse(output: ref host.Stream, rng: mut random.Random, column: usize, data: mut []u8) -> ProfileError!void {
+    if data.len < MAX_VALUE_BYTES { fail ProfileError.InvalidProfile }
+    mut nulls = [NULL_BYTES]u8 { repeat 0 }
+    mut offsets = [PAGE_ROWS + 1]u64 { repeat 0 }
+    mut used: usize = 0
+    let alphabet: []u8 = "abcdefghijklmnopqrstuvwxyz0123456789"
+    for row in 0..PAGE_ROWS {
+        let kind = random.below(mut rng, 100)
+        if kind < 80 {
+            nulls[row / 8] |= (1 as u8) << ((row % 8) as u8)
+        } else if kind < 95 {
+            let category = random.below(mut rng, 16) as usize
+            try append_category(mut data, mut used, category)
+        } else {
+            let length = 16 + random.below(mut rng, 113) as usize
+            if length > data.len - used { fail ProfileError.InvalidProfile }
+            for i in 0..length {
+                data[used + i] = alphabet[random.below(mut rng, 36) as usize]
+            }
+            data[used] = 0xc3
+            data[used + 1] = 0xa9
+            used += length
+        }
+        offsets[row + 1] = used as u64
+    }
+    let descriptor = field(column, ColumnType.Utf8, true)
+    validate(descriptor, PAGE_ROWS, nulls, offsets, data[0..used]) catch fail ProfileError.InvalidProfile
+
+    mut raw_offsets = [OFFSET_BYTES]u8 { repeat 0 }
+    for i in 0..PAGE_ROWS + 1 {
+        let _written = try binary.write_u64(mut raw_offsets, i * 8, offsets[i], binary.Endian.Little)
+    }
+    try io.write_stream(ref output, nulls)
+    try io.write_stream(ref output, raw_offsets)
+    try io.write_stream(ref output, data[0..used])
+}
+
+pub fn write_profile(output: ref host.Stream, data: mut []u8) -> ProfileError!void {
+    mut rng = random.from_seed(SEED)
+    for page in 0..PAGES {
+        for column in 0..COLUMNS {
+            if column < 900 {
+                try write_numeric(ref output, mut rng, page, column)
+            } else {
+                try write_sparse(ref output, mut rng, column, mut data)
+            }
+        }
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut data = buffer.fill(mut heap, MAX_VALUE_BYTES, 0 as u8) catch { return 1 }
+    write_profile(ref system.stdout, mut data) catch { return 1 }
+    return 0
+}
