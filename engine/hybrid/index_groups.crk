@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module index_groups
+import "core:bytes"
+import "core:format_digits"
+import "col:pgwire"
+import "col:query_context"
+import "col:sql"
+import indexed_store.{KEY_LIMIT, SLOTS, STRIDE}
+import layout.{HEADER_BYTES}
+import pg_groups.{description, number, problem, complete}
+import transport.{WIDTH}
+
+const LIMIT: usize = 128
+const SCALE: usize = 16
+type Bucket { key: u64, count: u64, total: u64, low: u64 }
+
+// For AVG accumulate sum(value / SLOTS) and sum(value % SLOTS) separately.
+// At most SLOTS terms fit in the snapshot, so even all-u64-max inputs
+// fit. Divide before recombining to avoid materializing a wider numerator.
+fn average(body: mut []u8, at: usize, item: Bucket) -> pgwire.WireError!usize {
+    let base = SLOTS as u64
+    let tail = item.total % item.count * base + item.low
+    let whole = item.total / item.count * base + tail / item.count
+    mut rest = tail % item.count
+    let digits = format_digits.decimal_u64(mut body, at + 4, whole) catch fail pgwire.WireError.Full
+    let start = try pgwire.put32(mut body, at, (digits + SCALE + 1) as u32)
+    let dot = start + digits
+    body[dot] = '.'
+    for i in 0..SCALE {
+        rest *= 10
+        body[dot + 1 + i] = '0' + (rest / item.count) as u8
+        rest %= item.count
+    }
+    // A nonzero fraction is at least 1/4096 away from the next
+    // integer, so rounding to 16 places can only carry within the fraction.
+    if rest * 2 >= item.count {
+        mut i = dot + SCALE
+        while body[i] == '9' {
+            body[i] = '0'
+            i -= 1
+        }
+        body[i] += 1
+    }
+    return dot + SCALE + 1
+}
+
+// The compact store keeps c0..c2. The remaining columns are implicit zero.
+fn cell(frame: []u8, column: usize) -> u64 {
+    if column == 1499 { return 0 }
+    return bytes.read_le(u64, frame, HEADER_BYTES + 8 * column)
+}
+
+// The index publishes a dense prefix of unique, verified CBU1 winners.
+// Check the grant even for empty snapshots and finish every aggregate
+// before emitting any RowDescription or DataRow.
+pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) -> pgwire.WireError!usize {
+    if plan.kind == sql.Kind.Project or latest.len % STRIDE != 0 or latest.len / STRIDE > SLOTS {
+        fail pgwire.WireError.BadFrame
+    }
+    if high == int.max_value(u64) { return try problem(mut out, "22003", "snapshot overflow") }
+    let bound = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: high + 1, width: WIDTH }
+    let cols = [4]usize { 0, 1, 2, 1499 }
+    let grant = query_context.issue(bound, cols, cols[0..0], 0, KEY_LIMIT) catch fail pgwire.WireError.BadFrame
+    let refs = [2]usize { plan.group_column, plan.value_column }
+    mut length: usize = 2
+    if plan.kind == sql.Kind.Count { length = 1 }
+    query_context.check_read(ref grant, bound, refs[0..length]) catch {
+        return try problem(mut out, "42501", "access denied")
+    }
+    let empty = Bucket { key: 0, count: 0, total: 0, low: 0 }
+    mut groups = [LIMIT]Bucket { repeat empty }
+    mut used: usize = 0
+    mut peak: u64 = 0
+    for i in 0..latest.len / STRIDE {
+        let frame = latest[i * STRIDE..(i + 1) * STRIDE]
+        let sequence = bytes.read_le(u64, frame, 12)
+        if sequence == 0 or sequence > high or frame[0..4] != "CBU1" or bytes.read_le(u32, frame, 4) != WIDTH as u32 or bytes.read_le(u32, frame, 8) != 1 {
+            fail pgwire.WireError.BadFrame
+        }
+        if sequence > peak { peak = sequence }
+        if !query_context.visible(ref grant, bound, bytes.read_le(u64, frame, HEADER_BYTES)) { continue }
+        let key = cell(frame, plan.group_column)
+        if key > 9223372036854775807 { return try problem(mut out, "22003", "out of BIGINT range") }
+        mut pos: usize = 0
+        while pos < used and groups[pos].key < key { pos += 1 }
+        if pos == used or groups[pos].key != key {
+            if used == LIMIT { return try problem(mut out, "54000", "too many groups") }
+            mut j = used
+            while j > pos {
+                groups[j] = groups[j - 1]
+                j -= 1
+            }
+            groups[pos] = empty
+            groups[pos].key = key
+            used += 1
+        }
+        groups[pos].count += 1
+        if plan.kind == sql.Kind.Count { continue }
+        let value = cell(frame, plan.value_column)
+        if plan.kind == sql.Kind.Avg {
+            groups[pos].total += value / (SLOTS as u64)
+            groups[pos].low += value % (SLOTS as u64)
+        } else {
+            if value > 9223372036854775807 - groups[pos].total {
+                return try problem(mut out, "22003", "out of BIGINT range")
+            }
+            groups[pos].total += value
+        }
+    }
+    if peak != high { fail pgwire.WireError.BadFrame }
+    mut pos = try description(mut out, plan.group_column, plan.kind)
+    for i in 0..used {
+        let item = groups[i]
+        mut body = [68]u8 { repeat 0 }
+        mut at = try pgwire.put16(mut body, 0, 2)
+        at = try number(mut body, at, item.key)
+        if plan.kind == sql.Kind.Avg {
+            at = try average(mut body, at, item)
+        } else if plan.kind == sql.Kind.Count {
+            at = try number(mut body, at, item.count)
+        } else {
+            at = try number(mut body, at, item.total)
+        }
+        pos = try pgwire.message(mut out, pos, 'D', body[0..at])
+    }
+    return try complete(mut out, pos, used)
+}
+
+fn put(image: mut []u8, i: usize, key: u64, value: u64) {
+    let at = i * STRIDE
+    bytes.write_le(u32, mut image, at, 0x31554243)
+    bytes.write_le(u32, mut image, at + 4, WIDTH as u32)
+    bytes.write_le(u32, mut image, at + 8, 1)
+    bytes.write_le(u64, mut image, at + 12, i as u64 + 1)
+    bytes.write_le(u64, mut image, at + HEADER_BYTES, key)
+    bytes.write_le(u64, mut image, at + HEADER_BYTES + 8, 1)
+    bytes.write_le(u64, mut image, at + HEADER_BYTES + 16, value)
+}
+
+test "numeric average rounds after division and survives overflowing sums" {
+    mut image = [4 * STRIDE]u8 { repeat 0 }
+    mut out = [512]u8 { repeat 0 }
+    let avg = try sql.parse_indexed_grouped("select c1,avg(c2) from data group by c1")
+    put(mut image, 0, 7, 0)
+    put(mut image, 1, 150, 1)
+    put(mut image, 2, 300, 1)
+    put(mut image, 3, KEY_LIMIT, int.max_value(u64))
+    let end = try respond(image, 4, avg, mut out)
+    assert_equal(out[28..31], "avg")
+    let numeric = [6]u8 { 0, 0, 6, 164, 255, 255 }
+    assert_equal(out[38..44], numeric[0..6])
+    assert_equal(out[66..84], "0.6666666666666667")
+    assert_equal(out[84..end], "C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I")
+    for i in 0..3 { put(mut image, i, i as u64, int.max_value(u64)) }
+    let done = try respond(image, 4, avg, mut out)
+    assert_equal(out[66..103], "18446744073709551615.0000000000000000")
+    assert_equal(done, end + 19)
+    let sum = try sql.parse_indexed_grouped("select c1,sum(c2) from data group by c1")
+    let failed = try respond(image, 4, sum, mut out)
+    assert(out[0] == 'E' and out[13..18] == "22003" and out[failed - 6] == 'Z')
+}
+
+test "group limit is atomic, sorted rows use compact implicit zero columns" {
+    mut image = [129 * STRIDE]u8 { repeat 0 }
+    mut out = [8192]u8 { repeat 0 }
+    let avg = try sql.parse_indexed_grouped("select c0,avg(c1499) from data group by c0")
+    for i in 0..LIMIT + 1 { put(mut image, i, (LIMIT - i) as u64, 5) }
+    let n = try respond(image[0..LIMIT * STRIDE], LIMIT as u64, avg, mut out)
+    assert_equal(out[61..62], "1")
+    assert_equal(out[66..84], "0.0000000000000000")
+    assert_equal(out[n - 17..n - 6], "SELECT 128\x00")
+    let failed = try respond(image, LIMIT as u64 + 1, avg, mut out)
+    assert(out[0] == 'E' and out[13..18] == "54000" and out[failed - 6] == 'Z')
+    let denied = try sql.parse_indexed_grouped("select c1,avg(c3) from data group by c1")
+    let error_end = try respond(image[0..0], 0, denied, mut out)
+    assert(out[0] == 'E' and out[13..18] == "42501" and out[error_end - 6] == 'Z')
+}

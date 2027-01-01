@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Dedicated single-writer fixture. INDEXED.WAL is independent of CBJ2.
+// Each 40-byte record is five LE u64s: LSN, key, version, c2, XXH64 of
+// the first 32 bytes. Other payload columns are always zero. Reject a
+// short tail or any invalid record. As with other local logs, deletion or
+// truncation at a record boundary cannot be detected without an anchor.
+module indexed_store
+import "core:bytes"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "col:query_context"
+import "col:sql"
+import hot_index.{Index, IndexError, create, size, lookup, publish}
+import transport.{WIDTH}
+import xxh64.{digest64}
+
+pub const STRIDE: usize = 44
+pub const SLOTS: usize = 4096
+pub const KEY_LIMIT: u64 = 1000000
+const RECORD: usize = 40
+const LIMIT: u64 = 65536
+
+pub error StoreError { include IndexError, include fs.Error, include path.Error, Invalid }
+pub enum Outcome { Written, Conflict, Full, Denied }
+impl Equal for Outcome from fields
+
+// hot_index stores immutable one-based row locations. The mutable SQL
+// version lives in the packed CBU1 prefix, separate from the global commit LSN.
+pub type Store {
+    slots: Index
+    latest: Buffer(u8)
+    high: u64
+    binding: query_context.Binding
+    grant: query_context.QueryContext
+    fatal: bool
+}
+
+pub fn locate(store: ref Store, key: u64) -> usize {
+    return lookup(ref store.slots, key) as usize
+}
+
+fn apply(store: mut Store, record: []u8) -> StoreError!void {
+    let high = bytes.read_le(u64, record, 0)
+    let key = bytes.read_le(u64, record, 8)
+    let version = bytes.read_le(u64, record, 16)
+    if high != store.high + 1 or key >= KEY_LIMIT or digest64(record[0..32]) != bytes.read_le(u64, record, 32) {
+        fail StoreError.Invalid
+    }
+    mut slot = locate(ref store, key)
+    if slot == 0 {
+        slot = size(ref store.slots) + 1
+        try publish(mut store.slots, key, 0, slot as u64)
+    }
+    let at = (slot - 1) * STRIDE
+    if version != bytes.read_le(u64, store.latest, at + 28) + 1 { fail StoreError.Invalid }
+    bytes.write_le(u32, mut store.latest, at, 0x31554243)
+    bytes.write_le(u16, mut store.latest, at + 4, WIDTH as u16)
+    bytes.write_le(u32, mut store.latest, at + 8, 1)
+    for i in 0..32 { store.latest[at + 12 + i] = record[i] }
+    store.high = high
+}
+
+fn write_record(file: mut host.FileAccess, high: u64, record: []u8) -> StoreError!void {
+    if try fs.size(ref file) != high * RECORD as u64 { fail StoreError.Invalid }
+    try fs.write(mut file, record)
+    try fs.sync(mut file)
+}
+
+fn append(folder: ref host.DirectoryAccess, high: u64, record: []u8) -> StoreError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "INDEXED.WAL")
+    mut file = try dir.append(ref folder, ref name)
+    let written = write_record(mut file, high, record)
+    let closed = fs.close(move file)
+    try written
+    try closed
+}
+
+pub fn write(store: mut Store, folder: ref host.DirectoryAccess, mutation: sql.Mutation) -> StoreError!Outcome {
+    let columns = [3]usize { 0, 1, 2 }
+    query_context.check_write(ref store.grant, store.binding, mutation.key, columns) catch { return Outcome.Denied }
+    let slot = locate(ref store, mutation.key)
+    let next = mutation.expected + 1
+    if slot == 0 {
+        if mutation.expected != 0 { return Outcome.Conflict }
+        if size(ref store.slots) == SLOTS { return Outcome.Full }
+    } else {
+        let at = (slot - 1) * STRIDE
+        let version = bytes.read_le(u64, store.latest, at + 28)
+        if version == next and bytes.read_le(u64, store.latest, at + 36) == mutation.value {
+            return Outcome.Written
+        }
+        if version != mutation.expected { return Outcome.Conflict }
+    }
+    if store.high == LIMIT { return Outcome.Full }
+    mut record = [RECORD]u8 { repeat 0 }
+    bytes.write_le(u64, mut record, 0, store.high + 1)
+    bytes.write_le(u64, mut record, 8, mutation.key)
+    bytes.write_le(u64, mut record, 16, next)
+    bytes.write_le(u64, mut record, 24, mutation.value)
+    let hash = digest64(record[0..32])
+    bytes.write_le(u64, mut record, 32, hash)
+    try append(ref folder, store.high, record)
+    try apply(mut store, record)
+    return Outcome.Written
+}
+
+pub fn recover(folder: ref host.DirectoryAccess) -> StoreError!Store {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "INDEXED.WAL")
+    // Re-sync even a complete unacknowledged final record before retries.
+    mut tail = try dir.append(ref folder, ref name)
+    let synced = fs.sync(mut tail)
+    let closed = fs.close(move tail)
+    try synced
+    try closed
+    try dir.sync(ref folder)
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    let length = try fs.size(ref file)
+    if length % RECORD as u64 != 0 or length > LIMIT * RECORD as u64 { fail StoreError.Invalid }
+    let slots = try create(mut heap, SLOTS)
+    let latest = try buffer.fill(mut heap, SLOTS * STRIDE, 0 as u8)
+    let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
+    let reads = [4]usize { 0, 1, 2, 1499 }
+    let grant = query_context.issue(binding, reads, reads[0..3], 0, KEY_LIMIT) catch fail StoreError.Invalid
+    mut store = Store { slots: move slots, latest: move latest, high: 0, binding, grant, fatal: false }
+    mut record = [RECORD]u8 { repeat 0 }
+    while store.high < length / RECORD as u64 {
+        try fs.read_exact(mut file, mut record)
+        try apply(mut store, record)
+    }
+    return move store
+}

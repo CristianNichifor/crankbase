@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 // Opt-in trusted loopback simple-query service. One writer, one commit per statement.
+module pg_current
 import "core:binary"
 import "core:dir"
 import "core:file_lock"
@@ -18,9 +19,9 @@ import sql_mutation.{compose}
 import transport.{WIDTH, REQUEST, LONG, Writer, Failure}
 import versions.{journal_high}
 
-const PG_CLIENTS: usize = 8
+pub const PG_CLIENTS: usize = 8
 const PG_INPUT: usize = sql.MAX_SQL_BYTES + 6
-const PG_OUTPUT: usize = 8192
+const PG_OUTPUT: usize = 16384
 
 type PgClient {
     peer: server.Peer
@@ -44,12 +45,12 @@ fn pg_local(door: ref server.Server, peer: server.Peer) -> bool {
     }
 }
 
-fn pg_error(out: mut []u8, code: []u8, detail: []u8) -> pgwire.WireError!usize {
+pub fn pg_error(out: mut []u8, code: []u8, detail: []u8) -> pgwire.WireError!usize {
     let end = try pgwire.notice(mut out, 0, code, detail)
     return try pgwire.ready(mut out, end)
 }
 
-fn pg_row(out: mut []u8, pos: usize, value: u64, missing: bool) -> pgwire.WireError!usize {
+pub fn pg_row(out: mut []u8, pos: usize, value: u64, missing: bool) -> pgwire.WireError!usize {
     mut body = [32]u8 { repeat 0 }
     mut at = try pgwire.put16(mut body, 0, 1)
     if missing {
@@ -63,7 +64,7 @@ fn pg_row(out: mut []u8, pos: usize, value: u64, missing: bool) -> pgwire.WireEr
     return try pgwire.message(mut out, pos, 'D', body[0..at])
 }
 
-fn pg_bind_error(out: mut []u8, why: sql.SqlError) -> pgwire.WireError!usize {
+pub fn pg_bind_error(out: mut []u8, why: sql.SqlError) -> pgwire.WireError!usize {
     if why == sql.SqlError.UnknownColumn { return try pg_error(mut out, "42703", "unknown column") }
     if why == sql.SqlError.UnknownTable { return try pg_error(mut out, "42P01", "unknown table") }
     if why == sql.SqlError.Overflow { return try pg_error(mut out, "22003", "integer overflow") }
@@ -137,7 +138,7 @@ fn pg_select(query: mut QueryOnline, input: []u8, out: mut []u8) -> pgwire.WireE
     return try pgwire.ready(mut out, pos)
 }
 
-fn starts(input: []u8, keyword: []u8) -> bool {
+pub fn starts(input: []u8, keyword: []u8) -> bool {
     mut at: usize = 0
     while at < input.len and (input[at] == ' ' or input[at] == '\t' or input[at] == '\r' or input[at] == '\n') { at += 1 }
     if input.len - at < keyword.len { return false }
@@ -186,7 +187,24 @@ fn pg_mutation(query: mut QueryOnline, folder: ref host.DirectoryAccess, input: 
     return try pgwire.ready(mut out, end)
 }
 
-fn pg_dispatch(client: mut PgClient, request: []u8, out: mut []u8, query: mut QueryOnline, folder: ref host.DirectoryAccess) -> pgwire.WireError!usize {
+// Keep protocol framing, peer lifecycle and output buffering identical
+// for both services. Each owns its statement and publication semantics.
+pub trait Session {
+    fn failed(self: ref Self) -> bool
+    fn execute_sql(self: mut Self, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize
+}
+
+impl Session for QueryOnline {
+    fn failed(self: ref QueryOnline) -> bool { return self.fatal }
+    fn execute_sql(self: mut QueryOnline, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+        if starts(input, "insert") or starts(input, "update") {
+            return try pg_mutation(mut self, ref folder, input, mut out)
+        }
+        return try pg_select(mut self, input, mut out)
+    }
+}
+
+fn pg_dispatch(comptime T: Type, client: mut PgClient, request: []u8, out: mut []u8, query: mut T, folder: ref host.DirectoryAccess) -> pgwire.WireError!usize where T: Session {
     if !client.started {
         let n = try pgwire.startup(mut out, request[4..])
         if n == 1 {
@@ -197,14 +215,10 @@ fn pg_dispatch(client: mut PgClient, request: []u8, out: mut []u8, query: mut Qu
     }
     if request[0] == 'X' { fail pgwire.WireError.BadFrame }
     if request[0] != 'Q' or request.len < 6 { return try pg_error(mut out, "08P01", "unsupported protocol message") }
-    let sql_text = request[5..]
-    if starts(sql_text, "insert") or starts(sql_text, "update") {
-        return try pg_mutation(mut query, ref folder, sql_text, mut out)
-    }
-    return try pg_select(mut query, sql_text, mut out)
+    return try Session.execute_sql(mut query, ref folder, request[5..], mut out)
 }
 
-fn pg_step(door: mut server.Server, event: server.Event, client: mut PgClient, input: mut []u8, out: mut []u8, clock: time.Clock, query: mut QueryOnline, folder: ref host.DirectoryAccess) -> server.Error!void {
+fn pg_step(comptime T: Type, door: mut server.Server, event: server.Event, client: mut PgClient, input: mut []u8, out: mut []u8, clock: time.Clock, query: mut T, folder: ref host.DirectoryAccess) -> server.Error!void where T: Session {
     if event.expired { fail server.Error.Lost }
     if client.length == 0 {
         let n = try server.read(mut door, event.peer, mut input[client.received..client.want])
@@ -225,7 +239,7 @@ fn pg_step(door: mut server.Server, event: server.Event, client: mut PgClient, i
             client.want = total
             return
         }
-        client.length = pg_dispatch(mut client, input[0..total], mut out, mut query, ref folder) catch fail server.Error.Lost
+        client.length = pg_dispatch(T, mut client, input[0..total], mut out, mut query, ref folder) catch fail server.Error.Lost
         server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
     }
     if client.sent < client.length {
@@ -248,7 +262,7 @@ fn pg_step(door: mut server.Server, event: server.Event, client: mut PgClient, i
     server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
 }
 
-fn pg_serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess, query: mut QueryOnline) -> Failure!void {
+pub fn pg_serve(comptime T: Type, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess, query: mut T) -> Failure!void where T: Session {
     if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { fail Failure.Storage }
     mut heap = system_allocator()
     mut inputs = try buffer.fill(mut heap, PG_CLIENTS * PG_INPUT, 0 as u8)
@@ -262,9 +276,9 @@ fn pg_serve(door: mut server.Server, clock: time.Clock, folder: ref host.Directo
         let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
         for event in events[0..turn.count] {
             let at = server.place(event.peer)
-            pg_step(mut door, event, mut clients[at], mut inputs[at * PG_INPUT..(at + 1) * PG_INPUT], mut outputs[at * PG_OUTPUT..(at + 1) * PG_OUTPUT], clock, mut query, ref folder) catch |why| {
+            pg_step(T, mut door, event, mut clients[at], mut inputs[at * PG_INPUT..(at + 1) * PG_INPUT], mut outputs[at * PG_OUTPUT..(at + 1) * PG_OUTPUT], clock, mut query, ref folder) catch |why| {
                 if why == server.Error.NotReady { continue }
-                if query.fatal { fail why }
+                if Session.failed(ref query) { fail why }
                 server.drop(mut door, event.peer)
                 clients[at] = idle
                 continue
@@ -312,6 +326,6 @@ fn main(system: host.Host) -> i32 {
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { return 2 }
-    pg_serve(mut door, clock, ref folder, mut query) catch { return 3 }
+    pg_serve(QueryOnline, mut door, clock, ref folder, mut query) catch { return 3 }
     return 0
 }

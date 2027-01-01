@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:a95e23bf91a93582b44038d2d7838547919479bcce8ac7d2e252865c57c42102"
+tree = "sha256:1f9f862cb45eb31d7ac7ab7353739335f642c0b0782308bd878f824fc8528e28"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["byte_shuffle.crk", "sha256:815e7d896c7310133223398fd67e76eb1ffb6f4affd14d8ee39abed9ba64ceeb"],
@@ -69,7 +69,7 @@ files = [
   ["sparse_dictionary.crk", "sha256:e9c6db7418ab15db4a62ee5387604b7cc426d67f0f21d4b1e5ef1ce0959aa0c5"],
   ["sparse_dictionary_tool.crk", "sha256:b50aa026946a78488617c3d8650a4cf2a09b86367ca236a04525430847e258f1"],
   ["sparse_stream.crk", "sha256:2df8a2a97e4d10f1652a4716a3115c9f655d4c9b6b4952c4fd20e111e14d7cdc"],
-  ["sql.crk", "sha256:97cb63a5629a888a8a4359b9611fe292635aa2b4685c19cce042e80845518086"],
+  ["sql.crk", "sha256:e254f2d00e01b92b17c8773977aec3e83f7528f780860e85d70bab3bc50925be"],
   ["sql_execute.crk", "sha256:fec29b0ab3edeadf17f0dec1316e100db60a52151a298215b99a34b90204f004"],
   ["sql_fixture.crk", "sha256:1b8fb45c1ce95534942dd2d1330849f8dcd14755d5d806c480678b80fc41f2ec"],
   ["store.crk", "sha256:b4f5a727584a293bdcedcfa8bb7caf5db9fc7763fc1b209ba8ad081155f99515"],
