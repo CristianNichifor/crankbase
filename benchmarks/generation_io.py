@@ -6,6 +6,7 @@ from hashlib import sha256
 from operator import itemgetter
 import struct
 
+import export_pressure
 from summary import require
 
 HEADER = struct.Struct("<4sIQQ")
@@ -132,7 +133,8 @@ def analyze(writer_trace, exporter_trace, run):
             break
         evidence.append(dict(start_ns=left, gap_ns=duration,
                              overlap_ns={k: overlap(rows, left, right) for k, rows in groups.items()}))
-    return dict(export_ns=b-a, replies_during_export=sum(a <= t < b for t in replies),
+    return dict(pressure=export_pressure.pressure(run, [e for e in export if e[-1] == FILE]),
+                export_ns=b-a, replies_during_export=sum(a <= t < b for t in replies),
                 gaps_over_100ms=sum(d > 100_000_000 for d, _, _ in gaps), gaps=evidence,
                 calls={k: stats(rows) for k, rows in groups.items()})
 
@@ -150,6 +152,7 @@ def render(metrics, label="Export"):
         bound = f"{lo/1e6:.3f}" if lo == hi else f"{lo/1e6:.3f}–{hi/1e6:.3f}"
         lines.append(f"| {key.replace('_', ' ')} | {values['calls']:,} | {values['total_ns']/1e6:.3f} "
                      f"| {values['max_ns']/1e6:.3f} | {bound} |")
+    lines.extend(export_pressure.render(metrics["pressure"]))
     lines += ["", "Times include scheduling inside calls. Ranges bound coalesced short writes. "
               "Concurrent calls can overlap and timing alone cannot establish cause."]
     return "\n".join(lines)

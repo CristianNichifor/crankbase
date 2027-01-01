@@ -32,8 +32,8 @@ class GenerationIOTests(unittest.TestCase):
             event(60, 61, 3), event(61, 62, 3), event(63, 64, 0, 64), event(65, 66, 2),
             *[event(i, i+1, 3) for i in range(66, 70)]]
         self.run = dict(start_ns=10, samples=[
-            dict(send_ns=10, end_ns=30, sequence=3, high=3),
-            dict(send_ns=31, end_ns=111_000_000, sequence=4, high=4)])
+            dict(due_ns=0, submitted_ns=11, send_ns=10, end_ns=30, sequence=3, high=3),
+            dict(due_ns=20, submitted_ns=32, send_ns=31, end_ns=111_000_000, sequence=4, high=4)])
 
     def replay(self):
         writer = json.loads(json.dumps(io.parse(encode(self.writer))))
