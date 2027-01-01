@@ -171,6 +171,48 @@ checks those answers against a map and the existing CBJ2 reader across
 rotation and successor writes. The larger key count applies only to
 immutable snapshots. Live writes and current SQL retain their limits.
 
+### Checkpoint index and journal replay
+
+The optional [checkpoint index](../engine/hybrid/index_snapshot.crk)
+stores the latest assigned row for each of the 64 Hybrid keys. The file
+`PRIMARY.live` sits beside the `store` directory. It is a derived copy of
+full rows. Protect it like the store. The separate CBIX0001 archive index
+and its 4,096-key limit are unchanged.
+
+Run [indexed_current](../engine/hybrid/indexed_current.crk) offline in
+the parent directory. Both operations take the existing writer lock and
+pin the generations during capture. Read stdout only on a successful exit.
+
+* Send `B` followed by EOF after at least one generation is checkpointed.
+  The builder validates the contiguous published prefix, atomically
+  replaces the snapshot, syncs its directory and returns its high LSN.
+* Send `Q` followed by 1 through 64 little-endian u64 keys and EOF.
+  The response begins with the base and current high LSNs as u64 words,
+  then one 12,020-byte assigned CBU1 frame per key in request order.
+  Missing keys yield zero frames. Both watermarks are inclusive.
+
+The 40-byte header contains `CBLI0001`, generation, high LSN, history
+checksum and winner count. The history checksum folds each generation
+number, journal length, seal and checkpoint digest in order. All numbers
+are little-endian u64. Full frames in increasing key order follow. A final
+u64 checksum covers every preceding byte. These checks detect accidental
+damage. They do not authenticate the file.
+
+The [indexed query server](../engine/hybrid/indexed_query_server.crk)
+requires a valid base. On open, it checks every base winner against
+canonical checkpoint replay, applies later sealed PAX or journal records,
+then replays the active journal. It shares the normal scoped SQL and
+CBU1 writer after recovery. New writes advance the journal and in-memory
+winners. The snapshot stays immutable until the next offline build.
+A stale base is usable if its entire prefix still matches. A missing or
+inconsistent base fails closed. The ordinary query server ignores this
+file and can open independently.
+
+This experiment still reads the checkpointed prefix on open. Skipping
+that work requires a separately verified commitment to the winner set
+at checkpoint publication. The shortened eight-row fixtures cover
+correctness only. No faster startup or expanded key capacity is claimed.
+
 ### Bounded hot index experiment
 
 The [hot index](../engine/hybrid/hot_index.crk) tracks one positive

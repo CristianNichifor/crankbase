@@ -51,8 +51,10 @@ at a time on current dev and verify the exact head before merging.
 The [current Hybrid fixture](hybrid-sql.md#conditional-mutations-on-the-current-query-server)
 covers a subset of 08 and 09 through native single-row INSERT and
 version-conditional UPDATE. Driver interoperability, DELETE and explicit
-transactions remain open. The immutable PRIMARY benchmark still needs
-a checkpoint identity and a verified journal suffix before live use.
+transactions remain open. The [checkpoint index](hybrid.md#checkpoint-index-and-journal-replay)
+adds a bounded base and verified suffix to the opt-in live server.
+Scaling past 64 live keys and avoiding full prefix verification at open
+remain work for batch C.
 
 ## Milestones and remaining scope
 

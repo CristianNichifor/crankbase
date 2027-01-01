@@ -14,7 +14,9 @@ import "core:server"
 import generations.{GenError, Head, MAX, SPAN, active, retire, initial_head, file_name, replay_log, replay_sealed, switch_to}
 import journal.{CBJ2, HEADER, FOOTER64, LIMIT, seal_after}
 import layout.{SEED, hash_from}
-import pins.{PinError, acquire_pin, pin_name, release_pin}
+import pins.{PinError, acquire_pin, release_pin}
+import journal_files.{inspect, require_absent}
+import index_overlay.{restore}
 import live_current.{valid_live, encode_live}
 import current_sql.{valid_header_for, valid_for, execute}
 import sql_mutation.{plan, compose}
@@ -123,15 +125,9 @@ impl Writer for Online {
     }
 }
 
-fn reserved(name: []u8) -> bool {
-    if name == "VERSIONS.WRITER" or name == "GENERATION.EXPORT" or pin_name(name) { return true }
-    // A kill during dir.replace_file can leave an unused temporary file.
-    return name.len == 19 and name[0..7] == ".crank-" and name[15..19] == ".tmp"
-}
-
-fn open_head(folder: ref host.DirectoryAccess) -> OpenError!Head {
+fn open_head(comptime indexed: usize, folder: ref host.DirectoryAccess) -> OpenError!Head {
     let head = active(ref folder) catch |why| {
-        if why != GenError.NotFound { fail why }
+        if indexed > 0 or why != GenError.NotFound { fail why }
         let initial = initial_head()
         try inspect(ref folder, ref initial, true)
         try switch_to(ref folder, ref initial)
@@ -141,44 +137,18 @@ fn open_head(folder: ref host.DirectoryAccess) -> OpenError!Head {
     return head
 }
 
-fn inspect(folder: ref host.DirectoryAccess, head: ref Head, fresh: bool) -> OpenError!void {
-    mut heap = system_allocator()
-    let entries = try dir.entries(ref folder, mut heap)
-    for i in 0..dir.count(entries) {
-        let name = dir.name(entries, i)
-        if dir.kind(entries, i) != dir.Kind.File { fail OpenError.BadGeneration }
-        if reserved(name) or name == "ACTIVE" { continue }
-        mut allowed = false
-        for g in 1..head.gen + 1 {
-            if name == file_name('j', g) { allowed = true }
-            if g < head.gen and (name == file_name('s', g) or name == file_name('c', g) or name == file_name('m', g)) {
-                allowed = true
-            }
-        }
-        if !fresh and head.gen < MAX and name == file_name('j', head.gen + 1) { allowed = true }
-        if !allowed { fail OpenError.BadGeneration }
-    }
-}
-
-fn require_absent(folder: ref host.DirectoryAccess, gen: usize) -> OpenError!void {
-    mut heap = system_allocator()
-    let name = try path.parse(mut heap, file_name('j', gen))
-    let file = dir.open_read(ref folder, ref name) catch |why| {
-        if why == fs.Error.NotFound { return }
-        fail why
-    }
-    fs.discard(move file)
-    fail OpenError.BadGeneration
-}
-
-fn reopen(folder: ref host.DirectoryAccess, clock: time.Clock) -> OpenError!Online {
+fn reopen(comptime indexed: usize, parent: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, clock: time.Clock) -> OpenError!Online {
     let slot = try acquire_pin(ref folder)
     defer release_pin(ref folder, slot)
-    let head = try open_head(ref folder)
+    let head = try open_head(indexed, ref folder)
     mut heap = system_allocator()
     mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
     mut versions = [KEYS]u64 { repeat 0 }
-    try replay_sealed(ref folder, ref head, head.gen - 1, mut versions, mut latest)
+    if indexed > 0 {
+        let base = try restore(ref parent, ref folder, ref head, mut versions, mut latest)
+    } else {
+        try replay_sealed(ref folder, ref head, head.gen - 1, mut versions, mut latest)
+    }
     let prefix = try replay_log(ref folder, head.gen, mut versions, mut latest)
     // A cutover can leave an empty successor beside a *full* parent.
     // Beside a partial parent it would imply a lost active suffix.
@@ -283,7 +253,14 @@ fn serve(comptime limit: usize, comptime scoped_keys: usize, comptime queries: u
     let lock = try path.parse(mut heap, "VERSIONS.WRITER")
     try file_lock.acquire(ref folder, ref lock)
     defer file_lock.discard(ref folder, ref lock)
-    mut writer = try reopen(ref folder, clock)
+    let prepared = try reopen(0, ref folder, ref folder, clock)
+    try run_writer(limit, scoped_keys, queries, mut door, ref folder, move prepared)
+}
+
+fn run_writer(comptime limit: usize, comptime scoped_keys: usize, comptime queries: usize, door: mut server.Server, folder: ref host.DirectoryAccess, prepared: Online) -> OpenError!void {
+    mut heap = system_allocator()
+    let clock = prepared.clock
+    mut writer = move prepared
     if scoped_keys > 0 {
         let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
         mut columns = [WIDTH]usize { repeat 0 }
@@ -335,6 +312,25 @@ pub fn launch_scoped(system: host.Host) -> i32 {
 
 pub fn launch_query(system: host.Host) -> i32 {
     return start(0, 4, 1, move system)
+}
+
+// The indexed fixture requires the parent directory until snapshot load.
+// Keep the lock across both recovery and the entire subsequent server loop.
+pub fn launch_indexed(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let prepared = reopen(1, ref system.files, ref folder, clock) catch { return 3 }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if SPAN == 0 or SPAN > LIMIT or server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
+    run_writer(0, 4, 1, mut door, ref folder, move prepared) catch { return 3 }
+    return 0
 }
 
 fn main(system: host.Host) -> i32 {

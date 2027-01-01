@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module index_overlay
+import "core:host"
+import generations.{Head, GenError, checkpoint, replay_sealed, replay_one}
+import index_snapshot.{load}
+import journal.{FRAME}
+import versions.{KEYS}
+
+// A checksum over a derived file alone cannot prove that a cached winner
+// belongs to this history. Keep canonical replay until manifests commit
+// directly to the winner set. The caller holds the writer lock and a pin.
+fn verify_base(folder: ref host.DirectoryAccess, head: ref Head, gen: usize, versions: []u64, latest: []u8) -> GenError!void {
+    mut heap = system_allocator()
+    mut checked = try buffer.fill(mut heap, KEYS * FRAME, 0 as u8)
+    mut counts = [KEYS]u64 { repeat 0 }
+    try replay_sealed(ref folder, ref head, gen, mut counts, mut checked)
+    for key in 0..KEYS {
+        if counts[key] != versions[key] { fail GenError.BadGeneration }
+    }
+    if checked[0..checked.len] != latest { fail GenError.BadGeneration }
+}
+
+pub fn restore(parent: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, head: ref Head, versions: mut []u64, latest: mut []u8) -> GenError!usize {
+    let base = load(ref parent, ref folder, ref head, mut versions, mut latest) catch fail GenError.BadGeneration
+    if base == 0 or base >= head.gen { fail GenError.BadGeneration }
+    try verify_base(ref folder, ref head, base, versions, latest)
+    for gen in base + 1..head.gen {
+        let digest = try checkpoint(ref folder, ref head, gen)
+        try replay_one(ref folder, ref head, gen, digest, mut versions, mut latest)
+    }
+    return base
+}

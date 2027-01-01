@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import online.{launch_indexed}
+import "core:host"
+
+fn main(system: host.Host) -> i32 {
+    return launch_indexed(move system)
+}

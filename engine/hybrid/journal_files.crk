@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module journal_files
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import generations.{Head, MAX, GenError, file_name}
+import pins.{pin_name}
+
+fn reserved(name: []u8) -> bool {
+    if name == "VERSIONS.WRITER" or name == "GENERATION.EXPORT" or pin_name(name) { return true }
+    // A kill during dir.replace_file can leave an unused temporary file.
+    return name.len == 19 and name[0..7] == ".crank-" and name[15..19] == ".tmp"
+}
+
+pub fn inspect(folder: ref host.DirectoryAccess, head: ref Head, fresh: bool) -> GenError!void {
+    mut heap = system_allocator()
+    let entries = try dir.entries(ref folder, mut heap)
+    for i in 0..dir.count(entries) {
+        let name = dir.name(entries, i)
+        if dir.kind(entries, i) != dir.Kind.File { fail GenError.BadGeneration }
+        if reserved(name) or name == "ACTIVE" { continue }
+        mut allowed = false
+        for g in 1..head.gen + 1 {
+            if name == file_name('j', g) { allowed = true }
+            if g < head.gen and (name == file_name('s', g) or name == file_name('c', g) or name == file_name('m', g)) {
+                allowed = true
+            }
+        }
+        if !fresh and head.gen < MAX and name == file_name('j', head.gen + 1) { allowed = true }
+        if !allowed { fail GenError.BadGeneration }
+    }
+}
+
+pub fn require_absent(folder: ref host.DirectoryAccess, gen: usize) -> GenError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, file_name('j', gen))
+    let file = dir.open_read(ref folder, ref name) catch |why| {
+        if why == fs.Error.NotFound { return }
+        fail why
+    }
+    fs.discard(move file)
+    fail GenError.BadGeneration
+}

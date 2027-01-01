@@ -401,6 +401,10 @@ jobs:
           python3 benchmarks/test_current_sql.py ../crank-lang "$out/query_server/program" "$out/query_server/gate"
           python3 benchmarks/test_current_oracle.py ../crank-lang "$out"
           python3 benchmarks/test_sql_mutations.py ../crank-lang "$out"
+          python3 benchmarks/test_index_snapshot.py ../crank-lang "$out"
+          python3 benchmarks/test_indexed_current.py ../crank-lang "$out"
+          python3 benchmarks/test_indexed_server.py ../crank-lang "$out"
+          python3 benchmarks/test_snapshot_publication.py ../crank-lang "$out"
       - name: Hybrid · verify journal recovery, interrupted commits and sparse delta retries
         id: journal
         run: |
