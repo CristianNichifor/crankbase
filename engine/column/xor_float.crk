@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module xor_float
+import "core:bytes"
+import pax.{PAGE_ROWS}
+
+pub const MAX_ENCODED_BYTES: usize = 1 + PAGE_ROWS * 8
+pub error CodecError { BadRows, BadCapacity, BadShape, BadWindow, BadPadding }
+
+type Cursor { bit: usize }
+type Window { leading: usize, width: usize, trailing: usize }
+
+fn bounds(delta: u64) -> Window {
+    let leading = int.leading_zeros(delta) as usize
+    let trailing = int.trailing_zeros(delta) as usize
+    return Window { leading, width: 64 - leading - trailing, trailing }
+}
+
+// A new window costs twelve extra bits. Prefer reuse on a tie.
+fn reusable(old: Window, next: Window) -> bool {
+    return old.width != 0 and next.leading >= old.leading and next.trailing >= old.trailing and old.width <= next.width + 12
+}
+
+// Append LSB first. Only the first write to each byte clears its high bits.
+fn put(output: mut []u8, cursor: mut Cursor, value: u64, width: usize) {
+    mut done: usize = 0
+    while done < width {
+        let at = cursor.bit / 8
+        let shift = cursor.bit % 8
+        let chunk = ((value >> (done as u64)) & 255) as u8
+        if shift == 0 { output[at] = chunk }
+        else { output[at] |= (chunk & ((255 as u8) >> (shift as u8))) << (shift as u8) }
+        mut count = 8 - shift
+        if count > width - done { count = width - done }
+        cursor.bit += count
+        done += count
+    }
+}
+
+fn take(data: []u8, cursor: mut Cursor, width: usize) -> CodecError!u64 {
+    if cursor.bit + width > data.len * 8 { fail CodecError.BadShape }
+    mut value: u64 = 0
+    mut done: usize = 0
+    while done < width {
+        let shift = cursor.bit % 8
+        let chunk = data[cursor.bit / 8] >> (shift as u8)
+        mut count = 8 - shift
+        if count > width - done { count = width - done }
+        let mask = ((1 as u64) << (count as u64)) - 1
+        value |= ((chunk as u64) & mask) << (done as u64)
+        cursor.bit += count
+        done += count
+    }
+    return value
+}
+
+fn plain(bits: []u64, output: mut []u8) -> usize {
+    output[0] = 0
+    for i in 1..bits.len { bytes.write_le(u64, mut output, 1 + i * 8, bits[i]) }
+    return 1 + bits.len * 8
+}
+
+// Row count is external. Both modes start with a flag byte and a u64LE.
+// Flag 0 stores plain words. Flag 1 continues with Gorilla controls in
+// stream order: 0 repeat, 10 reuse, 11 leading(6), width-1(6), then XOR.
+pub fn encode_xor(bits: []u64, output: mut []u8) -> CodecError!usize {
+    if bits.len == 0 or bits.len > PAGE_ROWS { fail CodecError.BadRows }
+    let raw = 1 + 8 * bits.len
+    if output.len < raw { fail CodecError.BadCapacity }
+    bytes.write_le(u64, mut output, 1, bits[0])
+    if bits.len == 1 { return plain(bits, mut output) }
+    mut cursor = Cursor { bit: 72 }
+    mut window = Window { leading: 0, width: 0, trailing: 0 }
+    for i in 1..bits.len {
+        let delta = bits[i] ^ bits[i - 1]
+        if delta == 0 {
+            if cursor.bit == (raw - 1) * 8 { return plain(bits, mut output) }
+            put(mut output, mut cursor, 0, 1)
+            continue
+        }
+        let next = bounds(delta)
+        if reusable(window, next) {
+            if cursor.bit + 2 + window.width > (raw - 1) * 8 { return plain(bits, mut output) }
+            put(mut output, mut cursor, 1, 2)
+        } else {
+            if cursor.bit + 14 + next.width > (raw - 1) * 8 { return plain(bits, mut output) }
+            window = next
+            put(mut output, mut cursor, 3, 2)
+            put(mut output, mut cursor, window.leading as u64, 6)
+            put(mut output, mut cursor, (window.width - 1) as u64, 6)
+        }
+        put(mut output, mut cursor, delta >> (window.trailing as u64), window.width)
+    }
+    output[0] = 1
+    return (cursor.bit + 7) / 8
+}
+
+pub fn decode_xor(encoded: []u8, output: mut []u64) -> CodecError!void {
+    if output.len == 0 or output.len > PAGE_ROWS { fail CodecError.BadRows }
+    let raw = 1 + 8 * output.len
+    if encoded.len < 9 { fail CodecError.BadShape }
+    if encoded[0] == 0 {
+        if encoded.len != raw { fail CodecError.BadShape }
+        for i in 0..output.len { output[i] = bytes.read_le(u64, encoded, 1 + 8 * i) }
+        return
+    }
+    if encoded[0] != 1 or encoded.len >= raw { fail CodecError.BadShape }
+    mut cursor = Cursor { bit: 72 }
+    mut window = Window { leading: 0, width: 0, trailing: 0 }
+    mut restored = [PAGE_ROWS]u64 { repeat 0 }
+    restored[0] = bytes.read_le(u64, encoded, 1)
+    for i in 1..output.len {
+        restored[i] = restored[i - 1]
+        if (try take(encoded, mut cursor, 1)) == 0 { continue }
+        let fresh = (try take(encoded, mut cursor, 1)) != 0
+        let old = window
+        if fresh {
+            let leading = (try take(encoded, mut cursor, 6)) as usize
+            let width = 1 + (try take(encoded, mut cursor, 6)) as usize
+            if leading + width > 64 { fail CodecError.BadWindow }
+            window = Window { leading, width, trailing: 64 - leading - width }
+        }
+        if window.width == 0 { fail CodecError.BadWindow }
+        let delta = (try take(encoded, mut cursor, window.width)) << (window.trailing as u64)
+        if delta == 0 { fail CodecError.BadWindow }
+        let next = bounds(delta)
+        if fresh and next.width != window.width { fail CodecError.BadWindow }
+        if fresh == reusable(old, next) { fail CodecError.BadWindow }
+        restored[i] = restored[i] ^ delta
+    }
+    if (cursor.bit + 7) / 8 != encoded.len { fail CodecError.BadShape }
+    let tail = cursor.bit % 8
+    if tail != 0 and (encoded[encoded.len - 1] >> (tail as u8)) != 0 { fail CodecError.BadPadding }
+    for i in 0..output.len { output[i] = restored[i] }
+}
+
+test "repeated payloads and full-width XOR preserve signed zero and NaN bits" {
+    let values = [8]u64 { 0, 0x8000000000000000, 0x7ff8000000000001, 0x7ff8000000000001, 0x7ff8000000000000, 0x7ff8000000000001, 0, 0 }
+    mut block = [65]u8 { repeat 0 }
+    mut output = [8]u64 { repeat 0 }
+    let count = try encode_xor(values, mut block)
+    assert(count < 65)
+    assert_equal(block[0], 1)
+    try decode_xor(block[0..count], mut output)
+    assert(values == output)
+    assert_equal(try encode_xor(values[0..1], mut block), 9)
+    assert_equal(block[0], 0)
+}

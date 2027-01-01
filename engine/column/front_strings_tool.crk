@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Oracle adapter: E or D, u16LE rows, then raw or encoded bytes.
+// Raw pages contain a null bitmap, rows+1 u16LE offsets and value bytes.
+import "core:bytes"
+import "core:host"
+import "core:io"
+import front_strings.{MAX_DATA_BYTES, MAX_ENCODED_BYTES, encode_front, decode_front}
+
+const MAX_RAW: usize = 32 + 257 * 2 + MAX_DATA_BYTES
+
+fn run(system: host.Host, request: []u8) -> i32 {
+    if request.len < 3 { return 1 }
+    let rows = bytes.read_le(u16, request, 1) as usize
+    if rows == 0 or rows > 256 { return 1 }
+    let bitmap = (rows + 7) / 8
+    let header = bitmap + (rows + 1) * 2
+    let body = request[3..]
+    mut offsets = [257]u64 { repeat 0 }
+    mut heap = system_allocator()
+    if request[0] == 'E' {
+        if body.len < header { return 1 }
+        for i in 0..rows + 1 { offsets[i] = bytes.read_le(u16, body, bitmap + 2 * i) as u64 }
+        mut encoded = buffer.fill(mut heap, MAX_ENCODED_BYTES, 0 as u8) catch { return 1 }
+        let size = encode_front(offsets[0..rows + 1], body[header..], body[0..bitmap], mut encoded) catch { return 1 }
+        io.write_stream(ref system.stdout, encoded[0..size]) catch { return 1 }
+        return 0
+    }
+    if request[0] == 'D' {
+        mut raw = buffer.fill(mut heap, MAX_RAW, 0 as u8) catch { return 1 }
+        mut nulls = [32]u8 { repeat 0 }
+        let used = decode_front(body, mut nulls[0..bitmap], mut offsets[0..rows + 1], mut raw[header..]) catch { return 1 }
+        for i in 0..bitmap { raw[i] = nulls[i] }
+        for i in 0..rows + 1 { bytes.write_le(u16, mut raw, bitmap + i * 2, offsets[i] as u16) }
+        io.write_stream(ref system.stdout, raw[0..header + used]) catch { return 1 }
+        return 0
+    }
+    return 1
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    mut request = buffer.fill(mut heap, MAX_RAW + 4, 0 as u8) catch { return 1 }
+    mut used: usize = 0
+    while used < request.len {
+        let count = io.read(ref system.stdin, mut request[used..]) catch { return 1 }
+        if count == 0 { return run(move system, request[0..used]) }
+        used += count
+    }
+    return 1
+}

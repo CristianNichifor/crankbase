@@ -139,3 +139,30 @@ variable strings still use literals, and numeric compression cannot
 reduce that portion. This experiment measures neither persisted segment
 size nor query latency. The heap cap excludes process overhead and the
 Python verifier. No external compression library is required.
+
+## Lossless per-block choice
+
+The `choice` workflow profile keeps the same input and compares against
+the sparse dictionary stream. All codecs run in pure Crank. Native
+collection uses a 1 MiB heap limit, verifies restored values and compares
+the entire stream against an independent Python encoder. Replay with
+`benchmarks/realistic_choice.py` and the same arguments as for sparse,
+using `choice.json`. This is a byte experiment independent of the
+database file format.
+
+* A Gorilla-style XOR block compares consecutive 64-bit patterns,
+  including NaN payloads and signed zeros. It emits repeat bits or
+  significant XOR bits with a reused or new window. A flag in a byte
+  selects raw on ties or expansion. The combined fixture can also select
+  density in that byte. With row count supplied externally, a float body
+  including its selector is at most `8 * rows + 1` bytes. The surrounding
+  stream still carries its standard null mode and byte count.
+* A front-coded block retains row order. It refers to the previous
+  present value, writes prefix lengths and stores literal suffixes.
+  Front coding and the partial dictionary each compete with compact
+  direct storage, including all lengths, the null mode and any bitmap.
+  Selector bits share the existing mode byte. A chosen string block can
+  never exceed its compact direct representation.
+* Each block has at most 256 rows. A present string has at most 128
+  bytes. These limits bound scratch space. They do not imply a limit
+  on overall process RSS or a guarantee of faster scans.

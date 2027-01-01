@@ -16,6 +16,7 @@ pub const PAGES: usize = 4
 pub const NUMERIC_COLUMNS: usize = 900
 pub const SEED: u64 = 0x4352414e4b424153
 pub const NULL_BYTES: usize = PAGE_ROWS / 8
+pub const METADATA_COLUMNS: usize = 100
 const RAW_BYTES: usize = PAGE_ROWS * 8
 const OFFSET_BYTES: usize = (PAGE_ROWS + 1) * 2
 const ZIPF_TOTAL: usize = 2283
@@ -45,7 +46,7 @@ fn zipf_code(rank: usize) -> u64 {
 }
 
 fn numeric_value(rng: mut random.Random, column: usize, row: usize) -> u64 {
-    if column < 100 {
+    if column < METADATA_COLUMNS {
         let group = column % 5
         if group == 0 { return 1700000000 + (row * 60 + column) as u64 }
         if group == 1 {
@@ -66,14 +67,19 @@ fn numeric_value(rng: mut random.Random, column: usize, row: usize) -> u64 {
     if bits % 257 == 0 { return 0x7ff8000000000042 }
     if bits % 263 == 0 { return 0x8000000000000000 }
     let noise = (bits >> 11) as f64 * 0.00000000000000011102230246251565
-    let value = row as f64 * 0.125 + (column - 100) as f64 * 0.01 + noise
+    let value = row as f64 * 0.125 + (column - METADATA_COLUMNS) as f64 * 0.01 + noise
     return f64_to_bits(value)
+}
+
+pub fn numeric_values(rng: mut random.Random, page: usize, column: usize, values: mut []u64) -> ProfileError!void {
+    if values.len != PAGE_ROWS { fail ProfileError.InvalidProfile }
+    let base_row = page * PAGE_ROWS
+    for row in 0..PAGE_ROWS { values[row] = numeric_value(mut rng, column, base_row + row) }
 }
 
 pub fn write_numeric(output: ref host.Stream, rng: mut random.Random, page: usize, column: usize, packed: bool, compact: bool) -> ProfileError!void {
     mut values = [PAGE_ROWS]u64 { repeat 0 }
-    let base_row = page * PAGE_ROWS
-    for row in 0..PAGE_ROWS { values[row] = numeric_value(mut rng, column, base_row + row) }
+    try numeric_values(mut rng, page, column, mut values)
 
     mut encoded = [PAGE_ROWS + 2]u64 { repeat 0 }
     let words = cb_density_encode(values, mut encoded) catch fail ProfileError.InvalidProfile
