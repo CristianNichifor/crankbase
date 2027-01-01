@@ -125,6 +125,38 @@ leaves the connection available for a retry of the latest version.
 For CBJ2, follow the [checkpoint procedure](#cbj2-checkpoint-and-rotation)
 before admitting further versions. A second rotation is unsupported.
 
+### Bounded hot index experiment
+
+The [hot index](../engine/hybrid/hot_index.crk) tracks one positive
+version per resident u64 key. It is an isolated single-writer prototype.
+The CBU1 protocol above still accepts keys 0 through 63.
+
+The caller supplies the allocator and a nonzero entry limit. One buffer
+holds one cell per entry, with two u64 fields for key and version and two
+u32 links. One link heads a bucket and the other joins an entry chain or
+the free list. The bucket head survives recycling of its associated entry.
+Lookups compare full keys and return zero on a miss. A collision chain
+can take linear time. Inserts, updates and retirements allocate no further
+space. A full table still accepts updates to resident keys.
+
+Publish requires an expected version of zero for an absent key or the
+exact current version for a resident key. New versions must increase.
+Retirement checks the observed version before recycling its entry. Once
+removed, a key has no history here. The caller must enforce durability,
+pin lifetime, retry identity and version continuity across eviction.
+
+Run the reference checks from the repository root with the pinned compiler.
+
+```sh
+../crank-lang/crank test engine/hybrid/hot_index.crk --backend all --steps 50000000 --memory-limit 192KiB
+```
+
+A direct-address model checks 64, 1,024 and 4,096 sparse keys through
+fill, exhaustion, updates, removal and reuse. Other fixtures cover a
+single collision chain, extreme keys and a fixed arena. The test heap
+budget covers metadata and test fixtures. It excludes wide row payloads,
+server buffers and process overhead.
+
 ### CVM1 controls and existing stores
 
 The CVM1 writer holds `VERSIONS.WRITER` and stages at most one update per
