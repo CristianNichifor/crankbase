@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Run a generated scan or an Intel Mac smoke test alone
+        description: Select a workload. Endurance requires dev and the pinned compiler.
         type: choice
-        options: [chunk, full, scale-sim, macos-intel]
+        options: [chunk, full, scale-sim, macos-intel, endurance]
         default: chunk
       databases:
         description: Compare persisted CLI reads with DuckDB and ClickHouse on the chunk profile
@@ -58,6 +58,11 @@ jobs:
           persist-credentials: false
       - name: Check license boundaries
         run: python3 tools/check_licenses.py
+      - name: Require pinned dev for full-size rollover
+        if: inputs.profile == 'endurance' && (github.ref != 'refs/heads/dev' || inputs.platforms || inputs.upstream)
+        run: |
+          echo "::error::Endurance requires dev, pinned Crank and Linux only."
+          exit 1
       - name: Validate benchmark options
         if: (inputs.append_matrix || inputs.kernel_trials || inputs.databases) && inputs.profile != 'chunk'
         run: |
@@ -80,8 +85,12 @@ jobs:
           echo "engine=$engine" >> "$GITHUB_OUTPUT"
           echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
           echo "CrankBase $engine · Crank $compiler"
+  endurance:
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'endurance'
+    needs: check
+    uses: ./.github/workflows/endurance.yml
   measure:
-    if: github.event_name != 'workflow_dispatch' || inputs.profile != 'macos-intel'
+    if: github.event_name != 'workflow_dispatch' || (inputs.profile != 'macos-intel' && inputs.profile != 'endurance')
     name: ${{ format('Linux · {0} measurements', inputs.profile || 'chunk') }}
     needs: check
     runs-on: ubuntu-24.04

@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Hybrid endurance
+run-name: Hybrid · 17 full CBJ2 generations · pinned Crank
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crankbase-dev-endurance
+  cancel-in-progress: false
+
+jobs:
+  rollover:
+    name: Linux · qualify two full-size CBJ2 slot reuses
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      ENGINE_REV: ${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: crankbase
+    steps:
+      - name: Check out the selected dev revision
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crankbase
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check engine and compiler revisions
+        id: pin
+        run: |
+          test "$(git rev-parse HEAD)" = "$ENGINE_REV"
+          pin=$(cat tools/crank-revision)
+          [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          echo "compiler=$pin" >> "$GITHUB_OUTPUT"
+          echo "COMPILER_REV=$pin" >> "$GITHUB_ENV"
+          python3 tools/check_licenses.py
+      - name: Check out the pinned compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: CristianNichifor/crank-lang
+          path: crank-lang
+          ref: ${{ steps.pin.outputs.compiler }}
+          persist-credentials: false
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.14.0'
+      - name: Require 20 GiB on the scratch filesystem
+        run: |
+          test "$(git -C ../crank-lang rev-parse HEAD)" = "$COMPILER_REV"
+          PYTHONPATH=benchmarks python3 -c 'from generation_endurance import space; import sys; print(space(sys.argv[1]))' "$RUNNER_TEMP"
+      - name: Install LLVM from the pinned compiler's signed configuration
+        working-directory: crank-lang
+        run: |
+          bash scripts/ci_llvm_repository.sh
+          sudo apt-get -o Acquire::Retries=6 install --no-install-recommends -y clang-22 lld-22 libclang-rt-22-dev
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Build unmodified release programs and test the verifier
+        run: |
+          PYTHONPATH=benchmarks python3 -m unittest test_generation_endurance
+          for name in online export_generation pinned_current; do
+            ../crank-lang/crank build "engine/hybrid/$name.crk" --target native --release \
+              --memory-limit 8MiB -o "$RUNNER_TEMP/bin/$name"
+          done
+      - name: Exercise pressure, pinning and restart across 1,114,112 writes
+        timeout-minutes: 75
+        run: |
+          python3 benchmarks/generation_endurance.py --compiler ../crank-lang --build "$RUNNER_TEMP/bin" \
+            --out "$RUNNER_TEMP/endurance" >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve verified schedules and receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: hybrid-endurance-${{ github.sha }}-${{ steps.pin.outputs.compiler }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/endurance/*.json
+          if-no-files-found: error
+          retention-days: 14
