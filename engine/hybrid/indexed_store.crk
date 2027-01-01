@@ -13,16 +13,15 @@ import "core:path"
 import "col:query_context"
 import "col:sql"
 import hot_index.{Index, IndexError, create, size, lookup, publish}
+import indexed_anchor.{Boundary, AnchorError, RECORD, LIMIT, HEADER, commit, load_prefix, stabilize}
 import transport.{WIDTH}
 import xxh64.{digest64}
 
 pub const STRIDE: usize = 44
 pub const SLOTS: usize = 4096
 pub const KEY_LIMIT: u64 = 1000000
-const RECORD: usize = 40
-const LIMIT: u64 = 65536
 
-pub error StoreError { include IndexError, include fs.Error, include path.Error, Invalid }
+pub error StoreError { include IndexError, include AnchorError, Invalid }
 pub enum Outcome { Written, Conflict, Full, Denied }
 impl Equal for Outcome from fields
 
@@ -35,6 +34,7 @@ pub type Store {
     binding: query_context.Binding
     grant: query_context.QueryContext
     fatal: bool
+    bound: Boundary
 }
 
 pub fn locate(store: ref Store, key: u64) -> usize {
@@ -102,12 +102,36 @@ pub fn write(store: mut Store, folder: ref host.DirectoryAccess, mutation: sql.M
     bytes.write_le(u64, mut record, 24, mutation.value)
     let hash = digest64(record[0..32])
     bytes.write_le(u64, mut record, 32, hash)
-    try append(ref folder, store.high, record)
+    if store.bound.id == 0 {
+        try append(ref folder, store.high, record)
+    } else {
+        store.bound = try commit(ref folder, store.bound, record)
+    }
     try apply(mut store, record)
     return Outcome.Written
 }
 
-pub fn recover(folder: ref host.DirectoryAccess) -> StoreError!Store {
+fn empty_store(bound: Boundary) -> StoreError!Store {
+    mut heap = system_allocator()
+    let slots = try create(mut heap, SLOTS)
+    let latest = try buffer.fill(mut heap, SLOTS * STRIDE, 0 as u8)
+    let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
+    let reads = [4]usize { 0, 1, 2, 1499 }
+    let grant = query_context.issue(binding, reads, reads[0..3], 0, KEY_LIMIT) catch fail StoreError.Invalid
+    return Store { slots: move slots, latest: move latest, high: 0, binding, grant, fatal: false, bound }
+}
+
+pub fn open_store(folder: ref host.DirectoryAccess, anchored: bool) -> StoreError!Store {
+    if anchored {
+        let prefix = try load_prefix(ref folder)
+        mut store = try empty_store(prefix.bound)
+        for i in 0..prefix.bound.high as usize {
+            let at = HEADER + i * RECORD
+            try apply(mut store, prefix.data[at..at + RECORD])
+        }
+        try stabilize(ref folder, ref prefix)
+        return move store
+    }
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "INDEXED.WAL")
     // Re-sync even a complete unacknowledged final record before retries.
@@ -121,12 +145,7 @@ pub fn recover(folder: ref host.DirectoryAccess) -> StoreError!Store {
     defer fs.discard(move file)
     let length = try fs.size(ref file)
     if length % RECORD as u64 != 0 or length > LIMIT * RECORD as u64 { fail StoreError.Invalid }
-    let slots = try create(mut heap, SLOTS)
-    let latest = try buffer.fill(mut heap, SLOTS * STRIDE, 0 as u8)
-    let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
-    let reads = [4]usize { 0, 1, 2, 1499 }
-    let grant = query_context.issue(binding, reads, reads[0..3], 0, KEY_LIMIT) catch fail StoreError.Invalid
-    mut store = Store { slots: move slots, latest: move latest, high: 0, binding, grant, fatal: false }
+    mut store = try empty_store(Boundary { id: 0, high: 0, digest: 0 })
     mut record = [RECORD]u8 { repeat 0 }
     while store.high < length / RECORD as u64 {
         try fs.read_exact(mut file, mut record)

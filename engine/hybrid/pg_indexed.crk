@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 // Trusted loopback fixture. The event loop finishes each SQL statement
 // against one published LSN before dispatching the next client request.
+module pg_indexed
 import "core:bytes"
 import "core:dir"
 import "core:file_lock"
@@ -14,7 +15,7 @@ import "col:sql"
 import hot_index.{size}
 import index_fence.{parse}
 import index_groups.{respond}
-import indexed_store.{Store, Outcome, STRIDE, recover, locate, write}
+import indexed_store.{Store, Outcome, STRIDE, open_store, locate, write}
 import pg_current.{Session, pg_error, pg_bind_error, pg_row, starts, pg_serve, PG_CLIENTS}
 import transport.{WIDTH}
 
@@ -86,7 +87,7 @@ impl Session for Indexed {
         return try pgwire.ready(mut out, end)
     }
 }
-fn main(system: host.Host) -> i32 {
+pub fn launch(system: host.Host, anchored: bool) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -95,11 +96,15 @@ fn main(system: host.Host) -> i32 {
     let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
     file_lock.acquire(ref folder, ref lock) catch { return 2 }
     defer file_lock.discard(ref folder, ref lock)
-    let store = recover(ref folder) catch { return 3 }
+    let store = open_store(ref folder, anchored) catch { return 3 }
     mut query = Indexed { store: move store }
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { return 2 }
     pg_serve(Indexed, mut door, clock, ref folder, mut query) catch { return 3 }
     return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    return launch(move system, false)
 }
