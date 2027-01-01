@@ -17,6 +17,9 @@ change the snapshot or widen access. The server opens `store` read-only
 and grants reads of the first three columns and all rows. It grants no
 writes. Later appends require a new process to become visible.
 
+See [extended queries and driver checks](pg-extended.md) for parameters,
+statement lifetime, Sync recovery and client configuration.
+
 ## Reproduce the client check
 
 Use the pinned Crank compiler in a sibling checkout, Python in its build
@@ -48,7 +51,7 @@ the count. The fourth fixture column is denied in projections and filters.
   one supported statement. The result is a single BIGINT column. Empty
   SUM returns SQL NULL. Values above signed 64-bit range return SQLSTATE
   `22003` before any rows. Unsupported commands return `0A000`. Access
-  denial returns `42501`. Query errors end with an idle ReadyForQuery.
+  denial returns `42501`. Simple query errors end with an idle ReadyForQuery.
 - Up to eight clients. Each has a 4,096-byte receive buffer (header
   included), an 8,192-byte reply buffer and a 30-second I/O deadline.
   Pipelined messages wait in the socket until the prior reply drains.

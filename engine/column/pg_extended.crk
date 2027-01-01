@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module pg_extended
+import "core:binary"
+import "core:host"
+import layout.{Manifest, Segment}
+import pg_sql.{describe_plan, run_plan}
+import pgwire.{WireError, message, notice, put16, put32, ready}
+import query_context.{Binding, QueryContext}
+import sql.{Kind, Op, Plan, Prepared, prepare, bind_values}
+import sql_execute.{authorize}
+
+// Fixed-size per-session state. No SQL or parameter bytes survive a frame.
+// A zero OID here means no parameter. Unspecified $1 defaults to int8.
+type Slot {
+    active: bool
+    name: [63]u8
+    length: usize
+    plan: Plan
+    oid: u32
+    format: u16
+}
+
+pub type Extended {
+    statement: Slot
+    portal: Slot
+    failed: bool
+    executed: bool
+}
+
+fn blank_slot() -> Slot {
+    let plan = Plan { kind: Kind.Count, column: 0, op: Op.Always, filter: 0, value: 0, limit: 0 }
+    return Slot { active: false, name: [63]u8 { repeat 0 }, length: 0, plan, oid: 0, format: 0 }
+}
+
+pub fn blank_extended() -> Extended {
+    return Extended { statement: blank_slot(), portal: blank_slot(), failed: false, executed: false }
+}
+
+pub fn simple_reset(state: mut Extended) {
+    state.portal.active = false
+    if state.statement.length == 0 { state.statement.active = false }
+}
+
+fn name_is(slot: ref Slot, name: []u8) -> bool {
+    return slot.active and slot.name[0..slot.length] == name
+}
+
+fn save(slot: mut Slot, name: []u8, plan: Plan, oid: u32, format: u16) -> WireError!void {
+    if name.len > slot.name.len { fail WireError.BadFrame }
+    for i in 0..name.len { slot.name[i] = name[i] }
+    slot.active = true
+    slot.length = name.len
+    slot.plan = plan
+    slot.oid = oid
+    slot.format = format
+}
+
+fn field(data: []u8, pos: mut usize) -> WireError![]u8 {
+    let start = pos
+    while pos < data.len and data[pos] != 0 { pos += 1 }
+    if pos == data.len { fail WireError.BadFrame }
+    let end = pos
+    pos += 1
+    return data[start..end]
+}
+
+fn short(data: []u8, pos: mut usize) -> WireError!u16 {
+    let n = binary.read_u16(data, pos, binary.Endian.Big) catch fail WireError.BadFrame
+    pos += 2
+    return n
+}
+
+fn word(data: []u8, pos: mut usize) -> WireError!u32 {
+    let n = binary.read_u32(data, pos, binary.Endian.Big) catch fail WireError.BadFrame
+    pos += 4
+    return n
+}
+
+fn encoding(data: []u8, pos: mut usize) -> WireError!u16 {
+    let n = try short(data, mut pos)
+    if n == 0 { return 0 }
+    if n != 1 { fail WireError.BadFrame }
+    let code = try short(data, mut pos)
+    if code > 1 { fail WireError.BadFrame }
+    return code
+}
+
+// Only nonnegative PostgreSQL int2, int4 and int8 values fit the
+// unsigned predicate domain. Never interpolate wire bytes into SQL.
+fn integer(data: []u8, oid: u32, format: u16) -> WireError!u64 {
+    mut width: usize = 8
+    mut limit: u64 = 9223372036854775807
+    if oid == 21 {
+        width = 2
+        limit = 32767
+    } else if oid == 23 {
+        width = 4
+        limit = 2147483647
+    } else if oid != 20 {
+        fail WireError.BadFrame
+    }
+    if data.len == 0 { fail WireError.BadFrame }
+    mut value: u64 = 0
+    if format == 1 {
+        if data.len != width or data[0] >= 128 { fail WireError.BadFrame }
+        for byte in data { value = value * 256 + byte as u64 }
+    } else {
+        for byte in data {
+            if byte < '0' or byte > '9' { fail WireError.BadFrame }
+            let digit = (byte - '0') as u64
+            if value > (limit - digit) / 10 { fail WireError.BadFrame }
+            value = value * 10 + digit
+        }
+    }
+    return value
+}
+
+fn parse_statement(state: mut Extended, data: []u8, out: mut []u8, manifest: Manifest, ctx: ref QueryContext, binding: Binding) -> WireError!usize {
+    mut pos: usize = 0
+    let name = try field(data, mut pos)
+    if state.statement.active and (name.len > 0 or state.statement.length > 0) {
+        return try notice(mut out, 0, "54000", "close previous statement first")
+    }
+    state.statement.active = false
+    let text = try field(data, mut pos)
+    let count = try short(data, mut pos)
+    if count > 1 { return try notice(mut out, 0, "0A000", "at most one parameter") }
+    mut oid: u32 = 0
+    if count == 1 { oid = try word(data, mut pos) }
+    if pos != data.len { fail WireError.BadFrame }
+    let prepared = prepare(text, manifest.width) catch {
+        return try notice(mut out, 0, "0A000", "unsupported query")
+    }
+    if prepared.parameter {
+        if oid == 0 { oid = 20 }
+        if oid != 20 and oid != 21 and oid != 23 {
+            return try notice(mut out, 0, "0A000", "expected integer parameter")
+        }
+    } else if count != 0 {
+        fail WireError.BadFrame
+    }
+    authorize(manifest, ref ctx, binding, prepared.plan) catch {
+        return try notice(mut out, 0, "42501", "access denied")
+    }
+    try save(mut state.statement, name, prepared.plan, oid, 0)
+    return try message(mut out, 0, '1', "")
+}
+
+fn bind_portal(state: mut Extended, data: []u8, out: mut []u8) -> WireError!usize {
+    mut pos: usize = 0
+    let portal = try field(data, mut pos)
+    let name = try field(data, mut pos)
+    if !name_is(ref state.statement, name) { return try notice(mut out, 0, "26000", "unknown statement") }
+    if state.portal.active and (portal.len > 0 or state.portal.length > 0) {
+        return try notice(mut out, 0, "54000", "close previous portal first")
+    }
+    let format = try encoding(data, mut pos)
+    let count = try short(data, mut pos)
+    let oid = state.statement.oid
+    if count > 1 or (count == 1) != (oid != 0) { fail WireError.BadFrame }
+    mut plan = state.statement.plan
+    if count == 1 {
+        let n = try word(data, mut pos)
+        if n == 4294967295 {
+            // In a WHERE comparison, NULL never selects a row. The same
+            // predicate column stays authorized and checked by the scan.
+            plan.op = Op.Lt
+            plan.value = 0
+        } else {
+            if n as usize > data.len - pos { fail WireError.BadFrame }
+            let end = pos + n as usize
+            let value = integer(data[pos..end], oid, format) catch {
+                return try notice(mut out, 0, "22003", "expected nonnegative integer in range")
+            }
+            let statement = Prepared { plan, parameter: true }
+            plan = bind_values(statement, [1]u64 { value }) catch fail WireError.BadFrame
+            pos = end
+        }
+    }
+    let result_format = try encoding(data, mut pos)
+    if pos != data.len { fail WireError.BadFrame }
+    try save(mut state.portal, portal, plan, 0, result_format)
+    state.executed = false
+    return try message(mut out, 0, '2', "")
+}
+
+fn inspect_slot(state: mut Extended, kind: u8, data: []u8, out: mut []u8) -> WireError!usize {
+    if data.len < 2 { fail WireError.BadFrame }
+    mut pos: usize = 1
+    let name = try field(data, mut pos)
+    if pos != data.len { fail WireError.BadFrame }
+    if data[0] == 'S' {
+        if !name_is(ref state.statement, name) { return try notice(mut out, 0, "26000", "unknown statement") }
+        if kind == 'C' {
+            state.statement.active = false
+            return try message(mut out, 0, '3', "")
+        }
+        mut params = [6]u8 { repeat 0 }
+        mut n: usize = 2
+        if state.statement.oid != 0 {
+            n = try put16(mut params, 0, 1)
+            n = try put32(mut params, n, state.statement.oid)
+        }
+        let start = try message(mut out, 0, 't', params[0..n])
+        let size = try describe_plan(mut out[start..], state.statement.plan, 0)
+        return start + size
+    }
+    if data[0] != 'P' { fail WireError.BadFrame }
+    if !name_is(ref state.portal, name) { return try notice(mut out, 0, "34000", "unknown portal") }
+    if kind == 'C' {
+        state.portal.active = false
+        return try message(mut out, 0, '3', "")
+    }
+    return try describe_plan(mut out, state.portal.plan, state.portal.format)
+}
+
+fn dispatch(state: mut Extended, kind: u8, data: []u8, out: mut []u8, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32, ctx: ref QueryContext, binding: Binding) -> WireError!usize {
+    if kind == 'P' { return try parse_statement(mut state, data, mut out, manifest, ref ctx, binding) }
+    if kind == 'B' { return try bind_portal(mut state, data, mut out) }
+    if kind == 'D' or kind == 'C' { return try inspect_slot(mut state, kind, data, mut out) }
+    if kind == 'H' and data.len == 0 { return 0 }
+    if kind != 'E' { fail WireError.BadFrame }
+    mut pos: usize = 0
+    let name = try field(data, mut pos)
+    let rows = try word(data, mut pos)
+    if pos != data.len { fail WireError.BadFrame }
+    if !name_is(ref state.portal, name) { return try notice(mut out, 0, "34000", "unknown portal") }
+    if rows != 0 or state.executed { return try notice(mut out, 0, "0A000", "portal suspension unsupported") }
+    state.executed = true
+    return try run_plan(mut out, state.portal.plan, false, state.portal.format, ref folder, manifest, entries, checks, table, ref ctx, binding)
+}
+
+pub fn extended(state: mut Extended, kind: u8, data: []u8, out: mut []u8, folder: ref host.DirectoryAccess, manifest: Manifest, entries: []Segment, checks: []u32, table: []u32, ctx: ref QueryContext, binding: Binding) -> WireError!usize {
+    if kind == 'S' {
+        if data.len != 0 { fail WireError.BadFrame }
+        state.failed = false
+        state.portal.active = false
+        return try ready(mut out, 0)
+    }
+    // A pipeline error discards all messages until Sync. The transport
+    // handles Terminate even when an error is pending.
+    if state.failed { return 0 }
+    let n = dispatch(mut state, kind, data, mut out, ref folder, manifest, entries, checks, table, ref ctx, binding) catch {
+        state.failed = true
+        return try notice(mut out, 0, "08P01", "invalid extended message")
+    }
+    if n > 0 and out[0] == 'E' { state.failed = true }
+    return n
+}

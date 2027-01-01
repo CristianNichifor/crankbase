@@ -11,6 +11,7 @@ import "core:server"
 import crc_wide.{TABLE_WORDS, init}
 import layout.{MAX_SEGMENTS, Manifest, Segment}
 import pax.{COLUMNS}
+import pg_extended.{Extended, blank_extended, extended, simple_reset}
 import pg_sql.{simple}
 import pgwire.{WireError, ready, startup}
 import projection.{open_snapshot}
@@ -22,6 +23,7 @@ const OUTPUT: usize = 8192
 
 type Client {
     peer: server.Peer
+    protocol: Extended
     started: bool
     declined: usize
     want: usize
@@ -31,7 +33,7 @@ type Client {
 }
 
 fn blank(peer: server.Peer) -> Client {
-    return Client { peer, started: false, declined: 0, want: 4, received: 0, length: 0, sent: 0 }
+    return Client { peer, protocol: blank_extended(), started: false, declined: 0, want: 4, received: 0, length: 0, sent: 0 }
 }
 
 fn local(door: ref server.Server, peer: server.Peer) -> bool {
@@ -53,8 +55,15 @@ fn dispatch(client: mut Client, request: []u8, out: mut []u8, folder: ref host.D
         }
         return n
     }
-    // X (Terminate), unknown tags and malformed frames close only this peer.
-    if request[0] != 'Q' { fail WireError.BadFrame }
+    let tag = request[0]
+    if tag == 'X' { fail WireError.BadFrame }
+    if tag != 'Q' or client.protocol.failed {
+        if !client.protocol.failed and tag != 'P' and tag != 'B' and tag != 'D' and tag != 'E' and tag != 'C' and tag != 'H' and tag != 'S' {
+            fail WireError.BadFrame
+        }
+        return try extended(mut client.protocol, tag, request[5..], mut out, ref folder, manifest, entries, checks, table, ref ctx, binding)
+    }
+    simple_reset(mut client.protocol)
     let end = try simple(mut out, request[5..], ref folder, manifest, entries, checks, table, ref ctx, binding)
     return try ready(mut out, end)
 }
