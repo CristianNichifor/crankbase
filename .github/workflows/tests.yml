@@ -379,6 +379,7 @@ jobs:
             ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 1MiB -o "$out/$entry"
           done
           python3 benchmarks/test_key_index.py "$out/key_index/program"
+          python3 benchmarks/test_realistic_skew.py "$out/key_index/program"
       - name: Hybrid · verify live reads, pin churn and crash recovery through generation 128
         id: generations
         run: |

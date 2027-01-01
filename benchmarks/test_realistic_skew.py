@@ -45,3 +45,38 @@ class RealisticSkewTests(unittest.TestCase):
             self.assertTrue(0 <= scenario["fifo_hits"] <= scenario["lookup_found"])
             for digest in ("rows_sha256", "index_sha256", "query_sha256", "result_sha256"):
                 self.assertRegex(scenario[digest], r"^[0-9a-f]{64}$")
+
+
+@unittest.skipUnless(__name__ == "__main__", "requires the native key_index CLI")
+class WarmProtocolTests(unittest.TestCase):
+    def test_warm_readiness_keeps_q_answers_and_fifo_checks(self):
+        from tempfile import TemporaryDirectory
+        import subprocess
+        from test_key_index import expected_index, row_bytes
+
+        keys = [*range(100), 5, 6, 5]
+        data = row_bytes(keys)
+        index, state = expected_index(data)
+        requests = [5, 6, 5, 7, 5, (1 << 64) - 1]
+        request = b"Q" + b"".join(realistic_skew.struct.pack("<Q", key) for key in requests)
+        with TemporaryDirectory(prefix="cb-warm-protocol-") as directory:
+            root = realistic_skew.Path(directory)
+            (root / "ROWS").write_bytes(data)
+            build = subprocess.run([str(binary)], cwd=root, input=b"B", capture_output=True, timeout=60)
+            self.assertEqual((build.returncode, build.stdout), (0, b""), build.stderr[:240])
+            self.assertEqual((root / "PRIMARY").read_bytes(), index)
+            cold = subprocess.run([str(binary)], cwd=root, input=request, capture_output=True, timeout=60)
+            self.assertEqual(cold.returncode, 0, cold.stderr[:240])
+            warm, _, _, _ = realistic_skew._warm_query(binary, root, request, cold.stdout)
+            self.assertEqual(warm, cold.stdout)
+            self.assertEqual(realistic_skew._verify_hits(warm, requests, state), 2)
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    binary = parser.parse_args().binary.resolve()
+    unittest.main(argv=[__file__])

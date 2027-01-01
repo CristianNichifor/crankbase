@@ -41,14 +41,25 @@ from the codec candidates.
 
 All numeric fields use u64 slots. The trial verifies the raw bits after
 adaptive encoding and decoding. It does not evaluate floating-point SQL.
-The UTF-8 blocks use a bitmap and 257 u64 offsets per page and column.
-Strings are validated without compression. Count numeric size words,
-offsets and bitmaps separately from payload. The model substitutes the
-measured codec size for each raw numeric vector in the verification
-stream. This gives a block size estimate, with no persisted table,
-dictionary, page directory, WAL or index. Timing includes process startup,
-generation, round trip, validation and raw output. Python model comparisons
-are outside the timer.
+Schema 2 uses 257 little-endian u16 offsets per UTF-8 block. Each
+block starts at zero and ends at the data length. The generator bounds
+the block at 256 × 128 bytes. The codec rejects offsets above 65,535.
+A chunk directory can locate a block but individual strings still need
+boundaries. The bitmap distinguishes NULL from empty strings.
+
+| Component | Schema 1 | Schema 2 |
+| --- | ---: | ---: |
+| Offsets within metadata | 4,934,400 | 1,233,600 |
+| Total metadata including bitmaps and numeric size fields | 5,155,200 | 1,454,400 |
+| Verification stream with raw numeric vectors | 15,181,236 | 11,480,436 |
+| Packed stream including metadata | Modeled only | 7,718,204 |
+
+The packed program emits the actual adaptive numeric words alongside
+the same UTF-8 blocks. The encoded payload alone is 6,263,804 bytes.
+Both streams are checked against independent hashes. Neither includes
+a persisted table directory, WAL or index. Timing includes startup,
+generation, round trip, validation and output. Python comparisons run
+outside the timer. Old schema 1 receipts can still be replayed.
 
 ## Hot keys and uniform control
 
@@ -66,3 +77,10 @@ expectations. Query time includes full source verification on open.
 The OS cache is uncontrolled. These are offline process measurements.
 Live CBJ2 scheduling, sparse mutations, tombstones, SQL and compaction
 interference require their own evidence.
+
+
+Schema 2 separates process launch and full source validation through the
+ready marker, the 2,000-query batch including pipe I/O, and process exit.
+The FIFO starts empty. All requested keys exist by construction. A FIFO
+miss can still resolve through the index. Compare batch times separately
+from hit counts and avoid inferring individual request percentiles.

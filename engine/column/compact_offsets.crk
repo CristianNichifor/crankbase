@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module compact_offsets
+import "core:binary"
+import catalog.{Column, ColumnType}
+import catalog_values.{ValuesError, validate}
+
+pub error OffsetError {
+    include binary.Error,
+    BadShape,
+    BadOffsets,
+    Overflow,
+}
+
+// Encode offsets as consecutive little-endian u16 values. The input includes
+// the initial zero and final data extent, so N rows require N+1 offsets.
+pub fn encode(offsets: []u64, dest: mut []u8) -> OffsetError!usize {
+    if offsets.len < 2 or dest.len < offsets.len * 2 { fail OffsetError.BadShape }
+    if offsets[0] != 0 { fail OffsetError.BadOffsets }
+    for i in 0..offsets.len {
+        if offsets[i] > 65535 { fail OffsetError.Overflow }
+        if i > 0 and offsets[i] < offsets[i - 1] { fail OffsetError.BadOffsets }
+    }
+    for i in 0..offsets.len {
+        let _written = try binary.write_u16(mut dest, i * 2, offsets[i] as u16, binary.Endian.Little)
+    }
+    return offsets.len * 2
+}
+
+// Check the full stream before mutating output; malformed offsets never leave
+// a partially decoded vector behind.
+pub fn decode(encoded: []u8, output: mut []u64) -> OffsetError!void {
+    if output.len < 2 or encoded.len != output.len * 2 { fail OffsetError.BadShape }
+    mut previous: u16 = 0
+    for i in 0..output.len {
+        let value = try binary.read_u16(encoded, i * 2, binary.Endian.Little)
+        if i == 0 and value != 0 { fail OffsetError.BadOffsets }
+        if i > 0 and value < previous { fail OffsetError.BadOffsets }
+        previous = value
+    }
+    for i in 0..output.len {
+        output[i] = try binary.read_u16(encoded, i * 2, binary.Endian.Little) as u64
+    }
+}
+
+fn encode_rejected(offsets: []u64, dest: mut []u8, expected: OffsetError) -> bool {
+    encode(offsets, mut dest) catch |why| { return why == expected }
+    return false
+}
+
+fn decode_rejected(encoded: []u8, output: mut []u64, expected: OffsetError) -> bool {
+    decode(encoded, mut output) catch |why| { return why == expected }
+    return false
+}
+
+test "u16 offsets round trip the inclusive 65535 boundary" {
+    let offsets = [3]u64 { 0, 257, 65535 }
+    mut encoded = [6]u8 { repeat 0 }
+    assert(try encode(offsets, mut encoded) == 6)
+    assert(encoded[0] == 0 and encoded[1] == 0)
+    assert(encoded[4] == 255 and encoded[5] == 255)
+    mut decoded = [3]u64 { repeat 9 }
+    try decode(encoded, mut decoded)
+    for i in 0..offsets.len { assert(decoded[i] == offsets[i]) }
+}
+
+test "reject overflow, shape mismatch, nonzero start and decreasing offsets" {
+    mut encoded = [6]u8 { repeat 0 }
+    assert(encode_rejected([2]u64 { 0, 65536 }, mut encoded, OffsetError.Overflow))
+    assert(encode_rejected([2]u64 { 1, 2 }, mut encoded, OffsetError.BadOffsets))
+    assert(encode_rejected([3]u64 { 0, 7, 6 }, mut encoded, OffsetError.BadOffsets))
+    assert(encode_rejected([3]u64 { 0, 1, 2 }, mut encoded[0..4], OffsetError.BadShape))
+    mut short_output = [3]u64 { repeat 77 }
+    assert(decode_rejected(encoded[0..4], mut short_output, OffsetError.BadShape))
+    mut descending = [6]u8 { 0, 0, 8, 0, 7, 0 }
+    mut output = [3]u64 { 11, 12, 13 }
+    assert(decode_rejected(descending, mut output, OffsetError.BadOffsets))
+    assert(output[0] == 11 and output[1] == 12 and output[2] == 13)
+}
+
+test "catalog value validation distinguishes NULL from empty UTF8 and checks UTF8" {
+    let offsets = [4]u64 { 0, 0, 0, 2 }
+    mut encoded = [8]u8 { repeat 0 }
+    let size = try encode(offsets, mut encoded)
+    mut decoded = [4]u64 { repeat 99 }
+    try decode(encoded[0..size], mut decoded)
+    let nullable = Column { id: 1, kind: ColumnType.Utf8, nullable: true, name: [64]u8 { repeat 0 }, name_len: 0 }
+    let nulls = [1]u8 { 1 }
+    try validate(nullable, 3, nulls, decoded, "ok")
+    let invalid_utf8 = [2]u8 { 0xff, 0x80 }
+    assert(validate_bad_utf8(nullable, decoded, nulls, invalid_utf8))
+}
+
+fn validate_bad_utf8(field: Column, offsets: []u64, nulls: []u8, data: []u8) -> bool {
+    validate(field, 3, nulls, offsets, data) catch |why| { return why == ValuesError.BadUtf8 }
+    return false
+}
