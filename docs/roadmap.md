@@ -22,12 +22,25 @@ proceed in parallel without delaying this milestone.
 now include a full 65,536-update schedule, [one offline rotation](hybrid.md#cbj2-checkpoint-and-rotation)
 and a restart after LSN 65,537. CBJ2 is the default for new bounded
 versioned stores. CVM1 remains available for existing stores and matched
-controls. A separate [online generation trial](hybrid.md#online-cbj2-generations)
-exercises two switches, live and sealed snapshots, selective reclamation
-and a paired export pacing trial. Reduced fixtures exercise metadata reuse
-past generation 16. P0 still needs full-size rollover under sustained
-reader and Busy retry pressure, bounded history retention beyond the
-128-generation limit and repeated latency trials before changing defaults.
+controls. The experimental [online writer](hybrid.md#online-cbj2-generations)
+passed [17 full spans](evidence/endurance-e1debfb.md) with two slot reuses
+and recovery into journal 18. The 128-generation test uses eight-row
+spans. P0 remains open for storage stalls, sustained export throughput,
+reader pressure across many full-size rotations and a retention policy
+beyond generation 128. Keep the online writer and sync policies opt-in.
+
+### Access paths
+
+| Entry point | Verified scope | Remaining boundary |
+| --- | --- | --- |
+| [Column SQL](sql-execution.md) | One projection, COUNT or SUM with a bounded predicate and LIMIT | Fixed unsigned schema, maximum 1,024 projected values |
+| [PostgreSQL wire](pg-extended.md) | Loopback psql, psycopg and pgx over a pinned indexed snapshot | Fixed grants, no login or TLS, one statement and portal, 256 output values |
+| [Hybrid history](hybrid-sql.md) | SQL over a published prefix while the same store accepts authorized writes | Active journal updates require the separate live reader |
+| [Row transactions](row.md) | Bounded local atomic mutation batches, conflicts and pinned reads | Separate from SQL and Hybrid writes |
+
+The [sparse directory](sparse.md), [adaptive blocks](codecs.md) and
+[sparse delta journal](hybrid.md#sparse-update-trial) are isolated
+experiments. They do not change the default 1,500-column storage path.
 
 ## What runs today
 
