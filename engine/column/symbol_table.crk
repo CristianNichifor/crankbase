@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module symbol_table
+import catalog_values.{MAX_VALUE_BYTES}
+
+// Experimental byte codec. A dictionary contains a one-byte count followed
+// by length-prefixed symbols. Each value has its own externally supplied
+// byte span. A code is a zero-based symbol ID or 255 and a literal byte.
+const LIMIT: usize = 254
+const WIDTH: usize = 8
+const ESCAPE: u8 = 255
+pub const MAX_DICTIONARY: usize = 1 + LIMIT * (WIDTH + 1)
+pub const MAX_ENCODED: usize = MAX_VALUE_BYTES * 2
+pub const MAX_NEEDLE: usize = 256
+
+pub error SymbolError {
+    BadDictionary,
+    BadCode,
+    NonCanonical,
+    TooLarge,
+    ShortOutput,
+}
+
+type Index {
+    heads: [512]u8
+    next: [LIMIT]u8
+    offsets: [LIMIT]u16
+}
+
+// Read only the dictionary boundary from a framed input. The codec also
+// checks uniqueness and requires its dictionary slice to end exactly here.
+pub fn dictionary_size(data: []u8) -> SymbolError!usize {
+    if data.len == 0 or data[0] as usize > LIMIT { fail SymbolError.BadDictionary }
+    mut at: usize = 1
+    for i in 0..data[0] as usize {
+        if at >= data.len { fail SymbolError.BadDictionary }
+        let length = data[at] as usize
+        if length < 2 or length > WIDTH or at + 1 + length > data.len { fail SymbolError.BadDictionary }
+        at += 1 + length
+    }
+    return at
+}
+
+fn token(dictionary: []u8, offset: u16) -> []u8 {
+    let at = offset as usize
+    return dictionary[at + 1..at + 1 + dictionary[at] as usize]
+}
+
+fn bucket(data: []u8) -> usize {
+    return (257 * data[0] as usize + data[1] as usize) & 511
+}
+
+fn longest(dictionary: []u8, index: ref Index, data: []u8) -> u8 {
+    if data.len < 2 { return ESCAPE }
+    mut candidate = index.heads[bucket(data)]
+    mut best = ESCAPE
+    mut length: usize = 0
+    while candidate != ESCAPE {
+        let id = candidate as usize
+        let value = token(dictionary, index.offsets[id])
+        if value.len > length and value.len <= data.len and value == data[0..value.len] {
+            best = candidate
+            length = value.len
+            if length == WIDTH { break }
+        }
+        candidate = index.next[id]
+    }
+    return best
+}
+
+fn build(dictionary: []u8) -> SymbolError!Index {
+    let end = try dictionary_size(dictionary)
+    if end != dictionary.len { fail SymbolError.BadDictionary }
+    mut index = Index {
+        heads: [512]u8 { repeat ESCAPE },
+        next: [LIMIT]u8 { repeat ESCAPE },
+        offsets: [LIMIT]u16 { repeat 0 },
+    }
+    mut at: usize = 1
+    for id in 0..dictionary[0] as usize {
+        let value = token(dictionary, at as u16)
+        let prior = longest(dictionary, ref index, value)
+        if prior != ESCAPE and token(dictionary, index.offsets[prior as usize]).len == value.len {
+            fail SymbolError.BadDictionary
+        }
+        let slot = bucket(value)
+        index.offsets[id] = at as u16
+        index.next[id] = index.heads[slot]
+        index.heads[slot] = id as u8
+        at += 1 + value.len
+    }
+    return index
+}
+
+fn pack(dictionary: []u8, index: ref Index, value: []u8, dest: mut []u8, measure: bool) -> usize {
+    mut at: usize = 0
+    mut used: usize = 0
+    while at < value.len {
+        let code = longest(dictionary, ref index, value[at..])
+        if !measure { dest[used] = code }
+        used += 1
+        if code == ESCAPE {
+            if !measure { dest[used] = value[at] }
+            used += 1
+            at += 1
+        } else {
+            at += dictionary[index.offsets[code as usize] as usize] as usize
+        }
+    }
+    return used
+}
+
+pub fn encoded_size(dictionary: []u8, value: []u8) -> SymbolError!usize {
+    if value.len > MAX_VALUE_BYTES { fail SymbolError.TooLarge }
+    let index = try build(dictionary)
+    mut unused = [1]u8 { 0 }
+    return pack(dictionary, ref index, value, mut unused, true)
+}
+
+pub fn encode(dictionary: []u8, value: []u8, dest: mut []u8) -> SymbolError!usize {
+    if value.len > MAX_VALUE_BYTES { fail SymbolError.TooLarge }
+    let index = try build(dictionary)
+    if dest.len < value.len * 2 {
+        let needed = pack(dictionary, ref index, value, mut dest, true)
+        if needed > dest.len { fail SymbolError.ShortOutput }
+    }
+    return pack(dictionary, ref index, value, mut dest, false)
+}
+
+// KMP prefix lengths are at most needle.len - 1, which fits a byte.
+fn advance(needle: []u8, links: []u8, size: usize, byte: u8) -> usize {
+    mut prefix = size
+    while prefix > 0 and needle[prefix] != byte { prefix = links[prefix - 1] as usize }
+    if needle[prefix] == byte { prefix += 1 }
+    return prefix
+}
+
+type Scan { size: usize, found: bool }
+
+fn inspect(dictionary: []u8, index: ref Index, encoded: []u8, needle: []u8) -> SymbolError!Scan {
+    if encoded.len > MAX_ENCODED or needle.len > MAX_NEEDLE { fail SymbolError.TooLarge }
+    mut links = [MAX_NEEDLE]u8 { repeat 0 }
+    for i in 1..needle.len {
+        let prefix = advance(needle, links, links[i - 1] as usize, needle[i])
+        links[i] = prefix as u8
+    }
+    mut matched: usize = 0
+    mut found = needle.len == 0
+    mut size: usize = 0
+    // Canonicality needs up to eight decoded bytes across code boundaries.
+    // Appending one final symbol to a short prefix uses at most 15 bytes.
+    mut window = [15]u8 { repeat 0 }
+    mut buffered: usize = 0
+    mut read: usize = 0
+    mut at: usize = 0
+    while at < encoded.len {
+        while buffered < WIDTH and read < encoded.len {
+            let code = encoded[read]
+            read += 1
+            if code == ESCAPE {
+                if read == encoded.len { fail SymbolError.BadCode }
+                window[buffered] = encoded[read]
+                buffered += 1
+                read += 1
+            } else {
+                if code >= dictionary[0] { fail SymbolError.BadCode }
+                let value = token(dictionary, index.offsets[code as usize])
+                for byte in value { window[buffered] = byte; buffered += 1 }
+            }
+        }
+        let code = encoded[at]
+        if longest(dictionary, ref index, window[0..buffered]) != code { fail SymbolError.NonCanonical }
+        mut take: usize = 1
+        if code == ESCAPE { at += 2 }
+        else {
+            take = dictionary[index.offsets[code as usize] as usize] as usize
+            at += 1
+        }
+        size += take
+        if size > MAX_VALUE_BYTES { fail SymbolError.TooLarge }
+        // Even after a hit, validate the entire remaining code stream.
+        if !found {
+            for i in 0..take {
+                matched = advance(needle, links, matched, window[i])
+                if matched == needle.len { found = true; break }
+            }
+        }
+        buffered -= take
+        for i in 0..buffered { window[i] = window[i + take] }
+    }
+    return Scan { size, found }
+}
+
+pub fn contains(dictionary: []u8, encoded: []u8, needle: []u8) -> SymbolError!bool {
+    let index = try build(dictionary)
+    let scan = try inspect(dictionary, ref index, encoded, needle)
+    return scan.found
+}
+
+pub fn decode(dictionary: []u8, encoded: []u8, dest: mut []u8) -> SymbolError!usize {
+    let index = try build(dictionary)
+    let scan = try inspect(dictionary, ref index, encoded, "")
+    if scan.size > dest.len { fail SymbolError.ShortOutput }
+    mut at: usize = 0
+    mut used: usize = 0
+    while at < encoded.len {
+        let code = encoded[at]
+        at += 1
+        if code == ESCAPE {
+            dest[used] = encoded[at]
+            used += 1
+            at += 1
+        } else {
+            let value = token(dictionary, index.offsets[code as usize])
+            for byte in value { dest[used] = byte; used += 1 }
+        }
+    }
+    return used
+}
+
+test "longest prefix wins, literals escape all bytes and value spans stand alone" {
+    let table = [11]u8 { 3, 3, 'a', 'b', 'c', 2, 'a', 'b', 2, 'x', 'y' }
+    let raw = [9]u8 { 'a', 'b', 'c', 'a', 'b', 'x', 'y', 0, 255 }
+    mut codes = [8]u8 { repeat 77 }
+    assert_equal(try encoded_size(table, raw), 7)
+    assert_equal(try encode(table, raw, mut codes[0..7]), 7)
+    assert(codes == [8]u8 { 0, 1, 2, 255, 0, 255, 255, 77 })
+    mut out = [10]u8 { repeat 99 }
+    assert_equal(try decode(table, codes[0..7], mut out), raw.len)
+    assert_equal(out[0..9], raw)
+    assert_equal(out[9], 99)
+    assert_equal(try decode(table, codes[1..3], mut out), 4)
+    assert_equal(out[0..4], "abxy")
+    assert(try contains(table, codes[0..7], [5]u8 { 'b', 'x', 'y', 0, 255 }))
+}
+
+test "overlapping needle prefixes survive symbol and literal boundaries" {
+    let table = [7]u8 { 2, 2, 'a', 'b', 2, 'a', 'c' }
+    let codes = [5]u8 { 0, 0, 0, 1, 0 }
+    assert(try contains(table, codes, "ababac"))
+    assert(try contains(table, codes, "baba"))
+    assert(try contains(table, codes, "cab"))
+    assert(!try contains(table, codes, "ababaa"))
+    assert(try contains(table, codes, ""))
+    assert(try contains(table, "", ""))
+    assert(!try contains(table, "", "x"))
+    mut empty = [1]u8 { 9 }
+    assert_equal(try encode(table, "", mut empty[0..0]), 0)
+    assert_equal(try decode(table, "", mut empty[0..0]), 0)
+    assert_equal(empty[0], 9)
+}
+
+test "prefix index resolves distinct entries in the same bucket" {
+    let table = [7]u8 { 2, 2, 0, 2, 2, 2, 0 }
+    let raw = [4]u8 { 0, 2, 2, 0 }
+    mut codes = [2]u8 { repeat 255 }
+    assert_equal(try encode(table, raw, mut codes), 2)
+    assert(codes == [2]u8 { 0, 1 })
+    assert(try contains(table, codes, [2]u8 { 2, 2 }))
+}
+
+fn reject_encode(table: []u8, value: []u8, expected: SymbolError) -> bool {
+    mut out = [3]u8 { repeat 77 }
+    let used = encode(table, value, mut out) catch |why| {
+        return why == expected and out == [3]u8 { repeat 77 }
+    }
+    return false
+}
+
+fn reject_stream(table: []u8, codes: []u8, expected: SymbolError) -> bool {
+    mut out = [16]u8 { repeat 99 }
+    let used = decode(table, codes, mut out) catch |why| {
+        if why != expected or out != [16]u8 { repeat 99 } { return false }
+        if expected == SymbolError.ShortOutput { return true }
+        let found = contains(table, codes, "ab") catch |error_code| { return error_code == expected }
+        return false
+    }
+    return false
+}
+
+test "invalid tables and short outputs fail before publication" {
+    assert(reject_encode("", "", SymbolError.BadDictionary))
+    assert(reject_encode([1]u8 { 255 }, "", SymbolError.BadDictionary))
+    assert(reject_encode([3]u8 { 1, 1, 1 }, "", SymbolError.BadDictionary))
+    assert(reject_encode([3]u8 { 1, 2, 1 }, "", SymbolError.BadDictionary))
+    assert(reject_encode([2]u8 { 0, 0 }, "", SymbolError.BadDictionary))
+    assert(reject_encode([7]u8 { 2, 2, 'a', 'b', 2, 'a', 'b' }, "ab", SymbolError.BadDictionary))
+    assert(reject_encode([1]u8 { 0 }, "xy", SymbolError.ShortOutput))
+    assert(reject_stream([7]u8 { 2, 2, 'a', 'b', 2, 'a', 'b' }, "", SymbolError.BadDictionary))
+}
+
+test "noncanonical splits and malformed tails reject even after a hit" {
+    let table = [8]u8 { 2, 2, 'a', 'b', 3, 'a', 'b', 'c' }
+    assert(reject_stream(table, [3]u8 { 0, 255, 'c' }, SymbolError.NonCanonical))
+    assert(reject_stream(table, [4]u8 { 255, 'a', 255, 'b' }, SymbolError.NonCanonical))
+    assert(reject_stream(table, [6]u8 { 0, 0, 0, 0, 0, 255 }, SymbolError.BadCode))
+    assert(reject_stream(table, [6]u8 { 0, 0, 0, 0, 0, 2 }, SymbolError.BadCode))
+    assert(reject_stream(table, [2]u8 { 0, 254 }, SymbolError.BadCode))
+}
+
+fn reject_needle(table: []u8, encoded: []u8, needle: []u8) -> bool {
+    let found = contains(table, encoded, needle) catch |why| { return why == SymbolError.TooLarge }
+    return false
+}
+
+test "eight-byte lookahead and maximum needle work without expanding the value" {
+    let table = [10]u8 { 1, 8, 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a' }
+    let encoded = [32]u8 { repeat 0 }
+    let needle = [257]u8 { repeat 'a' }
+    assert(try contains(table, encoded, needle[0..256]))
+    assert(!try contains(table, encoded[0..31], needle[0..256]))
+    assert(reject_needle(table, encoded, needle))
+    assert(reject_stream(table, encoded, SymbolError.ShortOutput))
+    assert(reject_stream(table, [3]u8 { 255, 'a', 0 }, SymbolError.NonCanonical))
+}
