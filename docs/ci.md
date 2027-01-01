@@ -138,6 +138,23 @@ Run `python3 benchmarks/summary.py --ci DIRECTORY` to require the current
 receipt set. Historical runs without separate timings still render with
 the default command.
 
+### Legacy scheduled compatibility
+
+[Run 53141788988](https://github.com/CristianNichifor/crankbase/actions/runs/53141788988)
+used the [older combined workflow](https://github.com/CristianNichifor/crankbase/blob/2cd4c3b953d68c20e440028f3d9d8910dd5ecc7a/.github/workflows/column.yml)
+to check out dev. That workflow runs the CLI summary before uploading its
+files. It never produces the newer session receipt, so the Linux summary
+failed and no Linux archive was uploaded.
+
+The CLI recognizes only that exact scheduled workflow revision, repository,
+workflow ref and chunk profile using [GitHub runner variables](https://docs.github.com/en/actions/reference/workflows-and-actions/variables).
+The partial report validates the scan and peer builds, fresh Row sample,
+snapshot, append smoke receipt and both recovery traces. It checks the
+other 12 attachments for presence and nonzero size. The legacy job cannot
+seal dev proof or qualify current performance. The split dev workflows
+use `proof.py` directly and always require their full inventories.
+Remove the CLI exception when the combined schedule is retired.
+
 ## Native smoke observations
 
 The [Intel Mac run](https://github.com/CristianNichifor/crankbase/actions/runs/52990297038)

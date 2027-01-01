@@ -4,6 +4,7 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
 import statistics
@@ -537,13 +538,72 @@ def render_directory(directory, ci=False):
     return "\n".join(lines) + "\n"
 
 
+# This scheduled workflow checks out dev but still invokes this CLI with the
+# pre-split scorecard. Select by immutable workflow identity, never missing
+# files. Current proof replay always calls render_directory(ci=True) directly.
+LEGACY_SCHEDULE = {
+    "GITHUB_REPOSITORY": "CristianNichifor/crankbase",
+    "GITHUB_EVENT_NAME": "schedule",
+    "GITHUB_WORKFLOW_REF": "CristianNichifor/crankbase/.github/workflows/column.yml@refs/heads/main",
+    "GITHUB_WORKFLOW_SHA": "2cd4c3b953d68c20e440028f3d9d8910dd5ecc7a",
+    "PROFILE": "chunk",
+}
+
+
+# Other uploads from this workflow are checked for presence only. Their
+# generating steps own their validation. Do not treat them as sealed proof.
+LEGACY_ATTACHMENTS = """query/stages.csv row-store/schedule.json vector/host.txt
+vector/disassembly.txt vector/samples.csv rle/sizes.json rle/decode.csv dictionary/sizes.json
+bitpack/sizes.json codecs.csv tail/lengths.json tail/conversions.csv""".split()
+
+
+def cli_report(directory, ci, env):
+    if not ci or not all(env.get(key) == value for key, value in LEGACY_SCHEDULE.items()):
+        return render_directory(directory, ci)
+
+    if __package__:
+        from .append_summary import render_appends
+        from .check_summary import TRACES, fault_count
+    else:
+        from append_summary import render_appends
+        from check_summary import TRACES, fault_count
+
+    engine, compiler = env["ENGINE_REV"], env["COMPILER_REV"]
+    profiles = {"row-store/latency.json": "sample", "mvp.json": "chunk", "appends.json": "smoke"}
+    traces = {"loader/recovery.txt": "append", "row-store/recovery.txt": "row_recovery"}
+    for name in ("evidence.json", *profiles, *traces, *LEGACY_ATTACHMENTS):
+        path = directory / name
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size, f"missing or invalid {name}")
+    current_only = set(CHUNK_FILES).difference(profiles) | {"resident.json", "service.json", "proof.json"}
+    require(not any((directory / name).exists() for name in current_only), "mixed scheduled receipt sets")
+
+    scan = load_json(directory / "evidence.json")
+    require(scan["profile"] == "chunk", "expected scheduled chunk scan")
+    validate_current(scan, engine, compiler, "4c2ab07d8df92d5a29aba873db8167ba6960bb0c")
+    receipts = {name: load_json(directory / name) for name in profiles}
+    for name, data in receipts.items():
+        require(data["profile"] == profiles[name] and data["engine"] == dict(commit=engine, dirty=False)
+                and data["compiler"] == dict(commit=compiler, dirty=False), f"unexpected scheduled {name}")
+    validate_latency(receipts["row-store/latency.json"])
+    render_snapshot(receipts["mvp.json"], scan)
+    render_appends(receipts["appends.json"])
+    counts = [fault_count(directory / name, TRACES[step][name]) for name, step in traces.items()]
+    return ("## Partial compatibility · legacy scheduled workflow\n\n"
+            f"CrankBase `{engine[:12]}` · Crank `{compiler[:12]}`\n\n"
+            "Checked the generated scan and peers, Row sample, Column snapshot and append retries. "
+            f"Recovery traces cover {counts[0]} Column and {counts[1]} Row fault cases. "
+            "Checked presence only for the 12 additional attachments.\n\n"
+            "This workflow omits persistent sessions, indexed ingestion, width sweeps, writer comparisons, "
+            "resident and Hybrid service trials. It produces no sealed dev proof.\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="directory containing evidence.json")
     parser.add_argument("--ci", action="store_true", help="require all current profile receipts")
     args = parser.parse_args()
     try:
-        print(render_directory(args.directory, args.ci), end="")
+        print(cli_report(args.directory, args.ci, os.environ), end="")
     except (ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
 
