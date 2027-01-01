@@ -142,6 +142,10 @@ the input seed, manifest generation and result bytes for replay.
 
 ## Benchmark and test matrix
 
+The manual [realistic profile](realistic.md) adds mixed columns and skewed
+lookups alongside the repeating arithmetic oracle.
+
+
 | Run | Inputs | Decision |
 | --- | --- | --- |
 | Local smoke | Empty kernel, 1, 255, 256, 257 rows, malformed inputs and focused tests | Fast feedback on a changed module |

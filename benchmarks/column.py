@@ -189,7 +189,7 @@ def run(args, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
-    parser.add_argument("--profile", choices=PROFILES, default="smoke")
+    parser.add_argument("--profile", choices=(*PROFILES, "realistic"), default="smoke")
     parser.add_argument("--timed", action="store_true",
                         help="also measure generation and scan in a separate process")
     parser.add_argument("--peers", type=Path, help="CrankScope checkout containing C and Rust sources")
@@ -202,6 +202,22 @@ def main():
         parser.error("--assembly requires --peers")
     if platform.system() != "Linux":
         parser.error("requires Linux and GNU time")
+    if args.profile == "realistic":
+        if args.baseline or args.peers or args.timed:
+            parser.error("realistic has its own control and timing boundaries")
+        import realistic
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            engine, compiler = revision(ROOT), revision(args.compiler)
+            for entry in ("column/realistic", "hybrid/key_index"):
+                subprocess.run([sys.executable, args.compiler / "crank", "build", f"engine/{entry}.crk",
+                                "--target", "native", "--release", "--memory-limit", "1MiB",
+                                "-o", folder / Path(entry).name], cwd=ROOT, check=True,
+                               stdout=sys.stderr, timeout=180)
+            data = realistic.collect(folder, engine["commit"], compiler["commit"])
+            data["dirty"] = {"engine": engine["dirty"], "compiler": compiler["dirty"]}
+            print(json.dumps(data, indent=2, sort_keys=True))
+        return
     if args.profile in ("full", "scale-sim") and (args.baseline or args.peers):
         parser.error("scale profiles run once, without a baseline or peers")
     with tempfile.TemporaryDirectory() as work:
