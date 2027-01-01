@@ -424,3 +424,29 @@ For example, the [merged control](https://github.com/CristianNichifor/crankbase/
 recorded 19,327 due requests awaiting replies at the end of the unpaced
 segment sync. Only 9,407 had been fully submitted. A server admission
 limit alone cannot directly bound the number awaiting submission.
+
+## Busy retries during injected journal stalls
+
+The Linux chunk profile pairs intake caps of 16, 32 and 64 with synthetic
+5, 50 and 500 ms delays. Each run opens a fresh store and 64 TCP peers.
+A linker wrapper sleeps just before the first nonempty journal sync.
+The writer cannot send even a Busy reply while blocked inside that call.
+The wrapper reports monotonic timestamps before the delay, at sync entry
+and at successful completion, together with the growing journal length.
+
+Four waves of 64 logical updates arrive 10 ms apart. Each peer owns one
+key. The next version waits for the prior version's ACK. Each Busy reply
+retries the same bytes after deterministic jitter from 0.5 to under 16 ms.
+A 128-attempt ceiling and a 15-second drain deadline fail the run on
+exhaustion. Latency starts at the original scheduled arrival. Goodput
+excludes retries and includes drain time. The cap bounds reservations in
+the writer. It cannot bound the backlog of scheduled work in the client.
+
+Replay checks every reply, retry delay and assigned sequence against the
+traced sync groups. An independent encoder rebuilds the complete journal,
+including checksums, and the initial ACTIVE pointer. Outside the timed
+window a final update to key zero loses its ACK through a send-side
+disconnect. Restart the unwrapped writer and repeat that exact operation.
+Verify the original sequence, all 64 recovered values and unchanged file
+hashes. This tests a lost reply and orderly restart. Separate fault tests
+cover writer crashes.
