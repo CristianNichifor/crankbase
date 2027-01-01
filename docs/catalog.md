@@ -152,3 +152,20 @@ canonical density size. A mismatched mode fails before returning any
 row mask. Other operations may reconstruct a bounded column. All
 versions retain whole-page verification and immutable retry semantics.
 Old readers require their original page versions.
+
+## Multiple immutable pages
+
+The opt-in [typed store](../engine/column/typed_store.crk) serializes
+append and schema changes under CATALOG.LOCK. After syncing PAGE.n it
+publishes PAGES with catalog identity and revision, per-page lengths,
+row counts and checksums. A failed publication can leave an unreferenced
+page. Only the manifest defines the visible prefix. Once published, it
+prevents changing that catalog. A reader pins the manifest in memory and
+expects the referenced files to remain immutable.
+
+The [tests](../benchmarks/test_typed_store.py) check replay of identical
+appends, conflicting retries, missing indexes, projections and crashes at
+manifest replacement. The 1,024-page bound includes partial pages.
+Every operation validates the published prefix. Appending takes time
+proportional to the stored data and projections require a second pass.
+This fixture does not yet serve SQL.
