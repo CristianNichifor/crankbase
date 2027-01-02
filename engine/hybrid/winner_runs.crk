@@ -133,6 +133,14 @@ pub(package) fn read_page(file: mut host.FileAccess, snapshot: ref Snapshot, ind
 // At most one page read per overlapping run. A tombstone ends the search
 // just as a live value does, even if an older run still contains the key.
 pub fn lookup(file: mut host.FileAccess, snapshot: ref Snapshot, key: u64) -> RunError!Row {
+    mut unused = [0]u32 { }
+    return try lookup_tracked(mut file, ref snapshot, key, mut unused)
+}
+
+// Each CBW1 run has 32 pages. Track every page actually read during
+// lookup, including misses in newer runs before an older row is found.
+pub(package) fn lookup_tracked(file: mut host.FileAccess, snapshot: ref Snapshot, key: u64, dependencies: mut []u32) -> RunError!Row {
+    if dependencies.len != 0 and dependencies.len != MAX_RUNS { fail RunError.BadRun }
     mut index = snapshot.count
     mut data = [PAGE_BYTES]u8 { repeat 0 }
     while index > 0 {
@@ -149,6 +157,7 @@ pub fn lookup(file: mut host.FileAccess, snapshot: ref Snapshot, key: u64) -> Ru
         mut hi = run.count - start
         if hi > PAGE { hi = PAGE }
         try read_page(mut file, ref snapshot, index, page, mut data)
+        if dependencies.len != 0 { dependencies[index] |= (1 as u32) << (page as u32) }
         mut lo: usize = 0
         while lo < hi {
             let mid = lo + (hi - lo) / 2
@@ -158,6 +167,22 @@ pub fn lookup(file: mut host.FileAccess, snapshot: ref Snapshot, key: u64) -> Ru
         }
     }
     return empty(key)
+}
+
+// Keep the same page extent and checksum checks as the original point
+// probes. Re-read each distinct dependency once, on the pinned descriptor.
+pub(package) fn recheck_pages(file: mut host.FileAccess, snapshot: ref Snapshot, dependencies: []u32) -> RunError!void {
+    if dependencies.len != MAX_RUNS { fail RunError.BadRun }
+    mut data = [PAGE_BYTES]u8 { repeat 0 }
+    for index in 0..snapshot.count {
+        let mask = dependencies[index]
+        if mask == 0 { continue }
+        for page in 0..PAGES {
+            if mask & ((1 as u32) << (page as u32)) != 0 {
+                try read_page(mut file, ref snapshot, index, page, mut data)
+            }
+        }
+    }
 }
 
 pub fn write_directory(file: mut host.FileAccess, snapshot: ref Snapshot) -> RunError!void {

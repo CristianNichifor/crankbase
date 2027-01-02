@@ -36,7 +36,7 @@ class ConcurrentAggregates(unittest.TestCase):
             trial = fixture(i * 100000)
             trial.update(mode=mode, diagnostics=probe.diagnostics(trial))
             trials.append(trial)
-        return dict(schema=2, trials=trials)
+        return dict(schema=3, trials=trials)
 
     def test_schedule_and_receipt(self):
         data = self.paired()
@@ -47,7 +47,7 @@ class ConcurrentAggregates(unittest.TestCase):
 
     def test_missing_reordered_or_reused_controls(self):
         for change in (lambda t: t.pop(), lambda t: t[0].update(mode="separate"),
-                       lambda t: t.__setitem__(2, t[1])):
+                       lambda t: t.__setitem__(4, t[3])):
             data = self.paired()
             change(data["trials"])
             with self.assertRaises(ValueError):

@@ -7,7 +7,7 @@ from pathlib import Path
 import signal
 import struct
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 import unittest
 
@@ -43,6 +43,9 @@ class PgLiveReader(unittest.TestCase):
         replay = Replay()
         replay.add(1, 10)
         replay.add(2, state=NULL)
+        self.initialize(replay)
+
+    def initialize(self, replay):
         # Construct the immutable file using the independent Python oracle.
         (self.store / "WINNERS").write_bytes(replay.snapshot())
         subprocess.run([initializer], cwd=self.root, check=True, timeout=30)
@@ -157,6 +160,93 @@ class PgLiveReader(unittest.TestCase):
         self.reject_startup(3)
         self.assertFalse(self.head.exists())
 
+    def seed(self, replay, changes):
+        # A fresh base lets the trace distinguish each full 128-row page.
+        self.head.unlink()
+        (self.store / "LIVE.BASE").unlink()
+        self.initialize(replay)
+        base, = WORD.unpack((self.store / "LIVE.BASE").read_bytes()[-8:])
+        start = len(replay.events) // ROW.size
+        for key in changes:
+            replay.add(key, 17)
+        body = struct.pack("<5Q", 0x31574C43, base, start + len(changes),
+                           len(replay.latest), len(changes))
+        body += replay.events[start * ROW.size:]
+        self.head.write_bytes(body + WORD.pack(fnv64(body)))
+
+    def test_prefix_rechecks_distinct_pages_and_tracks_new_dependencies(self):
+        replay = Replay()
+        for key in range(256):
+            replay.add(key, key)
+        self.seed(replay, range(64))
+
+        def trace(peer, stream, high, offsets):
+            start = stream.tell()
+            one(peer, "SELECT crank_lsn()", "crank_lsn", [str(high)], "SELECT 1")
+            data = os.pread(stream.fileno(), stream.tell() - start, start)
+            self.assertEqual([offset for offset, in struct.iter_unpack("=Q", data)], offsets)
+
+        with TemporaryFile() as incremental, TemporaryFile() as control, \
+                serve(compiler, reader.with_name("trace"), self.root, stderr=incremental) as (left, _), \
+                serve(compiler, full.with_name("trace"), self.root, stderr=control) as (right, _), \
+                serve(compiler, writer, self.root) as (primary, _):
+            for peer in (left, right, primary):
+                startup(peer)
+            # Same 64 updates, all on the same immutable page.
+            trace(left, incremental, 320, [0])
+            trace(right, control, 320, [0] * 64)
+            one(primary, "UPDATE data SET c2=8 WHERE c0=200 AND c1=1", None, None, "UPDATE 1")
+            second = 128 * ROW.size
+            for _ in range(2):
+                trace(left, incremental, 321, [0, second])
+                trace(right, control, 321, [0] * 64 + [second])
+            # This page was first touched during the refresh, after startup.
+            # Even a watermark (no query-stage lookup) must detect stale bytes.
+            with (self.store / "WINNERS").open("r+b", buffering=0) as winners:
+                winners.seek(second)
+                winners.write(b"BAD")
+            for peer in (left, right):
+                self.error(peer, "SELECT crank_lsn()", "58030")
+
+    def test_negative_lookup_and_last_page_are_both_rechecked(self):
+        replay = Replay()
+        for key in range(0, 8192, 2):
+            replay.add(key, key)
+        # Newer two-row run overlaps 8190 without containing it.
+        replay.add(1, 0)
+        replay.add(8191, 0)
+        self.seed(replay, [8190])
+        with serve(compiler, reader, self.root) as (peer, _):
+            startup(peer)
+            with (self.store / "WINNERS").open("r+b", buffering=0) as winners:
+                for offset in (4096 * ROW.size, 31 * 128 * ROW.size):
+                    one(peer, "SELECT crank_lsn()", "crank_lsn", ["4099"], "SELECT 1")
+                    byte = os.pread(winners.fileno(), 1, offset)
+                    os.pwrite(winners.fileno(), bytes([byte[0] ^ 1]), offset)
+                    self.error(peer, "SELECT crank_lsn()", "58030")
+                    os.pwrite(winners.fileno(), byte, offset)
+                one(peer, "SELECT c2 FROM data WHERE c0=8190", "c2", ["17"], "SELECT 1")
+
+    def test_bad_suffix_cannot_poison_prior_prefix(self):
+        with serve(compiler, writer, self.root) as (primary, _):
+            startup(primary)
+            one(primary, "INSERT INTO data (c0,c1,c2) VALUES (9,1,7)", None, None, "INSERT 0 1")
+        current = self.head.read_bytes()
+        with serve(compiler, reader, self.root) as (peer, _):
+            startup(peer)
+            # A plausible live count must still agree with prior inserts.
+            # A suffix with an impossible version must take full validation.
+            bad_count = current[:24] + WORD.pack(2) + current[32:-8]
+            suffix = current[:16] + struct.pack("<3Q", 4, 3, 2) + current[40:-8]
+            for body in (bad_count, suffix + ROW.pack(1, 4, 3, 12, 1)):
+                self.head.write_bytes(body + WORD.pack(fnv64(body)))
+                self.error(peer, "SELECT crank_lsn()", "58030")
+                self.head.write_bytes(current)
+                one(peer, "SELECT COUNT(*) FROM data", "count", ["3"], "SELECT 1")
+            body = suffix + ROW.pack(1, 4, 2, 12, 1)
+            self.head.write_bytes(body + WORD.pack(fnv64(body)))
+            one(peer, "SELECT SUM(c2) FROM data AT LEAST LSN 4", "sum", ["19"], "SELECT 1")
+
     def test_cutover_blocks_open_and_running_reader(self):
         with serve(compiler, reader, self.root) as (peer, _):
             startup(peer)
@@ -181,6 +271,7 @@ if __name__ == "__main__":
     compiler = args.compiler.resolve()
     out = args.build.resolve()
     reader = out / "pg_live_reader/program"
+    full = out / "pg_live_reader_full/program"
     writer = out / "pg_live_runs/program"
     initializer = out / "live_runs_init/program"
     native_main(argv=[__file__])

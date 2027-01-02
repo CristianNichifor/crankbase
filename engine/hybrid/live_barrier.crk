@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module live_barrier
+// Only the opted-in writer publishes this derived watermark. The WAL
+// and directory must already have passed their durability barriers.
+import "core:bytes"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import layout.{hash_from, SEED}
+import live_runs.{Delta, LiveError, pin}
+import winner_runs.{Snapshot, WIDTH, encode_row, words}
+
+const MAGIC: u64 = 0x31444c43
+const SIZE: usize = 56
+
+fn stamp(snapshot: ref Snapshot, delta: ref Delta, count: usize) -> LiveError![SIZE]u8 {
+    if count > delta.count { fail LiveError.BadStore }
+    mut digest = snapshot.digest
+    mut live = snapshot.live
+    mut data = [WIDTH]u8 { repeat 0 }
+    for i in 0..count {
+        let row = delta.rows[i]
+        try encode_row(row, mut data)
+        digest = hash_from(digest, data)
+        // The live SQL tail permits only inserts and conditional updates.
+        if row.version == 1 { live += 1 }
+    }
+    let high = snapshot.lsn + count as u64
+    if count == delta.count and (delta.live_keys != live or delta.high != high) { fail LiveError.BadStore }
+    let fields = [6]u64 { MAGIC, delta.base, high, live, count as u64, digest }
+    mut mark = [SIZE]u8 { repeat 0 }
+    try words(fields, mut mark)
+    let checksum = hash_from(SEED, mark[0..SIZE - 8])
+    bytes.write_le(u64, mut mark, SIZE - 8, checksum)
+    return mark
+}
+
+fn read_mark(folder: ref host.DirectoryAccess) -> LiveError![SIZE]u8 {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "LIVE.DURABLE")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    if try fs.size(ref file) != SIZE as u64 { fail LiveError.BadStore }
+    mut data = [SIZE]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut data)
+    return data
+}
+
+fn validate(mark: []u8, snapshot: ref Snapshot, delta: ref Delta) -> LiveError!usize {
+    let count = bytes.read_le(u64, mark, 32)
+    if count > delta.count as u64 { fail LiveError.BadStore }
+    let expected = try stamp(ref snapshot, ref delta, count as usize)
+    if mark != expected[0..SIZE] { fail LiveError.BadStore }
+    return count as usize
+}
+
+// Read the marker first. A racing WAL replacement can only extend this
+// prefix. Never expose a row from the newer, possibly unsynced suffix.
+// Return a read-only view. A writer must recover the full WAL instead.
+pub fn durable_pin(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot) -> LiveError!Delta {
+    let mark = try read_mark(ref folder)
+    mut current = try pin(ref folder, mut file, ref snapshot)
+    let count = try validate(mark, ref snapshot, ref current)
+    current.count = count
+    current.high = bytes.read_le(u64, mark, 16)
+    current.live_keys = bytes.read_le(u64, mark, 24)
+    return current
+}
+
+pub(package) fn publish_mark(folder: ref host.DirectoryAccess, snapshot: ref Snapshot, delta: ref Delta) -> LiveError!void {
+    let mark = try stamp(ref snapshot, ref delta, delta.count)
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "LIVE.DURABLE")
+    try dir.replace_file(ref folder, ref name, mark)
+    try dir.sync(ref folder)
+}
+
+// Under the writer lock, recovery has already synced the WAL's name.
+// An earlier crash could have left a valid shorter marker. Do not repair
+// a corrupt or divergent one. First use may adopt a pre-existing store.
+pub(package) fn recover_mark(folder: ref host.DirectoryAccess, snapshot: ref Snapshot, delta: ref Delta) -> LiveError!void {
+    let mark = read_mark(ref folder) catch |why| {
+        if why != LiveError.NotFound { fail why }
+        return try publish_mark(ref folder, ref snapshot, ref delta)
+    }
+    let count = try validate(mark, ref snapshot, ref delta)
+    if count < delta.count { try publish_mark(ref folder, ref snapshot, ref delta) }
+}
+
+// Check cached retries too. No ACK should outlive a missing watermark.
+pub(package) fn require_mark(folder: ref host.DirectoryAccess, snapshot: ref Snapshot, delta: ref Delta) -> LiveError!void {
+    let mark = try read_mark(ref folder)
+    if try validate(mark, ref snapshot, ref delta) != delta.count { fail LiveError.BadStore }
+}

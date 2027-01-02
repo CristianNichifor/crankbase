@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+module pg_live_runs
 // Trusted loopback simple-query fixture. All connections share one
 // serialized commit order over a pinned WINNERS file and its durable tail.
 import "core:dir"
@@ -10,6 +11,7 @@ import "core:server"
 import "col:pgwire"
 import "col:query_context"
 import "col:sql"
+import live_barrier.{publish_mark, recover_mark, require_mark}
 import live_runs.{Delta, Outcome, MAX_BIGINT, commit, recover, require_active}
 import pg_current.{Session, pg_error, pg_bind_error, pg_serve, starts}
 import pg_runs_sql.{read_runs}
@@ -22,6 +24,7 @@ type Live {
     delta: Delta
     binding: query_context.Binding
     grant: query_context.QueryContext
+    durable: bool
     fatal: bool
 }
 
@@ -46,12 +49,27 @@ impl Session for Live {
         if mutation.value > MAX_BIGINT or mutation.expected >= MAX_BIGINT {
             return try pg_error(mut out, "22003", "out of BIGINT range")
         }
+        let before = self.delta.high
+        if self.durable {
+            require_mark(ref folder, ref snapshot, ref self.delta) catch {
+                self.fatal = true
+                fail pgwire.WireError.Full
+            }
+        }
         let result = commit(ref folder, mut self.file, ref snapshot, mut self.delta, mutation) catch {
             self.fatal = true
             fail pgwire.WireError.Full
         }
         if result == Outcome.Conflict { return try pg_error(mut out, "40001", "row version conflict") }
         if result == Outcome.Full { return try pg_error(mut out, "53300", "write capacity is full") }
+        if self.durable and self.delta.high != before {
+            // commit has completed WAL file and directory sync. Advance
+            // the readable boundary before returning a successful ACK.
+            publish_mark(ref folder, ref snapshot, ref self.delta) catch {
+                self.fatal = true
+                fail pgwire.WireError.Full
+            }
+        }
         mut tag: []u8 = "UPDATE 1\x00"
         if mutation.expected == 0 { tag = "INSERT 0 1\x00" }
         let end = try pgwire.message(mut out, 0, 'C', tag)
@@ -64,7 +82,7 @@ fn release(session: Live) {
     fs.discard(move file)
 }
 
-fn main(system: host.Host) -> i32 {
+pub(package) fn serve_writer(system: host.Host, durable: bool) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -89,10 +107,20 @@ fn main(system: host.Host) -> i32 {
         fs.discard(move file)
         return 3
     }
-    mut session = Live { file: move file, snapshot, delta, binding, grant, fatal: false }
+    if durable {
+        recover_mark(ref folder, ref snapshot, ref delta) catch {
+            fs.discard(move file)
+            return 3
+        }
+    }
+    mut session = Live { file: move file, snapshot, delta, binding, grant, durable, fatal: false }
     defer release(move session)
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     pg_serve(Live, mut door, clock, ref folder, mut session) catch { return 3 }
     return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    return serve_writer(move system, false)
 }
