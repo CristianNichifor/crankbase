@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import generated.{RunError, read_rows}
+import masked.{generate}
+import pax.{COLUMNS, PAGE_ROWS, PAGE_CELLS, CHUNK_ROWS, ScanError}
+import parallel_scan.{scan_parallel}
+
+fn main(system: host.Host) -> i32 {
+    run(move system) catch { return 1 }
+    return 0
+}
+
+fn run(system: host.Host) -> RunError!void {
+    let count = try read_rows(ref system.stdin)
+    let executor = task.parallel(system)
+    mut heap = system_allocator()
+    mut page = try buffer.fill(mut heap, PAGE_CELLS, 0 as u64)
+    mut rows: usize = 0
+    mut selected: usize = 0
+    mut total: u64 = 0
+    mut weighted: u64 = 0
+    while rows < count {
+        mut live = count - rows
+        if live > PAGE_ROWS { live = PAGE_ROWS }
+        generate(mut page, rows, live)
+        let stats = try scan_parallel(executor, page, live)
+        selected += stats.selected
+        total = int.checked_add(total, stats.total) catch fail ScanError.Overflow
+        weighted = int.checked_add(weighted, stats.weighted) catch fail ScanError.Overflow
+        rows += live
+    }
+    print(rows)
+    print(COLUMNS)
+    print(1 + (rows - 1) / CHUNK_ROWS)
+    print(1 + (rows - 1) / PAGE_ROWS)
+    print(selected)
+    print(total)
+    print(weighted)
+}

@@ -1,5 +1,7 @@
 # CrankBase implementation roadmap
 
+[Storage and local-first platform roadmap](platform.md)
+
 [January qualification results and remaining gates](scorecard.md#january-qualification)
 [Product roadmap · next 24 work items, competitive evidence and v1 gates](product-roadmap.md)
 

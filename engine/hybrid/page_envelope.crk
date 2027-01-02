@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module page_envelope
+import "col:pax"
+import "core:binary"
+import crc32c.{checksum}
+
+// Experimental CBPE. Both layouts store dense, non-null u64 cells.
+// Offsets are relative to the start of one aligned page.
+pub const HEADER: usize = 64
+pub const ROW: u8 = 1
+pub const COLUMN: u8 = 2
+const MAGIC: u32 = 0x45504243
+const LE: binary.Endian = binary.Endian.Little
+
+pub error PageError {
+    include binary.Error,
+    BadShape,
+    BadLength,
+    Unsupported,
+    Corrupt,
+    WrongPage,
+}
+
+pub type Identity {
+    table_id: u64
+    revision: u64
+    schema_hash: u64
+    page_id: u64
+}
+
+pub type Shape {
+    kind: u8
+    rows: usize
+    columns: usize
+}
+
+pub fn page_size(shape: Shape) -> PageError!usize {
+    if shape.kind != ROW and shape.kind != COLUMN { fail PageError.Unsupported }
+    if shape.rows == 0 or shape.rows > pax.PAGE_ROWS or shape.columns == 0 or shape.columns > pax.COLUMNS {
+        fail PageError.BadShape
+    }
+    let bytes = shape.rows * shape.columns * 8
+    return HEADER + bytes + bytes % 16
+}
+
+fn valid(id: Identity) -> bool {
+    return id.table_id != 0 and id.revision != 0 and id.page_id != 0
+}
+
+fn offset(shape: Shape, row: usize, column: usize) -> usize {
+    if shape.kind == ROW { return HEADER + (row * shape.columns + column) * 8 }
+    return HEADER + (column * shape.rows + row) * 8
+}
+
+// Input and output cells always use logical row order.
+pub fn encode(id: Identity, shape: Shape, values: []u64, frame: mut []u8) -> PageError!void {
+    let size = try page_size(shape)
+    if !valid(id) { fail PageError.WrongPage }
+    let count = shape.rows * shape.columns
+    if frame.len != size or values.len != count { fail PageError.BadLength }
+    for row in 0..shape.rows {
+        for col in 0..shape.columns {
+            let at = offset(shape, row, col)
+            let end = try binary.write_u64(mut frame, at, values[row * shape.columns + col], LE)
+        }
+    }
+    for i in HEADER + count * 8..size { frame[i] = 0 }
+    let body_crc = checksum(frame[HEADER..])
+    let magic = try binary.write_u32(mut frame, 0, MAGIC, LE)
+    let version = try binary.write_u16(mut frame, 4, 1, LE)
+    frame[6] = shape.kind
+    frame[7] = 0
+    let prefix = try binary.write_u32(mut frame, 8, HEADER as u32, LE)
+    let payload = try binary.write_u32(mut frame, 12, (count * 8) as u32, LE)
+    let table = try binary.write_u64(mut frame, 16, id.table_id, LE)
+    let revision = try binary.write_u64(mut frame, 24, id.revision, LE)
+    let schema = try binary.write_u64(mut frame, 32, id.schema_hash, LE)
+    let page = try binary.write_u64(mut frame, 40, id.page_id, LE)
+    let rows = try binary.write_u32(mut frame, 48, shape.rows as u32, LE)
+    let columns = try binary.write_u32(mut frame, 52, shape.columns as u32, LE)
+    let payload_crc = try binary.write_u32(mut frame, 56, body_crc, LE)
+    let header_crc = checksum(frame[0..60])
+    let last = try binary.write_u32(mut frame, 60, header_crc, LE)
+}
+
+// Probe a fixed-size header before reserving any storage for the body.
+pub fn inspect(id: Identity, header: []u8) -> PageError!Shape {
+    if header.len != HEADER { fail PageError.BadLength }
+    let crc = try binary.read_u32(header, 60, LE)
+    if checksum(header[0..60]) != crc { fail PageError.Corrupt }
+    let magic = try binary.read_u32(header, 0, LE)
+    let version = try binary.read_u16(header, 4, LE)
+    let prefix = try binary.read_u32(header, 8, LE)
+    if magic != MAGIC or version != 1 or header[7] != 0 or prefix != HEADER as u32 { fail PageError.Unsupported }
+    let table = try binary.read_u64(header, 16, LE)
+    let revision = try binary.read_u64(header, 24, LE)
+    let schema = try binary.read_u64(header, 32, LE)
+    let page = try binary.read_u64(header, 40, LE)
+    if !valid(id) or table != id.table_id or revision != id.revision or schema != id.schema_hash or page != id.page_id {
+        fail PageError.WrongPage
+    }
+    let rows = try binary.read_u32(header, 48, LE)
+    let columns = try binary.read_u32(header, 52, LE)
+    let shape = Shape { kind: header[6], rows: rows as usize, columns: columns as usize }
+    let size = try page_size(shape)
+    let payload = try binary.read_u32(header, 12, LE)
+    if payload != rows * columns * 8 { fail PageError.BadLength }
+    return shape
+}
+
+pub fn validate(id: Identity, frame: []u8) -> PageError!Shape {
+    if frame.len < HEADER { fail PageError.BadLength }
+    let shape = try inspect(id, frame[0..HEADER])
+    let size = try page_size(shape)
+    if frame.len != size { fail PageError.BadLength }
+    let crc = try binary.read_u32(frame, 56, LE)
+    if checksum(frame[HEADER..]) != crc { fail PageError.Corrupt }
+    for byte in frame[HEADER + shape.rows * shape.columns * 8..] {
+        if byte != 0 { fail PageError.Corrupt }
+    }
+    return shape
+}
+
+pub fn decode(id: Identity, frame: []u8, values: mut []u64) -> PageError!Shape {
+    let shape = try validate(id, frame)
+    if values.len != shape.rows * shape.columns { fail PageError.BadLength }
+    for row in 0..shape.rows {
+        for col in 0..shape.columns {
+            let at = offset(shape, row, col)
+            values[row * shape.columns + col] = try binary.read_u64(frame, at, LE)
+        }
+    }
+    return shape
+}
+
+fn sample_id() -> Identity {
+    return Identity { table_id: 11, revision: 3, schema_hash: 0x123456789abcdef0, page_id: 7 }
+}
+
+// Check values computed separately with packed LE fields and bitwise CRC32C.
+test "CBPE golden checksums and physical order across layouts" {
+    let values = [6]u64 { 1, 2, 3, 4, 5, 6 }
+    let transposed = [6]u64 { 1, 4, 2, 5, 3, 6 }
+    mut frame = [112]u8 { repeat 255 }
+    for kind in [2]u8 { ROW, COLUMN } {
+        let shape = Shape { kind, rows: 2, columns: 3 }
+        try encode(sample_id(), shape, values, mut frame)
+        assert(frame[0..4] == "CBPE")
+        let body = try binary.read_u32(frame, 56, LE)
+        let header = try binary.read_u32(frame, 60, LE)
+        if kind == ROW {
+            assert_equal(body, 0xa9a834ab)
+            assert_equal(header, 0x2731dfcd)
+        } else {
+            assert_equal(body, 0xcee97410)
+            assert_equal(header, 0x5e5cab43)
+        }
+        for i in 0..values.len {
+            let word = try binary.read_u64(frame, HEADER + i * 8, LE)
+            if kind == ROW {
+                assert_equal(word, values[i])
+            } else {
+                assert_equal(word, transposed[i])
+            }
+        }
+        mut output = [6]u64 { repeat 0 }
+        let result = try decode(sample_id(), frame, mut output)
+        assert_equal(result.kind, kind)
+        assert_equal(result.rows, 2)
+        assert_equal(result.columns, 3)
+        for i in 0..values.len { assert_equal(output[i], values[i]) }
+    }
+}
+
+fn rejected(frame: []u8) -> bool {
+    let shape = validate(sample_id(), frame) catch { return true }
+    return false
+}
+
+fn one(frame: mut []u8) -> PageError!void {
+    let shape = Shape { kind: COLUMN, rows: 1, columns: 1 }
+    let cell = [1]u64 { 0xffffffffffffffff }
+    try encode(sample_id(), shape, cell, mut frame)
+}
+
+test "all truncations, trailing bytes and damage at each byte fail closed" {
+    mut frame = [81]u8 { repeat 255 }
+    try one(mut frame[0..80])
+    for i in 72..80 { assert_equal(frame[i], 0) }
+    assert(!rejected(frame[0..80]))
+    assert(rejected(frame))
+    for i in 0..80 {
+        assert(rejected(frame[0..i]))
+        frame[i] = frame[i] ^ 1
+        assert(rejected(frame[0..80]))
+        frame[i] = frame[i] ^ 1
+    }
+}
+
+fn reseal(frame: mut []u8) -> PageError!void {
+    let body = checksum(frame[HEADER..])
+    let first = try binary.write_u32(mut frame, 56, body, LE)
+    let header = checksum(frame[0..60])
+    let last = try binary.write_u32(mut frame, 60, header, LE)
+}
+
+test "valid checksums cannot override fields, identity, geometry or canonical padding" {
+    mut frame = [80]u8 { repeat 0 }
+    let fields = [12]usize { 0, 4, 6, 7, 8, 12, 16, 24, 32, 40, 48, 52 }
+    for i in fields {
+        try one(mut frame)
+        frame[i] = frame[i] ^ 1
+        try reseal(mut frame)
+        assert(rejected(frame))
+    }
+    try one(mut frame)
+    let wide = try binary.write_u32(mut frame, 52, 0xffffffff, LE)
+    try reseal(mut frame)
+    assert(rejected(frame))
+    try one(mut frame)
+    frame[79] = 1
+    try reseal(mut frame)
+    mut output = [1]u64 { 42 }
+    let decoded = decode(sample_id(), frame, mut output) catch |why| {
+        assert_equal(why, PageError.Corrupt)
+        assert_equal(output[0], 42)
+        return
+    }
+    assert(false)
+}
+
+fn invalid_shape(shape: Shape) -> bool {
+    let size = page_size(shape) catch { return true }
+    return false
+}
+
+test "shape admission bounds before multiplication and rounds to 16" {
+    assert_equal(try page_size(Shape { kind: ROW, rows: 256, columns: 1500 }), 3072064)
+    assert(invalid_shape(Shape { kind: COLUMN, rows: 257, columns: 1 }))
+    assert(invalid_shape(Shape { kind: ROW, rows: 1, columns: 1501 }))
+    assert(invalid_shape(Shape { kind: COLUMN, rows: int.max_value(usize), columns: int.max_value(usize) }))
+    for rows in 1..257 {
+        let size = try page_size(Shape { kind: ROW, rows, columns: 7 })
+        assert_equal(size % 16, 0)
+        let padding = size - HEADER - rows * 56
+        assert(padding == 0 or padding == 8)
+    }
+}
+
+test "long body takes sliced CRC path and protects the last cell" {
+    let shape = Shape { kind: COLUMN, rows: 11, columns: 3 }
+    mut values = [33]u64 { repeat 0 }
+    for i in 0..values.len { values[i] = i as u64 }
+    mut frame = [336]u8 { repeat 255 }
+    try encode(sample_id(), shape, values, mut frame)
+    let header = try inspect(sample_id(), frame[0..HEADER])
+    assert_equal(try page_size(header), frame.len)
+    mut output = [33]u64 { repeat 0 }
+    let decoded = try decode(sample_id(), frame, mut output)
+    for i in 0..values.len { assert_equal(output[i], values[i]) }
+    frame[327] = frame[327] ^ 128
+    assert(rejected(frame))
+}

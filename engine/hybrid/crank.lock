@@ -5,7 +5,7 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:df350cb53bfaa59ffb0d9e3deb77f4c0107967fdf9d3ab8becbca12422a58734"
+tree = "sha256:7b5bb36d0b0ec6457068acb0b17473dee5676767174cd51f769518cbcf35a4c7"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["business_data.crk", "sha256:acee47bd6a0a262dc53defa5b4a0d5922943f4ce1d79d590b1b1778dedafe411"],
@@ -44,7 +44,9 @@ files = [
   ["numeric.crk", "sha256:c35330ebe67e733b8c1ad850582e435450178fa11ab852327e9f7c8d9b96a562"],
   ["pack.crk", "sha256:bef387116603399a7046dc3836bf821335139fe79985b5da95942491b8502312"],
   ["packed_words.crk", "sha256:f6e846fcec94fa881cfa3567575652e7799a9c620d5cbd6c1210e823bd9fe400"],
-  ["pax.crk", "sha256:598f3e6c4e4e8a91b8bdbdbf17092397196aa9142ca65506ccee8cbab384bb9f"],
+  ["parallel_scan.crk", "sha256:bfa267f22f9d7a5fdba8115a9e8cefe90a219c46945d8911df090d8dff334af4"],
+  ["parallel_tool.crk", "sha256:70d4601cb99a49b1eefe220355a81e6ac1fc6b764cbf2c53c705247f3f322233"],
+  ["pax.crk", "sha256:6b09d545ca906c67cd74eca170c8f7789b243b71287d6f1276b3290608c20c22"],
   ["pg_extended.crk", "sha256:0c166b7f5da0c77bc6f08055746a889a17a800aa84d06ec118c59c1f650debb6"],
   ["pg_latency.crk", "sha256:7cc78655f79c1c330eeed88c306299c181d5162036b9a8780eb5d0b196e9ec36"],
   ["pg_server.crk", "sha256:1221bd63612eb663bdf1d81af81ffcee7b56203551020444b188953a08490915"],
