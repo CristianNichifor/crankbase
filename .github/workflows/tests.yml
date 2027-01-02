@@ -480,6 +480,7 @@ jobs:
           clang -std=gnu11 -O1 "$out/pg_durable_runs/module.c" benchmarks/durable_gate.c \
             -Wl,--wrap=renameat -Wl,--wrap=fsync -lm -o "$out/pg_durable_runs/gate"
           python3 benchmarks/test_pg_durable.py ../crank-lang "$out"
+          python3 benchmarks/test_pg_run_groups.py ../crank-lang "$out"
           python3 benchmarks/live_runs_overlap.py ../crank-lang "$out" "$RUNNER_TEMP/live-runs-overlap.json"
           python3 benchmarks/test_realistic_skew.py "$out/key_index/program"
       - name: Hybrid · verify live reads, pin churn and crash recovery through generation 131
