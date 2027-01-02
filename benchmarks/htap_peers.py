@@ -72,12 +72,16 @@ class ClickHouse(Session):
 
     def update(self, key, version, group):
         # ALTER has no affected-row count. Check both sides in the single-writer workload.
-        if self.query(f"SELECT c1 FROM data WHERE c0={key}") != [(version,)]:
-            raise ValueError("unexpected version before mutation")
+        observed = self.query(f"SELECT c1 FROM data WHERE c0={key}")
+        expected = [(version,)]
+        if observed != expected:
+            raise ValueError(f"ClickHouse before mutation key={key} expected={expected} observed={observed}")
         self.query(f"ALTER TABLE data UPDATE c1=c1+1,c2={group} "
                    f"WHERE c0={key} AND c1={version} SETTINGS mutations_sync=1")
-        if self.query(f"SELECT c1,c2 FROM data WHERE c0={key}") != [(version + 1, group)]:
-            raise ValueError("unexpected row after mutation")
+        observed = self.query(f"SELECT c1,c2 FROM data WHERE c0={key}")
+        expected = [(version + 1, group)]
+        if observed != expected:
+            raise ValueError(f"ClickHouse after mutation key={key} expected={expected} observed={observed}")
 
 
 @contextmanager
