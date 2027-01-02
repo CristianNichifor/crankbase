@@ -2,12 +2,15 @@
 """Offline backup and named-LSN restore against an independent anchored image."""
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import signal
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -22,7 +25,7 @@ HISTORY = ((17, 1, 7), (29, 1, 9), (61, 1, 7), (17, 2, 9), (17, 3, 5), (101, 1, 
 IDENTITY = 0x1234567890ABCDEF
 
 
-def image(history=HISTORY, identity=IDENTITY):
+def image(history=HISTORY, identity=IDENTITY, *, ends=None):
     wal = bytearray(struct.pack("<8sQQ", b"CBIW0001", identity, 1))
     digest = xxh64(wal)
     for lsn, mutation in enumerate(history, 1):
@@ -31,6 +34,9 @@ def image(history=HISTORY, identity=IDENTITY):
         digest = xxh64(struct.pack("<Q", digest) + record)
         wal.extend(record)
     head = struct.pack("<8s5Q", b"CBIH0001", identity, 1, len(history), len(wal), digest)
+    if ends is not None:
+        mask = sum(1 << (high - 1) for high in ends)
+        head = b"CBIG0002" + head[8:] + mask.to_bytes((len(history) + 7) // 8, "little")
     return {WAL: bytes(wal), HEAD: head + struct.pack("<Q", xxh64(head))}
 
 
@@ -103,18 +109,79 @@ class IndexedBackup(unittest.TestCase):
             startup(peer)
             one(peer, "BATCH (17,0,7),(29,0,9)", "", None, "BATCH 2")
             one(peer, "SELECT crank_lsn()", "crank_lsn", ["2"], "SELECT 1")
-        self.assertEqual((store / HEAD).read_bytes()[:8], b"CBIG0001")
-        self.invoke(live, backup, success=False)
-        self.assertFalse((live / STAGE).exists())
-        # Exercise restore independently using a byte-for-byte grouped copy.
-        # LSN 1 would expose half the batch. Even its endpoint is unsupported.
-        drill = self.root / "drill"
-        shutil.copytree(store, drill / "backup")
-        for high in (1, 2):
+            # Retried key 17 consumes no LSN. The second commit ends at 4.
+            one(peer, "BATCH (17,0,7),(61,0,7),(29,1,6)", "", None, "BATCH 3")
+            one(peer, "SELECT crank_lsn()", "crank_lsn", ["4"], "SELECT 1")
+        identity, = struct.unpack_from("<Q", (store / WAL).read_bytes(), 8)
+        history = (*HISTORY[:3], (29, 2, 6))
+        complete = image(history, identity, ends=[2, 4])
+        self.assertEqual(contents(store), complete)
+        self.invoke(live, backup)
+        self.assertEqual(contents(live / "backup"), complete)
+        for high in range(5):
             with self.subTest(high=high):
+                drill = self.root / str(high)
+                shutil.copytree(live / "backup", drill / "backup")
                 (drill / TARGET).write_text(f"{high}\n")
-                self.invoke(drill, restore, success=False)
+                self.invoke(drill, restore, success=high % 2 == 0)
                 self.assertFalse((drill / STAGE).exists())
+                if high % 2:
+                    continue
+                expected = image(history[:high], identity, ends=range(2, high + 1, 2))
+                self.assertEqual(contents(drill / "store"), expected)
+                with serve(compiler, grouped_server, drill) as (peer, _):
+                    startup(peer)
+                    one(peer, "SELECT crank_lsn()", "crank_lsn", [str(high)], "SELECT 1")
+                    if high == 2:
+                        one(peer, "BATCH (17,0,7),(29,0,9)", "", None, "BATCH 2")
+                        one(peer, "SELECT crank_lsn()", "crank_lsn", ["2"], "SELECT 1")
+                        one(peer, "SELECT c2 FROM data WHERE c0=29", "c2", ["9"], "SELECT 1")
+                        one(peer, "SELECT c2 FROM data WHERE c0=61", "c2", [], "SELECT 0")
+                self.assertEqual(contents(drill / "store"), expected)
+
+    def test_reject_ambiguous_malformed_or_corrupt_group_bitmap(self):
+        valid = image(ends=[3, 4, 6])
+        def seal(body):
+            return body + struct.pack("<Q", xxh64(body))
+        header = valid[HEAD][:48]
+        cases = [
+            seal(b"CBIG0001" + header[8:]),
+            seal(header),                       # missing bitmap
+            seal(header + b"\x20"),            # repeated key in one batch
+            seal(header + b"\x08"),            # missing final commit
+            seal(header + b"\xa8"),            # set beyond LSN 6
+            seal(header + b"\x28\x00"),        # superfluous byte
+            header + b"\x28" + valid[HEAD][-8:],  # changed bit, old digest
+        ]
+        for operation in (backup, restore):
+            for i, head in enumerate(cases):
+                with self.subTest(operation=operation, case=i):
+                    files = {**valid, HEAD: head}
+                    root, _ = self.fixture(f"{operation.parent.name}-{i}", operation, files)
+                    self.invoke(root, operation, success=False)
+                    self.assertFalse((root / STAGE).exists())
+            too_many = image([(i, 1, 8) for i in range(33)], ends=[33])
+            root, _ = self.fixture(operation.parent.name, operation, too_many, b"33")
+            self.invoke(root, operation, success=False)
+
+    def test_group_crash_before_and_after_publication(self):
+        full = image(ends=[3, 4, 6])
+        restored = image(HISTORY[:4], ends=[3, 4])
+        for operation in (backup, restore):
+            for fault in ("HE", "PB", "PA", "DE"):
+                with self.subTest(operation=operation, fault=fault):
+                    root, destination = self.fixture(f"{operation.parent.name}-{fault}", operation, full)
+                    self.invoke(root, operation, fault=fault)
+                    if fault in ("PA", "DE"):
+                        self.assertEqual(contents(destination), full if operation == backup else restored)
+                        if operation == restore:
+                            with serve(compiler, grouped_server, root) as (peer, _):
+                                startup(peer)
+                                one(peer, MOVE, None, None, "UPDATE 1")
+                                one(peer, "SELECT crank_lsn()", "crank_lsn", ["4"], "SELECT 1")
+                            self.assertEqual(contents(destination), restored)
+                    else:
+                        self.assertFalse(destination.exists())
 
     def test_sql_backup_restore_and_retry_in_new_directory(self):
         live = self.root / "live"
@@ -179,6 +246,95 @@ class IndexedBackup(unittest.TestCase):
         if operation == restore and target is not None:
             (root / TARGET).write_bytes(target)
         return root, destination
+
+    def test_object_cli_plain_and_grouped_restore(self):
+        directory = self.root / "objects"
+        directory.mkdir()
+        tool = [sys.executable, transfer.__file__, "--objects", directory, "--restore-tool", restore]
+        for kind, ends in (("plain", None), ("batch", [3, 4, 6])):
+            root, snapshot = self.fixture(kind, backup, image(ends=ends))
+            self.invoke(root, backup)
+            digest = subprocess.check_output([*tool, "publish", snapshot], text=True, timeout=10).strip()
+            raw = (directory / f"manifest-{digest}").read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+            for name, data in contents(snapshot).items():
+                expected = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                self.assertEqual(json.loads(raw)["files"][name], expected)
+            destination = root / "drill"
+            subprocess.run([*tool, "restore", digest, "4", destination], capture_output=True,
+                           check=True, timeout=10)
+            expected = image(HISTORY[:4], ends=[3, 4] if ends else None)
+            self.assertEqual(contents(destination / "store"), expected)
+            with serve(compiler, grouped_server if ends else server, destination) as (peer, _):
+                startup(peer)
+                one(peer, "SELECT crank_lsn()", "crank_lsn", ["4"], "SELECT 1")
+            with self.assertRaises(FileExistsError):
+                transfer.restore(transfer.LocalObjects(directory), digest, 0, destination, restore)
+            self.assertEqual(contents(destination / "store"), expected)
+            if ends:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    transfer.restore(transfer.LocalObjects(directory), digest, 2, root / "split", restore)
+                self.assertFalse((root / "split").exists())
+        # Both histories share one WAL. The two HEADs and manifests differ.
+        self.assertEqual(len(list(directory.glob("blob-*"))), 3)
+        self.assertEqual(len(list(directory.glob("manifest-*"))), 2)
+
+    def test_object_interruption_reuse_and_conflict(self):
+        class Interrupted(transfer.LocalObjects):
+            def put_if_absent(self, key, data):
+                if key.startswith("manifest-"):
+                    raise OSError("interrupted publication")
+                super().put_if_absent(key, data)
+
+        directory = self.root / "objects"
+        directory.mkdir()
+        objects = transfer.LocalObjects(directory)
+        root, snapshot = self.fixture("source", backup)
+        self.invoke(root, backup)
+        with self.assertRaisesRegex(OSError, "interrupted"):
+            transfer.publish(Interrupted(directory), snapshot, restore)
+        self.assertEqual(len(list(directory.glob("blob-*"))), 2)
+        self.assertEqual(list(directory.glob("manifest-*")), [])
+        blob = next(directory.glob("blob-*"))
+        original = blob.read_bytes()
+        damaged = original[:-1] + bytes([original[-1] ^ 1])
+        blob.write_bytes(damaged)
+        with self.assertRaises(ValueError):
+            transfer.publish(objects, snapshot, restore)
+        self.assertEqual(blob.read_bytes(), damaged)
+        self.assertEqual(list(directory.glob("manifest-*")), [])
+        blob.write_bytes(original)
+        digest = transfer.publish(objects, snapshot, restore)
+        inodes = {p.name: p.stat().st_ino for p in directory.iterdir()}
+        self.assertEqual(transfer.publish(objects, snapshot, restore), digest)
+        self.assertEqual(inodes, {p.name: p.stat().st_ino for p in directory.iterdir()})
+        self.assertEqual(contents(snapshot), image())
+
+    def test_object_corruption_and_incomplete_download_never_publish(self):
+        directory = self.root / "objects"
+        directory.mkdir()
+        objects = transfer.LocalObjects(directory)
+        root, snapshot = self.fixture("source", backup)
+        self.invoke(root, backup)
+        digest = transfer.publish(objects, snapshot, restore)
+        destination = root / "download"
+        for path in list(directory.iterdir()):
+            original = path.read_bytes()
+            for bad in (original[:-1], original + b"x", bytes([original[0] ^ 1]) + original[1:]):
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    transfer.restore(objects, digest, 4, destination, restore)
+                self.assertFalse(destination.exists())
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                transfer.restore(objects, digest, 4, destination, restore)
+            self.assertFalse(destination.exists())
+            path.write_bytes(original)
+        path = snapshot / WAL
+        path.write_bytes(path.read_bytes()[:-40])
+        with self.assertRaises(subprocess.CalledProcessError):
+            transfer.publish(objects, snapshot, restore)
+        self.assertEqual(len(list(directory.iterdir())), 3)
 
     def test_invalid_restore_targets(self):
         for i, target in enumerate((None, b"", b"7", b"04", b"-1", b"+4", b"4 ", b"4\n\n",
@@ -251,6 +407,11 @@ class IndexedBackup(unittest.TestCase):
     def test_full_wal_and_live_key_limits(self):
         # Sixteen versions per key at both independent capacity boundaries.
         history = [(i % 4096, i // 4096 + 1, i % 7) for i in range(65536)]
+        grouped_full = image(history, ends=range(32, 65537, 32))
+        for operation in (backup, restore):
+            root, destination = self.fixture(operation.parent.name + "-grouped", operation, grouped_full, b"65536")
+            self.invoke(root, operation)
+            self.assertEqual(contents(destination), grouped_full)
         full = image(history)
         root, destination = self.fixture("full", backup, full)
         self.invoke(root, backup)
@@ -271,6 +432,9 @@ class IndexedBackup(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import anchored_objects as transfer
+    sys.path.pop(0)
     from resident import serve
     from test_pg_current import decode_error, one, query, rows, startup
     from test_pg_indexed import grouped, insert

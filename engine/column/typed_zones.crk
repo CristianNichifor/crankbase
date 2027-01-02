@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module typed_zones
+import "core:binary"
+import catalog.{Catalog, ColumnType}
+import typed_block.{decode_version}
+import typed_codec.{PageError, Range}
+
+pub const ZONE: usize = 24
+
+fn word(bytes: []u8, at: usize) -> PageError!u64 {
+    return try binary.read_u64(bytes, at, binary.Endian.Little)
+}
+
+// The exact schema fingerprint in PAGES determines numeric column order.
+pub fn zone_bytes(schema: ref Catalog) -> usize {
+    mut size: usize = 0
+    for i in 0..schema.column_count {
+        if schema.columns[i].kind == ColumnType.U64 { size += ZONE }
+    }
+    return size
+}
+
+// Called after encoding or fully validating a CBTP0003 page. Expand only
+// one numeric block at a time. NULL placeholders must never lower a minimum.
+pub fn summarize(schema: ref Catalog, page: []u8, dest: mut []u8) -> PageError!void {
+    mut block = [2112]u8 { repeat 0 }
+    mut at: usize = 48
+    mut out: usize = 0
+    let rows = try word(page, 40)
+    if rows == 0 or rows > 256 { fail PageError.BadRows }
+    let count = rows as usize
+    let values = 32 + (count + 7) / 8
+    for i in 0..schema.column_count {
+        let length = try word(page, at)
+        at += 8
+        if length > (page.len - at) as u64 { fail PageError.BadExtent }
+        let start = at
+        at += length as usize
+        if schema.columns[i].kind != ColumnType.U64 { continue }
+        let used = decode_version(ref schema, page[start..at], mut block, true) catch fail PageError.BadBlock
+        if used != values + count * 8 { fail PageError.BadExtent }
+        mut lowest: u64 = 0
+        mut highest: u64 = 0
+        mut missing: u64 = 0
+        for row in 0..count {
+            if block[32 + row / 8] & ((1 as u8) << ((row % 8) as u8)) != 0 {
+                missing += 1
+                continue
+            }
+            let value = try word(block, values + row * 8)
+            if row as u64 == missing or value < lowest { lowest = value }
+            if value > highest { highest = value }
+        }
+        for item in [3]u64 { lowest, highest, missing } {
+            out = try binary.write_u64(mut dest, out, item, binary.Endian.Little)
+        }
+    }
+    if out != dest.len { fail PageError.BadExtent }
+}
+
+// Validate every tuple even when the predicate is empty or outside its zone.
+pub fn disjoint(schema: ref Catalog, zones: []u8, rows: u64, predicate: Range, measure: u64) -> PageError!bool {
+    mut found = predicate.id == 0
+    mut valid_measure = measure == 0
+    mut skip = false
+    mut at: usize = 0
+    for i in 0..schema.column_count {
+        if schema.columns[i].kind != ColumnType.U64 { continue }
+        let lowest = try word(zones, at)
+        let highest = try word(zones, at + 8)
+        let missing = try word(zones, at + 16)
+        at += ZONE
+        if missing > rows or (!schema.columns[i].nullable and missing != 0) { fail PageError.BadBlock }
+        if lowest > highest or (missing == rows and highest != 0) { fail PageError.BadBlock }
+        if rows - missing == 1 and lowest != highest { fail PageError.BadBlock }
+        if schema.columns[i].id == measure { valid_measure = true }
+        if schema.columns[i].id == predicate.id {
+            found = true
+            skip = missing == rows or predicate.lower > predicate.upper or predicate.lower > highest or predicate.upper < lowest
+        }
+    }
+    if !found or !valid_measure or at != zones.len { fail PageError.BadColumn }
+    return skip
+}

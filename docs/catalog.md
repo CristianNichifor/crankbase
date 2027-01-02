@@ -5,8 +5,8 @@ schema in a dedicated fixture directory. Each invocation opens a fresh
 process and consumes one request on stdin. The schema survives restarts.
 The values command validates and discards blocks. The separate typed page
 tool stores one immutable page tied to this exact schema. The normal PAX, Hybrid and SQL
-paths still use the fixed unsigned schema. Multi-page tables, online DDL, migration and SQL over typed
-columns remain open.
+paths still use the fixed unsigned schema. The separate multi-page store supports filtered totals. Online DDL,
+migration and SQL over typed columns remain open.
 
 ## Revision and failure semantics
 
@@ -166,7 +166,7 @@ expects the referenced files to remain immutable.
 The [tests](../benchmarks/test_typed_store.py) check replay of identical
 appends, conflicting retries, missing indexes, projections and crashes at
 manifest replacement. The 1,024-page bound includes partial pages.
-Every operation validates the published prefix. Appending takes time
+The original commands validate the published prefix. Appending takes time
 proportional to the stored data and projections require a second pass.
 This fixture does not yet serve SQL.
 
@@ -179,3 +179,43 @@ rows, non-null measures, sum low and sum high. Zero non-null measures
 means the SQL-style sum is NULL. The [checks](../benchmarks/test_typed_aggregate.py)
 cover nulls and carry across pages. This command is a local storage
 interface. It does not expose a SQL server.
+
+## Optional numeric zone maps
+
+Use `zwrite` with the same request as `append` to create a CBTS0002
+manifest. Both commands preserve zone maps on later appends and retries.
+A store started with `append` keeps its CBTS0001 manifest and rejects
+`zwrite`. Page files stay byte-identical CBTP0003. The manifest publishes
+the page and its statistics in the same rename.
+
+Each CBTS0002 entry extends the 24 bytes of page length, row count and
+page checksum with three little-endian u64 words per unsigned column in
+catalog order. These hold the minimum and maximum across non-null values
+and the NULL count. An all-null column has both bounds set to zero.
+The entry ends with a u64 FNV-1a checksum over its preceding bytes,
+seeded with the standard offset basis XOR the zero-based page index.
+The outer manifest checksum covers all entries and their checksums.
+The largest manifest buffer holds 1,605,688 bytes at 64 numeric columns
+and 1,024 pages. Recomputing statistics uses one 2,112-byte numeric
+block at a time. The native fixture retains its 16 MiB heap limit.
+
+Send `agg` with the same four words as `sum`. The first four reply words
+match `sum`. The next four report pages read, pages skipped, encoded page
+bytes read and encoded page bytes skipped. These exclude CATALOG and
+PAGES and describe file lengths, independent of OS caching. CBTS0001
+falls back to reading every page.
+
+The reader checks the manifest, entry seals, row totals, numeric types
+and zone shapes. It can skip opening a page when the predicate range
+is reversed, disjoint or the predicate column is all NULL. It fully
+validates each candidate page and recomputes its zones before returning
+any output. Gaps within a min/max range can still yield no matches.
+
+Use `sum` or `info` to check the whole snapshot. A skipped file may be
+missing or corrupt without an `agg` error. Pruning assumes a trusted
+writer and immutable files. The checksums detect accidental damage.
+Someone who can rewrite and reseal a plausible zone can cause false
+exclusions. The [aggregate tests](../benchmarks/test_typed_aggregate.py)
+check the manifest bytes, parity with Python integers, skipped files
+and malformed statistics. The [publication tests](../benchmarks/test_typed_store.py)
+kill the writer on either side of the manifest rename.

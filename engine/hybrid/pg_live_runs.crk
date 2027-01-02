@@ -12,7 +12,7 @@ import "col:query_context"
 import "col:sql"
 import live_runs.{Delta, Outcome, MAX_BIGINT, commit, recover}
 import pg_current.{Session, pg_error, pg_bind_error, pg_serve, starts}
-import pg_runs_sql.{read_point}
+import pg_runs_sql.{read_runs}
 import transport.{WIDTH}
 import winner_runs.{Snapshot, open_file, open_snapshot}
 
@@ -34,10 +34,9 @@ impl Session for Live {
         for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
         let snapshot = self.snapshot
         if !starts(text, "insert") and !starts(text, "update") {
-            let tail = self.delta.tail
             let grant = self.grant
             let binding = self.binding
-            return try read_point(mut self.file, ref snapshot, ref tail, ref grant, binding, text, mut out)
+            return try read_runs(mut self.file, ref snapshot, self.delta.high, self.delta.rows[0..self.delta.count], ref grant, binding, text, mut out)
         }
         let mutation = sql.bind_mutation(text) catch |why| { return try pg_bind_error(mut out, why) }
         let columns = [3]usize { 0, 1, 2 }
@@ -47,14 +46,12 @@ impl Session for Live {
         if mutation.value > MAX_BIGINT or mutation.expected >= MAX_BIGINT {
             return try pg_error(mut out, "22003", "out of BIGINT range")
         }
-        mut delta = self.delta
-        let result = commit(ref folder, mut self.file, ref snapshot, mut delta, mutation) catch {
+        let result = commit(ref folder, mut self.file, ref snapshot, mut self.delta, mutation) catch {
             self.fatal = true
             fail pgwire.WireError.Full
         }
         if result == Outcome.Conflict { return try pg_error(mut out, "40001", "row version conflict") }
         if result == Outcome.Full { return try pg_error(mut out, "53300", "write capacity is full") }
-        self.delta = delta
         mut tag: []u8 = "UPDATE 1\x00"
         if mutation.expected == 0 { tag = "INSERT 0 1\x00" }
         let end = try pgwire.message(mut out, 0, 'C', tag)

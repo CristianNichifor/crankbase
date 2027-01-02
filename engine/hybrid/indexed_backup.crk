@@ -6,8 +6,8 @@ import "core:file_lock"
 import "core:fs"
 import "core:host"
 import "core:path"
-import indexed_anchor.{Boundary, Prefix, HEADER, RECORD, chain, load_prefix, publish_head}
-import indexed_store.{StoreError, open_store, replay_prefix}
+import indexed_anchor.{Boundary, Prefix, HEADER, RECORD, chain, truncate_boundary, load_grouped, publish_head}
+import indexed_store.{StoreError, replay_prefix}
 import xxh64.{digest64}
 
 // Canonical decimal, optional final LF, bounded by the five-digit WAL limit.
@@ -50,7 +50,7 @@ fn select_prefix(prefix: ref Prefix, high: u64) -> StoreError!Boundary {
         let at = HEADER + i * RECORD
         digest = chain(digest, prefix.data[at..at + RECORD])
     }
-    return Boundary { id: prefix.bound.id, high, digest, grouped: false }
+    return try truncate_boundary(ref prefix.bound, high, digest)
 }
 
 fn stage(folder: ref host.DirectoryAccess, prefix: ref Prefix, bound: Boundary) -> StoreError!void {
@@ -60,18 +60,20 @@ fn stage(folder: ref host.DirectoryAccess, prefix: ref Prefix, bound: Boundary) 
     try dir.replace_file(ref folder, ref wal, prefix.data[0..length])
     try dir.sync(ref folder)
     try publish_head(ref folder, bound)
-    // Use the same on-disk reopen and row-version checks as pg_anchored.
-    let check = try open_store(ref folder, true)
-    if check.bound.id != bound.id or check.high != bound.high or check.bound.digest != bound.digest {
+    // Reopen without upgrading an ordinary backup to grouped mode.
+    let reopened = try load_grouped(ref folder)
+    let check = try replay_prefix(ref reopened)
+    try dir.sync(ref folder)
+    if reopened.repair or check.bound.id != bound.id or check.high != bound.high or check.bound.digest != bound.digest or
+    check.bound.grouped != bound.grouped or view(check.bound.ends) != view(bound.ends) {
         fail StoreError.Invalid
     }
 }
 
 fn transfer(root: ref host.DirectoryAccess, source: ref host.DirectoryAccess, destination: ref path.Path, restore: bool) -> StoreError!void {
     try check_target(ref root, ref destination)
-    // load_prefix rejects CBIG0001. Its records do not encode the
-    // publication boundaries needed to rule out a split batch.
-    let prefix = try load_prefix(ref source)
+    // CBIG0002 preserves atomic commits. Ambiguous CBIG0001 remains invalid.
+    let prefix = try load_grouped(ref source)
     mut high = prefix.bound.high
     mut heap = system_allocator()
     if restore {

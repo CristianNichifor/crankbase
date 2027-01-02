@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module run_aggregate
+import "base:mem"
+import "core:host"
+import "core:priority_queue"
+import "core:sort"
+import "col:query_context"
+import "col:sql"
+import current_sql.{matches}
+import winner.{Row, NULL_VALUE, live}
+import winner_runs.{Snapshot, RunError, PAGE_BYTES, PAGE, WIDTH, read_page, decode_row}
+
+pub error ScanError { include RunError, include priority_queue.Error, include mem.PopError, Overflow, Future }
+pub type Result { value: u64, missing: bool }
+const MAX_BIGINT: u64 = 9223372036854775807
+
+// Every immutable run yields keys in increasing order. Unsorted changes
+// are independent entries. The first row per key has the highest LSN.
+type Entry { row: Row, run: usize, offset: usize }
+impl sort.Ordered for Entry {
+    fn less(self: ref Entry, other: ref Entry) -> bool {
+        if self.row.key != other.row.key { return self.row.key < other.row.key }
+        return self.row.lsn > other.row.lsn
+    }
+}
+
+fn advance(file: mut host.FileAccess, snapshot: ref Snapshot, pages: mut []u8, run: usize, offset: usize) -> ScanError!Entry {
+    let start = run * PAGE_BYTES
+    if offset % PAGE == 0 {
+        try read_page(mut file, ref snapshot, run, offset / PAGE, mut pages[start..start + PAGE_BYTES])
+    }
+    let at = start + (offset % PAGE) * WIDTH
+    let row = try decode_row(pages[at..at + WIDTH])
+    return Entry { row, run, offset }
+}
+
+fn add(plan: sql.Plan, row: Row, result: mut Result) -> ScanError!void {
+    if plan.op != sql.Op.Always {
+        mut value = row.key
+        if plan.filter == 1 { value = row.version }
+        if plan.filter == 2 {
+            if row.state == NULL_VALUE { return }
+            value = row.value
+        }
+        if value > MAX_BIGINT { fail ScanError.Overflow }
+        if !matches(plan.op, value, plan.value) { return }
+    }
+    if plan.kind == sql.Kind.Count {
+        result.value += 1
+        return
+    }
+    if row.state == NULL_VALUE { return }
+    if row.value > MAX_BIGINT - result.value { fail ScanError.Overflow }
+    result.value += row.value
+    result.missing = false
+}
+
+pub fn scan(file: mut host.FileAccess, snapshot: ref Snapshot, changes: []Row, plan: sql.Plan, grant: ref query_context.QueryContext, binding: query_context.Binding, ready: bool) -> ScanError!Result {
+    mut columns = [2]usize { plan.column, plan.filter }
+    mut count: usize = 0
+    if plan.kind == sql.Kind.Sum { count = 1 }
+    if plan.op != sql.Op.Always and (count == 0 or plan.column != plan.filter) {
+        columns[count] = plan.filter
+        count += 1
+    }
+    try query_context.check_read(ref grant, binding, columns[0..count])
+    if (plan.kind != sql.Kind.Count and (plan.kind != sql.Kind.Sum or plan.column != 2)) or plan.filter > 2 {
+        fail ScanError.Invalid
+    }
+    if plan.value > MAX_BIGINT { fail ScanError.Overflow }
+    if !ready { fail ScanError.Future }
+    mut result = Result { value: 0, missing: plan.kind == sql.Kind.Sum }
+    if plan.limit == 0 { return result }
+    mut allocator = system_allocator()
+    mut pages = try buffer.fill(mut allocator, snapshot.count * PAGE_BYTES, 0 as u8)
+    mut queue = try priority_queue.new(Entry, mut allocator, snapshot.count + changes.len)
+    for run in 0..snapshot.count {
+        let first = try advance(mut file, ref snapshot, mut pages, run, 0)
+        try priority_queue.push(mut queue, first)
+    }
+    for change in changes {
+        try priority_queue.push(mut queue, Entry { row: change, run: snapshot.count, offset: 0 })
+    }
+    mut seen = false
+    mut previous: u64 = 0
+    while priority_queue.len(queue) > 0 {
+        let entry = try priority_queue.pop(mut queue)
+        let row = entry.row
+        // Discard older versions even when a tombstone, NULL or rejected
+        // predicate masks them. A key contributes at most one row.
+        if !seen or row.key != previous {
+            seen = true
+            previous = row.key
+            if live(row) and query_context.visible(ref grant, binding, row.key) {
+                try add(plan, row, mut result)
+            }
+        }
+        if entry.run < snapshot.count and entry.offset + 1 < snapshot.runs[entry.run].count {
+            let next = try advance(mut file, ref snapshot, mut pages, entry.run, entry.offset + 1)
+            try priority_queue.push(mut queue, next)
+        }
+    }
+    return result
+}

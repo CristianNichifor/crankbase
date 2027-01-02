@@ -163,6 +163,25 @@ class TypedStore(unittest.TestCase):
         self.append(0)
         self.check(b"get", words(0), framed(self.pages[0]))
 
+    def test_zone_publication_across_manifest_rename(self):
+        self.check(b"zwrite", words(0) + framed(self.pages[0]))
+        before = self.index.read_bytes()
+        query = words(1, 256, 320, 1)
+        first = len((self.root / "PAGE.0").read_bytes())
+        for fault in ("K0", "K1"):
+            self.check(b"zwrite", words(1) + framed(self.pages[1]),
+                       status=-signal.SIGKILL, fault=fault)
+            if fault == "K0":
+                self.assertEqual(self.index.read_bytes(), before)
+                self.check(b"agg", query, words(0, 0, 0, 0, 0, 1, 0, first))
+            else:
+                second = len((self.root / "PAGE.1").read_bytes())
+                self.check(b"agg", query, words(65, 65, sum(range(256, 321)), 0,
+                                                1, 1, second, first))
+            self.lock.unlink()  # The killed process has already been reaped.
+        self.append(1)
+        self.check(b"info", expected=words(2, 321))
+
     def test_interrupted_manifest_replacement(self):
         self.append(0)
         old = self.index.read_bytes()

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 // Version 1, one exclusive writer, no rotation. All words are LE u64.
 // WAL = CBIW0001, store ID, epoch, then indexed records.
-// HEAD = CBIH0001 (CBIG0001 after grouped upgrade), ID, epoch, committed LSN, WAL bytes, prefix digest,
-// XXH64 of the preceding 48 bytes. The digest starts at XXH64(header).
+// HEAD = CBIH0001 or CBIG0002, ID, epoch, committed LSN, WAL bytes, prefix digest,
+// optional grouped commit bitmap, XXH64 of all prior bytes. The digest starts at XXH64(header).
 module indexed_anchor
 import "core:bytes"
 import "core:dir"
@@ -16,10 +16,50 @@ pub const RECORD: usize = 40
 pub const LIMIT: u64 = 65536
 pub const HEADER: usize = 24
 const HEAD: usize = 56
+const END_BYTES: usize = 8192
 const EPOCH: u64 = 1
 
 pub error AnchorError { include fs.Error, include path.Error, InvalidAnchor }
-pub type Boundary { id: u64, high: u64, digest: u64, grouped: bool }
+pub type Boundary {
+    id: u64
+    high: u64
+    digest: u64
+    grouped: bool
+    ends: [END_BYTES]u8
+}
+
+pub fn initial_boundary(id: u64, digest: u64) -> Boundary {
+    return Boundary { id, high: 0, digest, grouped: false, ends: [END_BYTES]u8 { repeat 0 } }
+}
+
+// One bit per mutation. Bit zero denotes a commit ending at LSN 1.
+fn mark(ends: mut []u8, index: usize) {
+    ends[index / 8] |= (1 as u8) << ((index % 8) as u8)
+}
+
+fn marked(ends: []u8, index: usize) -> bool {
+    return (ends[index / 8] & ((1 as u8) << ((index % 8) as u8))) != 0
+}
+
+fn bitmap_size(grouped: bool, high: u64) -> usize {
+    if !grouped { return 0 }
+    return (high as usize + 7) / 8
+}
+
+pub fn truncate_boundary(bound: ref Boundary, high: u64, digest: u64) -> AnchorError!Boundary {
+    if high > bound.high { fail AnchorError.InvalidAnchor }
+    mut next = initial_boundary(bound.id, digest)
+    next.high = high
+    next.grouped = bound.grouped
+    if bound.grouped {
+        if high != 0 and !marked(bound.ends, high as usize - 1) { fail AnchorError.InvalidAnchor }
+        for i in 0..high as usize {
+            if marked(bound.ends, i) { mark(mut next.ends, i) }
+        }
+    }
+    return next
+}
+
 pub type Prefix { bound: Boundary, data: Buffer(u8), repair: bool }
 
 fn length(high: u64) -> u64 {
@@ -34,18 +74,21 @@ pub fn chain(previous: u64, record: []u8) -> u64 {
 }
 
 pub fn publish_head(folder: ref host.DirectoryAccess, bound: Boundary) -> AnchorError!void {
-    mut data = [HEAD]u8 { repeat 0 }
+    if bound.high > LIMIT { fail AnchorError.InvalidAnchor }
+    let size = bitmap_size(bound.grouped, bound.high)
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, HEAD + size, 0 as u8)
     mut magic: []u8 = "CBIH0001"
-    if bound.grouped { magic = "CBIG0001" }
+    if bound.grouped { magic = "CBIG0002" }
     for i in 0..8 { data[i] = magic[i] }
     bytes.write_le(u64, mut data, 8, bound.id)
     bytes.write_le(u64, mut data, 16, EPOCH)
     bytes.write_le(u64, mut data, 24, bound.high)
     bytes.write_le(u64, mut data, 32, length(bound.high))
     bytes.write_le(u64, mut data, 40, bound.digest)
-    let hash = digest64(data[0..48])
-    bytes.write_le(u64, mut data, 48, hash)
-    mut heap = system_allocator()
+    for i in 0..size { data[48 + i] = bound.ends[i] }
+    let hash = digest64(data[0..48 + size])
+    bytes.write_le(u64, mut data, 48 + size, hash)
     let name = try path.parse(mut heap, "ANCHORED.HEAD")
     try dir.replace_file(ref folder, ref name, data)
     // replace_file tolerates SyncUnsupported. Require directory durability.
@@ -66,7 +109,7 @@ pub fn initialize(folder: ref host.DirectoryAccess, id: u64) -> AnchorError!void
     let name = try path.parse(mut heap, "ANCHORED.WAL")
     try dir.replace_file(ref folder, ref name, data)
     try dir.sync(ref folder)
-    try publish_head(ref folder, Boundary { id, high: 0, digest: digest64(data), grouped: false })
+    try publish_head(ref folder, initial_boundary(id, digest64(data)))
 }
 
 fn read_head(folder: ref host.DirectoryAccess) -> AnchorError!Boundary {
@@ -74,18 +117,26 @@ fn read_head(folder: ref host.DirectoryAccess) -> AnchorError!Boundary {
     let name = try path.parse(mut heap, "ANCHORED.HEAD")
     mut file = try dir.open_read(ref folder, ref name)
     defer fs.discard(move file)
-    if try fs.size(ref file) != HEAD as u64 { fail AnchorError.InvalidAnchor }
-    mut data = [HEAD]u8 { repeat 0 }
+    let length_bytes = try fs.size(ref file)
+    if length_bytes < HEAD as u64 or length_bytes > (HEAD + END_BYTES) as u64 { fail AnchorError.InvalidAnchor }
+    mut data = try buffer.fill(mut heap, length_bytes as usize, 0 as u8)
     try fs.read_exact(mut file, mut data)
     let id = bytes.read_le(u64, data, 8)
     let high = bytes.read_le(u64, data, 24)
-    let grouped = data[0..8] == "CBIG0001"
+    // CBIG0001 cannot reconstruct historical commit boundaries.
+    let grouped = data[0..8] == "CBIG0002"
+    if high > LIMIT { fail AnchorError.InvalidAnchor }
+    let size = bitmap_size(grouped, high)
     if (!grouped and data[0..8] != "CBIH0001") or id == 0 or bytes.read_le(u64, data, 16) != EPOCH or
-    high > LIMIT or bytes.read_le(u64, data, 32) != length(high) or
-    bytes.read_le(u64, data, 48) != digest64(data[0..48]) {
+    length_bytes != (HEAD + size) as u64 or bytes.read_le(u64, data, 32) != length(high) or
+    bytes.read_le(u64, data, 48 + size) != digest64(data[0..48 + size]) {
         fail AnchorError.InvalidAnchor
     }
-    return Boundary { id, high, digest: bytes.read_le(u64, data, 40), grouped }
+    mut bound = initial_boundary(id, bytes.read_le(u64, data, 40))
+    bound.high = high
+    bound.grouped = grouped
+    for i in 0..size { bound.ends[i] = data[48 + i] }
+    return bound
 }
 
 fn check_header(data: []u8, id: u64) -> AnchorError!void {
@@ -106,7 +157,12 @@ fn load_bounded(folder: ref host.DirectoryAccess, allow_grouped: bool) -> Anchor
     let bound = try read_head(ref folder)
     if bound.grouped and !allow_grouped { fail AnchorError.InvalidAnchor }
     mut rows: usize = 1
-    if bound.grouped { rows = BATCH_LIMIT }
+    if bound.grouped {
+        rows = BATCH_LIMIT
+        for i in bound.high as usize..bitmap_size(true, bound.high) * 8 {
+            if marked(bound.ends, i) { fail AnchorError.InvalidAnchor }
+        }
+    }
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "ANCHORED.WAL")
     mut file = try dir.open_read(ref folder, ref name)
@@ -121,11 +177,25 @@ fn load_bounded(folder: ref host.DirectoryAccess, allow_grouped: bool) -> Anchor
     try fs.read_exact(mut file, mut data)
     try check_header(data, bound.id)
     mut hash = digest64(data[0..HEADER])
+    mut pending: usize = 0
+    mut keys = [BATCH_LIMIT]u64 { repeat 0 }
     for i in 0..bound.high as usize {
         let at = HEADER + i * RECORD
         hash = chain(hash, data[at..at + RECORD])
+        if bound.grouped {
+            // A legal batch contains 1..32 distinct keys. Even a sealed
+            // bitmap cannot merge two consecutive updates to the same key.
+            if pending == BATCH_LIMIT { fail AnchorError.InvalidAnchor }
+            let key = bytes.read_le(u64, data, at + 8)
+            for j in 0..pending {
+                if keys[j] == key { fail AnchorError.InvalidAnchor }
+            }
+            keys[pending] = key
+            pending += 1
+            if marked(bound.ends, i) { pending = 0 }
+        }
     }
-    if hash != bound.digest { fail AnchorError.InvalidAnchor }
+    if pending != 0 or hash != bound.digest { fail AnchorError.InvalidAnchor }
     return Prefix { bound, data: move data, repair: actual != committed }
 }
 
@@ -147,6 +217,8 @@ pub fn mark_grouped(folder: ref host.DirectoryAccess, bound: Boundary) -> Anchor
     if bound.grouped { return bound }
     mut next = bound
     next.grouped = true
+    // Every CBIH0001 record was published individually.
+    for i in 0..bound.high as usize { mark(mut next.ends, i) }
     try publish_head(ref folder, next)
     return next
 }
@@ -176,12 +248,14 @@ pub fn commit_group(folder: ref host.DirectoryAccess, bound: Boundary, records: 
         if bytes.read_le(u64, row, 0) != next.high { fail AnchorError.InvalidAnchor }
         next.digest = chain(next.digest, row)
     }
+    if next.grouped { mark(mut next.ends, next.high as usize - 1) }
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "ANCHORED.WAL")
     // Both append and replace_file can create missing files. Verify the
     // established pair before advancing under the exclusive writer lock.
     let current = try read_head(ref folder)
-    if current.id != bound.id or current.high != bound.high or current.digest != bound.digest or current.grouped != bound.grouped {
+    if current.id != bound.id or current.high != bound.high or current.digest != bound.digest or current.grouped != bound.grouped or
+    view(current.ends) != view(bound.ends) {
         fail AnchorError.InvalidAnchor
     }
     mut existing = try dir.open_read(ref folder, ref name)

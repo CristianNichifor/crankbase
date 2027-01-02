@@ -37,11 +37,15 @@ pub fn start(snapshot: ref Snapshot) -> Tail {
 
 pub fn resolve(file: mut host.FileAccess, snapshot: ref Snapshot, tail: ref Tail, key: u64) -> OverlayError!Row {
     if snapshot.lsn != tail.base or snapshot.digest != tail.digest { fail OverlayError.Diverged }
+    return try resolve_rows(mut file, ref snapshot, tail.rows[0..tail.count], key)
+}
+
+pub fn resolve_rows(file: mut host.FileAccess, snapshot: ref Snapshot, rows: []Row, key: u64) -> OverlayError!Row {
     // A tombstone is a hit. Never fall through to an older live row.
-    mut i = tail.count
+    mut i = rows.len
     while i != 0 {
         i -= 1
-        if tail.rows[i].key == key { return tail.rows[i] }
+        if rows[i].key == key { return rows[i] }
     }
     return try lookup(mut file, ref snapshot, key)
 }

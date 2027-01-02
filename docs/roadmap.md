@@ -31,8 +31,8 @@ controls. The experimental [online writer](hybrid.md#online-cbj2-generations)
 passed [17 full spans](evidence/endurance-e1debfb.md) with two slot reuses
 and recovery into journal 18. The 128-generation test uses eight-row
 spans. P0 remains open for storage stalls, sustained export throughput,
-reader pressure across many full-size rotations and a retention policy
-beyond generation 128. Keep the online writer and sync policies opt-in.
+reader pressure across many full-size rotations and continuous retention
+beyond the experimental [256-generation limit](hybrid.md). Keep the online writer and sync policies opt-in.
 
 ### Access paths
 
@@ -45,11 +45,14 @@ beyond generation 128. Keep the online writer and sync policies opt-in.
 | [Indexed current SQL](hybrid-sql.md#indexed-current-sql) | Sparse c2 mutations, key lookups, LSN floor and grouped SUM, COUNT, AVG | 4,096 live keys, 128 groups, independent log with 65,536 changes |
 | [Immutable primary index](hybrid.md#immutable-primary-index) | Lookup over 4,096 keys with 64 FIFO slots | Full validation on open, separate from online updates |
 | [Checkpoint index](hybrid.md#checkpoint-index-and-journal-replay) | Opt-in current SQL recovery from a checked winner image plus later sealed and active records | Offline rebuild, full prefix validation, 64 live keys |
-| [Row transactions](row.md) | Bounded local atomic mutation batches, conflicts and pinned reads | Separate from SQL and Hybrid writes |
+| [Winner runs](winner-runs.md) | 65,537 base keys, point queries, COUNT and SUM across two durable cutovers and restart | 4,096 changes, serialized scans, immutable base |
+| [Row transactions](row.md#explicit-sql-transactions-on-the-row-engine) | Bounded mutation batches, conflicts, pinned reads and trusted pgwire transactions | Separate from Hybrid writes |
+| [Anchored recovery](anchored-restore.md) | Offline backup and restore to committed ends of single and grouped statements | Local immutable objects only, excludes legacy grouped files and CBJ2 |
 
 The [typed catalog](catalog.md) persists additive schema revisions and
-persists a single immutable adaptive page against a reopened revision.
-Multi-page typed storage and integration with SQL remain open.
+supports up to 1,024 immutable adaptive pages per typed store.
+[Numeric zone maps](catalog.md#optional-numeric-zone-maps) can skip
+page opens for filtered aggregates. SQL integration remains open.
 
 The [sparse directory](sparse.md), [adaptive blocks](codecs.md) and
 [sparse delta journal](hybrid.md#sparse-update-trial) are isolated

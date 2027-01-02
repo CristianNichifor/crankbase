@@ -8,16 +8,23 @@ import "core:fs"
 import "core:host"
 import "core:io"
 import "core:path"
-import catalog.{Catalog, MAX_CATALOG_BYTES, empty_catalog}
+import catalog.{Catalog, MAX_CATALOG_BYTES, MAX_COLUMNS, empty_catalog}
+import typed_zones.{ZONE, zone_bytes, summarize, disjoint}
 import catalog_store.{read}
 import layout.{SEED}
 import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, Aggregate, PageError, Range, aggregate_adaptive, hash_from, pack_adaptive, project_adaptive, unpack, verify_adaptive}
 
 const MAGIC: u64 = 0x3130303053544243 // CBTS0001
 const MAX_PAGES: usize = 1024
+const MAX_ZONE_BYTES: usize = MAX_COLUMNS * ZONE
 const HEADER: usize = 48
 const ENTRY: usize = 24
-const LIMIT: usize = HEADER + MAX_PAGES * ENTRY + 8
+const ZONED: u64 = 0x3230303053544243 // CBTS0002
+
+fn stride(schema: ref Catalog, zoned: bool) -> usize {
+    if zoned { return ENTRY + zone_bytes(ref schema) + 8 }
+    return ENTRY
+}
 
 error StorageError {
     include fs.Error,
@@ -63,56 +70,97 @@ fn load(folder: ref host.DirectoryAccess, name: ref path.Path, dest: mut []u8) -
     return size as usize
 }
 
-fn read_entry(folder: ref host.DirectoryAccess, data: []u8, index: usize, page: mut []u8) -> StorageError!usize {
+fn read_entry(folder: ref host.DirectoryAccess, data: []u8, index: usize, width: usize, page: mut []u8) -> StorageError!usize {
     let name = try page_path(index)
     let size = try load(ref folder, ref name, mut page)
-    let at = HEADER + index * ENTRY
+    let at = HEADER + index * width
     if size < 56 or try word(data, at) != size as u64 or try word(data, at + 8) != try word(page, 40) or try word(data, at + 16) != try word(page, size - 8) {
         fail StorageError.InvalidSnapshot
     }
     return size
 }
 
-type Query { predicate: Range, measure: u64, total: Aggregate }
+type Query {
+    predicate: Range
+    measure: u64
+    total: Aggregate
+    prune: bool
+    read_pages: u64
+    read_bytes: u64
+    skipped_pages: u64
+    skipped_bytes: u64
+}
 
 fn verify(folder: ref host.DirectoryAccess, schema: ref Catalog, digest: u64, data: []u8, page: mut []u8, query: mut Query) -> StorageError!usize {
     if data.len < HEADER + ENTRY + 8 { fail StorageError.InvalidSnapshot }
+    let magic = try word(data, 0)
+    if magic != MAGIC and magic != ZONED { fail StorageError.InvalidSnapshot }
+    let width = stride(ref schema, magic == ZONED)
     let count = try word(data, 32)
-    if count == 0 or count > MAX_PAGES as u64 or data.len != HEADER + count as usize * ENTRY + 8 { fail StorageError.InvalidSnapshot }
-    let identity = [4]u64 { MAGIC, schema.table_id, schema.revision, digest }
+    if count == 0 or count > MAX_PAGES as u64 or data.len != HEADER + count as usize * width + 8 { fail StorageError.InvalidSnapshot }
+    let identity = [4]u64 { magic, schema.table_id, schema.revision, digest }
     for i in 0..identity.len {
         if try word(data, i * 8) != identity[i] { fail StorageError.InvalidSnapshot }
     }
     let end = data.len - 8
     if try word(data, end) != hash_from(SEED, data[0..end]) { fail StorageError.InvalidSnapshot }
     mut rows: u64 = 0
+    mut computed = [MAX_ZONE_BYTES]u8 { repeat 0 }
     for i in 0..count as usize {
-        let size = try read_entry(ref folder, data, i, mut page)
+        let at = HEADER + i * width
+        let seal = at + width - 8
+        if magic == ZONED {
+            let bytes = try word(data, at)
+            let n = try word(data, at + 8)
+            if bytes < 56 or bytes > MAX_PAGE_BYTES as u64 or n == 0 or n > 256 { fail StorageError.InvalidSnapshot }
+            if try word(data, seal) != hash_from(SEED ^ i as u64, data[at..seal]) { fail StorageError.InvalidSnapshot }
+            let outside = try disjoint(ref schema, data[at + ENTRY..seal], n, query.predicate, query.measure)
+            if query.prune and outside {
+                query.skipped_pages += 1
+                query.skipped_bytes += bytes
+                rows += n
+                continue
+            }
+        }
+        let size = try read_entry(ref folder, data, i, width, mut page)
+        query.read_pages += 1
+        query.read_bytes += size as u64
         if query.measure == 0 {
             rows += try verify_adaptive(ref schema, digest, page[0..size])
         } else {
             rows += try aggregate_adaptive(ref schema, digest, page[0..size], query.predicate, query.measure, mut query.total)
+        }
+        if magic == ZONED {
+            let zones = data[at + ENTRY..seal]
+            try summarize(ref schema, page[0..size], mut computed[0..zones.len])
+            if computed[0..zones.len] != zones { fail StorageError.InvalidSnapshot }
         }
     }
     if rows != try word(data, 40) { fail StorageError.InvalidSnapshot }
     return count as usize
 }
 
-fn publish(folder: ref host.DirectoryAccess, manifest: ref path.Path, data: mut []u8, count: usize, page: []u8) -> StorageError!void {
+fn publish(folder: ref host.DirectoryAccess, manifest: ref path.Path, schema: ref Catalog, data: mut []u8, count: usize, page: []u8, magic: u64) -> StorageError!void {
     if count >= MAX_PAGES { fail StorageError.InvalidSnapshot }
     if count == 0 {
-        try put(mut data, 0, MAGIC)
+        try put(mut data, 0, magic)
         for i in 1..4 { try put(mut data, i * 8, try word(page, i * 8)) }
     }
     let rows = try word(page, 40)
     let previous = try word(data, 40)
     try put(mut data, 32, (count + 1) as u64)
     try put(mut data, 40, previous + rows)
-    let at = HEADER + count * ENTRY
+    let width = stride(ref schema, magic == ZONED)
+    let at = HEADER + count * width
     try put(mut data, at, page.len as u64)
     try put(mut data, at + 8, rows)
     try put(mut data, at + 16, try word(page, page.len - 8))
-    let end = at + ENTRY
+    let end = at + width
+    if magic == ZONED {
+        try summarize(ref schema, page, mut data[at + ENTRY..end - 8])
+        let seal = hash_from(SEED ^ count as u64, data[at..end - 8])
+        try put(mut data, end - 8, seal)
+    }
     let checksum = hash_from(SEED, data[0..end])
     try put(mut data, end, checksum)
     // Only the next, unreferenced slot may be left over from a failed
@@ -128,52 +176,65 @@ fn publish(folder: ref host.DirectoryAccess, manifest: ref path.Path, data: mut 
 fn execute(system: ref host.Host, raw: mut []u8, used: usize, writing: bool) -> i32 {
     mut heap = system_allocator()
     let manifest = path.parse(mut heap, "PAGES") catch { return 1 }
-    mut data = buffer.fill(mut heap, LIMIT, 0 as u8) catch { return 1 }
-    let length = load(ref system.files, ref manifest, mut data) catch { return 1 }
-    if !writing and length == 0 { return 1 }
     mut schema = empty_catalog()
     mut stored = [MAX_CATALOG_BYTES]u8 { repeat 0 }
     let n = read(ref system.files, mut stored, mut schema) catch { return 1 }
     if n == 0 { return 1 }
     let digest = hash_from(SEED, stored[0..n])
+    mut data = buffer.fill(mut heap, HEADER + MAX_PAGES * stride(ref schema, true) + 8, 0 as u8) catch { return 1 }
+    let length = load(ref system.files, ref manifest, mut data) catch { return 1 }
+    if !writing and length == 0 { return 1 }
     mut page = buffer.fill(mut heap, MAX_PAGE_BYTES, 0 as u8) catch { return 1 }
     mut query = Query {
         predicate: Range { id: 0, lower: 0, upper: 0 },
         measure: 0,
         total: Aggregate { matched: 0, present: 0, low: 0, high: 0 },
+        prune: used >= 4 and raw[0..4] == "agg\n",
+        read_pages: 0, read_bytes: 0, skipped_pages: 0, skipped_bytes: 0,
     }
-    if used >= 4 and raw[0..4] == "sum\n" {
+    if query.prune or (used >= 4 and raw[0..4] == "sum\n") {
         if used != 36 { return 1 }
         query.predicate.id = word(raw, 4) catch { return 1 }
         query.predicate.lower = word(raw, 12) catch { return 1 }
         query.predicate.upper = word(raw, 20) catch { return 1 }
         query.measure = word(raw, 28) catch { return 1 }
-        if query.measure == 0 { return 1 }
+        if query.measure == 0 or query.predicate.id == 0 { return 1 }
     }
     mut count: usize = 0
     if length != 0 {
         count = verify(ref system.files, ref schema, digest, data[0..length], mut page, mut query) catch { return 1 }
     }
     if query.measure != 0 {
-        put(mut raw, 0, query.total.matched) catch { return 1 }
-        put(mut raw, 8, query.total.present) catch { return 1 }
-        put(mut raw, 16, query.total.low) catch { return 1 }
-        put(mut raw, 24, query.total.high) catch { return 1 }
-        io.write_stream(ref system.stdout, raw[0..32]) catch { return 1 }
+        mut reply = [64]u8 { repeat 0 }
+        let fields = [8]u64 {
+            query.total.matched, query.total.present, query.total.low, query.total.high,
+            query.read_pages, query.skipped_pages, query.read_bytes, query.skipped_bytes,
+        }
+        mut size: usize = 32
+        if query.prune { size = 64 }
+        for i in 0..size / 8 { put(mut reply, i * 8, fields[i]) catch { return 1 } }
+        io.write_stream(ref system.stdout, reply[0..size]) catch { return 1 }
         return 0
     }
+    mut magic = MAGIC
+    if length != 0 { magic = word(data, 0) catch { return 1 } }
+    let width = stride(ref schema, magic == ZONED)
     if writing {
         if used <= 15 { return 1 }
+        if raw[0..7] == "zwrite\n" {
+            if count != 0 and magic != ZONED { return 1 }
+            magic = ZONED
+        }
         let index = word(raw, 7) catch { return 1 }
         if index > count as u64 { return 1 }
         let size = pack_adaptive(ref schema, digest, raw[15..used], mut page) catch { return 1 }
         if index < count as u64 {
-            let old = read_entry(ref system.files, data, index as usize, mut raw) catch { return 1 }
+            let old = read_entry(ref system.files, data, index as usize, width, mut raw) catch { return 1 }
             if old != size or raw[0..old] != page[0..size] { return 1 }
             dir.sync(ref system.files) catch { return 1 }
             return 0
         }
-        publish(ref system.files, ref manifest, mut data, count, page[0..size]) catch { return 1 }
+        publish(ref system.files, ref manifest, ref schema, mut data, count, page[0..size], magic) catch { return 1 }
         return 0
     }
     if raw[0..used] == "info\n" {
@@ -184,7 +245,7 @@ fn execute(system: ref host.Host, raw: mut []u8, used: usize, writing: bool) -> 
     let id = word(raw, 4) catch { return 1 }
     if raw[0..4] == "get\n" {
         if id >= count as u64 { return 1 }
-        let size = read_entry(ref system.files, data, id as usize, mut page) catch { return 1 }
+        let size = read_entry(ref system.files, data, id as usize, width, mut page) catch { return 1 }
         let total = unpack(ref schema, digest, page[0..size], mut raw) catch { return 1 }
         io.write_stream(ref system.stdout, raw[0..total]) catch { return 1 }
         return 0
@@ -193,7 +254,7 @@ fn execute(system: ref host.Host, raw: mut []u8, used: usize, writing: bool) -> 
     // A second pass over immutable files keeps memory independent of
     // table length while withholding output until preflight succeeds.
     for i in 0..count {
-        let size = read_entry(ref system.files, data, i, mut page) catch { return 1 }
+        let size = read_entry(ref system.files, data, i, width, mut page) catch { return 1 }
         let bytes = project_adaptive(ref schema, digest, page[0..size], id, mut raw[8..]) catch { return 1 }
         put(mut raw, 0, bytes as u64) catch { return 1 }
         io.write_stream(ref system.stdout, raw[0..8 + bytes]) catch { return 1 }
@@ -212,7 +273,7 @@ fn main(system: host.Host) -> i32 {
     }
     // A filtered aggregate needs only the request and a single encoded page.
     mut capacity = MAX_RAW_BYTES + 16
-    if prefix == "sum\n" { capacity = 37 }
+    if prefix == "sum\n" or prefix == "agg\n" { capacity = 37 }
     mut raw = buffer.fill(mut heap, capacity, 0 as u8) catch { return 1 }
     for i in 0..prefix.len { raw[i] = prefix[i] }
     while used < raw.len {
@@ -221,7 +282,7 @@ fn main(system: host.Host) -> i32 {
         used += n
     }
     if used == raw.len { return 1 }
-    if used >= 7 and raw[0..7] == "append\n" {
+    if used >= 7 and (raw[0..7] == "append\n" or raw[0..7] == "zwrite\n") {
         let marker = path.parse(mut heap, "CATALOG.LOCK") catch { return 1 }
         file_lock.acquire(ref system.files, ref marker) catch { return 1 }
         defer file_lock.discard(ref system.files, ref marker)
