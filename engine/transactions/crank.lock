@@ -107,7 +107,7 @@ files = [
 [[root]]
 name = "hybrid"
 path = "../hybrid"
-tree = "sha256:5200e2589fc1149750d513c2e6cda4fd2939ee28f8a19db1bae55a1cc5688432"
+tree = "sha256:e31edd8c4427623bfa7edd0a7987fb039b16ae55f91d51bad6276703dee1e7b0"
 files = [
   ["admission.crk", "sha256:f5b29d6ce4daee0c2c05984e1bdda8cf92b8a5683dd1dfd67d68c343b7e8e70e"],
   ["archive.crk", "sha256:e17ac88b4dc916d04b9ad9591381dbce57de0a701ca35236d69022278863f5c8"],
@@ -159,6 +159,7 @@ files = [
   ["layout.crk", "sha256:5f04302f783426759dc1256d84059364227e76c7f6e7ccb55b5a69eadfb72fc0"],
   ["live_current.crk", "sha256:9fbc8f46ebd0313af0b2faeaff5acfd601f56c1c6224ce3c868eedf67136c548"],
   ["live_runs.crk", "sha256:4d16778c4302c46a5f470a2e4628ac5a3a3ca34a3a1944414181c9f051b3c02a"],
+  ["live_runs_compact.crk", "sha256:4648176ca99426d1f0fe350e549f0d7524b4e51f34c454f5001032a18fbcc8bb"],
   ["live_runs_init.crk", "sha256:8d457b12a95971c00d3fb38c66d132d8472042d7056c83fa0fe28e0b487fcfe9"],
   ["main.crk", "sha256:40707f70cdb7b87ea7ac0d9e239d5b2b2702ea0c6aea51dbf1d68458153a5945"],
   ["online.crk", "sha256:ba7799e8954f3cd72f1c521924cb5d2cc46ddf96634594aed60bbeef19739066"],
@@ -206,9 +207,9 @@ files = [
   ["versions.crk", "sha256:06b5ddc89d8d96df1e409440f527cd5c2d8e8dbfdc6d137b6dd81c6cb99f13bd"],
   ["wide_mutation.crk", "sha256:715e8c4701563d5509e338c1f62e09215fbf4f54fc47306e5a8cb91af1c82316"],
   ["winner.crk", "sha256:596c37de5e3d0509dd67f7d9ce2640e28ea7dea2cf8be28ea19564fba66202a4"],
-  ["winner_build.crk", "sha256:f56e262a3cfe9fef4fd789383467ce500d265dd519b5ae3525c6196ce028c9eb"],
+  ["winner_build.crk", "sha256:4492eab4c40c4fb03c0ec4e1e2ef145af3bf15e903f2d77b7ad32e82134b9155"],
   ["winner_index.crk", "sha256:53c7b874e467124af01600ab2ba13fe6c4000aa788e2ace041e258d0625af2bf"],
-  ["winner_runs.crk", "sha256:f8027ac17eba1086f694c0129ce46ccdbbd7a168dd7826e0f04f8d3bdae3753e"],
+  ["winner_runs.crk", "sha256:a24037f4624e9a0d866476b425680bb20d46adfce0c55d40ff359f1c010c63df"],
   ["winner_tool.crk", "sha256:1b314672b6079201fe1b3be71b9e0a90ffe68ca6933f1324dce1093a9b3f7383"],
   ["xxh64.crk", "sha256:c764f4f1aa787ac0921fdb6895ff130aeb8fc5d6485314d2d97a3e77943e7cd3"],
 ]

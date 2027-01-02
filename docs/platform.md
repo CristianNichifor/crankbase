@@ -4,6 +4,17 @@ This queue extends the [product roadmap](product-roadmap.md). Each gate
 requires reproducible evidence on the same execution path. Combining
 results from separate listeners would conceal their different limits.
 
+## Demonstrated scope through dev 6f9b01d
+
+| Component | Evidence and boundary |
+| --- | --- |
+| Page formats | [CBPE](page-envelope.md) covers dense u64 layouts. [Typed zones](catalog.md#optional-numeric-zone-maps) skip files in a separate optional manifest format. Full scrub still reads every file. |
+| Parallel reads | [One and four participants](parallel-scan.md) matched the scalar model. The pinned compiler serializes tasks under a heap cap. |
+| Live SQL | [Two cutovers](winner-runs.md#current-aggregates) preserved COUNT and SUM over 65,537 base keys. The listener serializes statements. |
+| Browser | [Chrome](browser.md) reopened plain and sealed pages after navigation. Both Wasm emitters also passed the host model. Same-origin key persistence leaves device recovery and revocation open. |
+| Local applications | Prefix lookup covers 64 slots per block. Row changes resume by sequence and checksum with up to 32 intact batches per reply. No cross-device reconciliation yet. |
+| Recovery | [CBIG0002](anchored-restore.md) records commit ends. The object provider operates on a private local directory. Old grouped files lack those boundaries and are rejected. |
+
 ## Storage first
 
 1. Exercise the [CBPE envelope](page-envelope.md) on both dense layouts.
@@ -27,6 +38,7 @@ results from separate listeners would conceal their different limits.
    generated scan cannot qualify a persisted concurrent workload.
 
 ## Offline applications
+
 The [OPFS adapter](browser.md), [authenticated page wrapper](sealed-pages.md),
 [local prefix index](local-search.md) and [Row change reader](row.md#offline-change-capture)
 are independent building blocks. The next gates cover their integration.

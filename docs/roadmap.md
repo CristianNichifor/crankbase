@@ -5,6 +5,26 @@
 [January qualification results and remaining gates](scorecard.md#january-qualification)
 [Product roadmap · next 24 work items, competitive evidence and v1 gates](product-roadmap.md)
 
+## Engineering status · 2 January 2027
+
+Three signed batches landed on dev. The [platform tracker](platform.md)
+lists the evidence and remaining limits for each path.
+
+| Merged batch | What the tests cover |
+| --- | --- |
+| [#114](https://github.com/CristianNichifor/crankbase/pull/114) | Experimental aligned Row and Column pages with CRC32C and native PAX partition parity |
+| [#115](https://github.com/CristianNichifor/crankbase/pull/115) | Direct Wasm in Chrome, authenticated OPFS pages across reload, bounded prefix search and offline Row change capture |
+| [#116](https://github.com/CristianNichifor/crankbase/pull/116) | Typed page skipping, live aggregates across durable cutovers, grouped restore and local immutable objects |
+
+The [merged measurements](scorecard.md#storage-and-browser-baseline)
+keep write tail latency open. The next steps are to run overlapping
+readers and writers through change 257, checkpoint a full overlay into a
+fresh store, then remove the writer pause while retaining readers and
+a defined retry window. See [offline checkpoint](winner-runs.md#offline-live-checkpoint)
+for the current cutover procedure.
+
+## Original MVP scope
+
 **First MVP — CrankBase-Col on one Linux machine.** A user can load a
 bounded stream of rows, close the writer, restart a read-only process and
 query the published snapshot. A separate benchmark compares the results

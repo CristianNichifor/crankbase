@@ -115,8 +115,9 @@ failure. Power loss requires separate storage qualification.
 This experiment keeps all 4,096 changes in memory across 16 windows.
 New changes at capacity receive 53300. Exact retries remain valid.
 Lookups search recent changes linearly and each write or retry
-rechecks every sealed file. WINNERS stays immutable. Compaction into
-new runs or PAX segments remains open. The file set requires exclusive
+rechecks every sealed file. WINNERS stays immutable. The offline
+checkpoint below can fold these changes into a fresh store. Online
+compaction and PAX export remain open. The file set requires exclusive
 ownership. A complete rollback to an older valid tail for the same
 store is undetectable without an outside anchor.
 
@@ -141,3 +142,43 @@ The scan retains one 5,120-byte verified page per open run, capped at
 most 4,352 entries. This scan runs on the listener thread. A long scan
 can delay other requests. The live SQL oracle checks sums and counts
 before writes, after two cutovers and again after restart.
+
+## Offline live checkpoint
+
+Stop the writer, keep the source directory under exclusive control
+and run [live_runs_compact](../engine/hybrid/live_runs_compact.crk)
+from the same working directory as pg_live_runs. The tool takes the
+source LIVE.WRITER marker, verifies store/WINNERS and recovers the
+committed tail. It requires a fresh sibling directory named rebased
+and creates that directory itself. A pre-existing output blocks the
+operation.
+
+The checkpoint copies earlier sealed runs and resumes ingestion from
+the final sorted run. It preserves the latest row version and LSN,
+including tombstones and NULLs, and extends the input digest with every
+mutation in order. The 256-run ceiling still applies. Plan space for
+another full snapshot. The tool uses a 4,096-row work buffer and a
+matching 163,840-byte encoding buffer. CI builds the tool with a 1 MiB
+tracked heap cap. Stack and process memory are additional.
+
+The tool stages the new store in rebased/pending, syncs its files,
+reopens the snapshot and verifies every run and the empty tail.
+It renames pending to store and syncs rebased before returning success.
+After success, start pg_live_runs from rebased. Keep the original root
+offline to avoid two separate write histories. No source data files
+are replaced. After a failure, retain the original store, check that
+the process has stopped before clearing a stale LIVE.WRITER marker
+and inspect any output separately. A failure after rename can leave a
+complete destination visible.
+
+**Retry boundary.** The new store receives a fresh identity. Reconcile
+uncertain writes against the source before switching. The checkpoint
+retains versions but expires all retry identities through the checkpoint
+LSN. Repeating an earlier committed conditional write on the fresh
+store returns SQLSTATE 40001. New changes start at the next LSN with
+4,096 available slots and preserve exact retries through restart.
+
+The native checks compare the complete output bytes with an independent
+replay, exercise changes 4,097 and 4,098 and a second checkpoint, then
+verify that missing or damaged history fails closed. Separate fault
+cases inject rename errors and process kills around publication.

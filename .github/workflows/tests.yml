@@ -441,7 +441,11 @@ jobs:
           ../crank-lang/crank build engine/hybrid/pg_live_runs.crk --target native --release --memory-limit 8MiB -o "$out/pg_live_runs"
           clang -std=gnu11 -O1 "$out/pg_live_runs/module.c" benchmarks/generation_gate.c \
             -Wl,--wrap=write -Wl,--wrap=renameat -Wl,--wrap=unlinkat -Wl,--wrap=fsync -Wl,--wrap=send -lm -o "$out/pg_live_runs/gate"
+          ../crank-lang/crank build engine/hybrid/live_runs_compact.crk --target native --release --memory-limit 1MiB -o "$out/live_runs_compact"
+          clang -std=gnu11 -O1 "$out/live_runs_compact/module.c" benchmarks/generation_gate.c \
+            -Wl,--wrap=write -Wl,--wrap=renameat -Wl,--wrap=unlinkat -Wl,--wrap=fsync -Wl,--wrap=send -lm -o "$out/live_runs_compact/gate"
           python3 benchmarks/test_pg_live_runs.py ../crank-lang "$out"
+          python3 benchmarks/live_runs_overlap.py ../crank-lang "$out" "$RUNNER_TEMP/live-runs-overlap.json"
           python3 benchmarks/test_realistic_skew.py "$out/key_index/program"
       - name: Hybrid · verify live reads, pin churn and crash recovery through generation 131
         id: generations
@@ -611,6 +615,7 @@ jobs:
             ${{ runner.temp }}/native.jsonl
             ${{ runner.temp }}/units.json
             ${{ runner.temp }}/checks.json
+            ${{ runner.temp }}/live-runs-overlap.json
             ${{ runner.temp }}/proof.json
             ${{ runner.temp }}/tail/conversions.csv
             ${{ runner.temp }}/loader/column-session.txt
