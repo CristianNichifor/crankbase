@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-// Offline single-directory publication for the bounded anchored fixture.
+// Atomic single-directory publication for the bounded anchored fixture.
 module indexed_backup
 import "core:dir"
 import "core:file_lock"
 import "core:fs"
 import "core:host"
 import "core:path"
-import indexed_anchor.{Boundary, Prefix, HEADER, RECORD, chain, truncate_boundary, load_grouped, publish_head}
+import indexed_anchor.{Boundary, Prefix, HEADER, RECORD, chain, truncate_boundary, load_grouped, capture_grouped, publish_head}
 import indexed_store.{StoreError, replay_prefix}
 import xxh64.{digest64}
 
@@ -82,6 +82,11 @@ fn transfer(root: ref host.DirectoryAccess, source: ref host.DirectoryAccess, de
         if prefix.repair or dir.count(entries) != 3 { fail StoreError.Invalid }
         high = try requested(ref root)
     }
+    try publish_copy(ref root, ref destination, ref prefix, high)
+}
+
+fn publish_copy(root: ref host.DirectoryAccess, destination: ref path.Path, prefix: ref Prefix, high: u64) -> StoreError!void {
+    mut heap = system_allocator()
     let bound = try select_prefix(ref prefix, high)
     let verified = try replay_prefix(ref prefix)
     if verified.high != prefix.bound.high { fail StoreError.Invalid }
@@ -113,4 +118,17 @@ pub fn copy_anchored(root: ref host.DirectoryAccess, restore: bool) -> i32 {
     defer file_lock.discard(ref source, ref lock)
     transfer(ref root, ref source, ref destination, restore) catch { return 3 }
     return 0
+}
+
+// The source is read-only. Only the private sibling staging directory and
+// the backup destination may change. The writer owns VERSIONS.WRITER.
+pub fn copy_online(root: ref host.DirectoryAccess) -> StoreError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "store")
+    let destination = try path.parse(mut heap, "backup")
+    try check_target(ref root, ref destination)
+    let source = try dir.open_dir(ref root, ref name)
+    defer dir.discard(move source)
+    let prefix = try capture_grouped(ref source)
+    try publish_copy(ref root, ref destination, ref prefix, prefix.bound.high)
 }

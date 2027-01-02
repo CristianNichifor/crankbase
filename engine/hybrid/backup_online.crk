@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import indexed_backup.{copy_online}
+
+fn main(system: host.Host) -> i32 {
+    copy_online(ref system.files) catch { return 3 }
+    return 0
+}

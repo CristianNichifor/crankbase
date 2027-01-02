@@ -176,6 +176,128 @@ class PgTxn(unittest.TestCase):
             self.point(reader, 7, 1, 30)
             self.point(reader, 0, None, None)
 
+    def test_savepoint_error_recovery_exact_wal_and_restart(self):
+        with serve(compiler, server, self.root) as (peer, _):
+            startup(peer)
+            self.command(peer, "BEGIN", "BEGIN")
+            self.command(peer, insert(1, 10), "INSERT 0 1")
+            self.command(peer, "SaVePoInT _First1;", "SAVEPOINT")
+            self.command(peer, insert(2, 20), "INSERT 0 1")
+            self.command(peer, "SAVEPOINT later", "SAVEPOINT")
+            self.command(peer, insert(3, 30), "INSERT 0 1")
+            self.error(peer, insert(2, 40), "40001")
+            self.error(peer, "RELEASE _first1", "25P02")
+            self.error(peer, "SAVEPOINT more", "25P02")
+            self.error(peer, "ROLLBACK TO missing", "3B001")
+            self.command(peer, "ROLLBACK TO SAVEPOINT _FIRST1", "ROLLBACK")
+            self.point(peer, 1, 1, 10, b"T")
+            self.point(peer, 2, None, None, b"T")
+            self.point(peer, 3, None, None, b"T")
+            self.error(peer, "RELEASE later", "3B001")
+            self.command(peer, "ROLLBACK TO _first1", "ROLLBACK")
+            self.command(peer, insert(2, 42), "INSERT 0 1")
+            self.command(peer, "RELEASE SAVEPOINT _first1;", "RELEASE")
+            self.history()
+            self.command(peer, "COMMIT", "COMMIT", b"I")
+            self.history(batch(1, (1, 10), (2, 42)))
+        with serve(compiler, server, self.root) as (peer, _):
+            startup(peer)
+            self.point(peer, 1, 1, 10)
+            self.point(peer, 2, 1, 42)
+            self.point(peer, 3, None, None)
+
+    def test_savepoint_shadow_release_and_prefix_visibility(self):
+        with serve(compiler, server, self.root) as (peer, _):
+            startup(peer)
+            self.command(peer, "BEGIN", "BEGIN")
+            self.command(peer, "SAVEPOINT s", "SAVEPOINT")
+            self.command(peer, insert(1, 12), "INSERT 0 1")
+            self.command(peer, "SAVEPOINT S", "SAVEPOINT")
+            self.command(peer, insert(2, 23), "INSERT 0 1")
+            self.command(peer, "ROLLBACK TO s", "ROLLBACK")
+            self.point(peer, 1, 1, 12, b"T")
+            self.point(peer, 2, None, None, b"T")
+            self.command(peer, "SAVEPOINT deeper", "SAVEPOINT")
+            self.command(peer, insert(3, 34), "INSERT 0 1")
+            self.command(peer, "RELEASE s", "RELEASE")
+            self.point(peer, 3, 1, 34, b"T")
+            self.error(peer, "ROLLBACK TO deeper", "3B001")
+            self.command(peer, "ROLLBACK TO S", "ROLLBACK")
+            self.point(peer, 1, None, None, b"T")
+            self.point(peer, 3, None, None, b"T")
+            self.command(peer, "RELEASE s", "RELEASE")
+            self.error(peer, "ROLLBACK TO s", "3B001")
+            self.command(peer, "COMMIT", "ROLLBACK", b"I")
+            self.history()
+
+    def test_savepoint_bounds_and_syntax_leave_target_intact(self):
+        with serve(compiler, server, self.root) as (peer, _):
+            startup(peer)
+            for sql in ("SAVEPOINT s", "ROLLBACK TO s", "RELEASE s"):
+                self.error(peer, sql, "25000", b"I")
+            self.command(peer, "BEGIN", "BEGIN")
+            name = "a" * 63
+            self.command(peer, "SAVEPOINT " + name, "SAVEPOINT")
+            for sql in ("SAVEPOINT", "SAVEPOINT 1", "SAVEPOINT $1", "SAVEPOINT a; COMMIT",
+                        "ROLLBACK TO", "ROLLBACK TO SAVEPOINT", "ROLLBACK TO a; COMMIT",
+                        "RELEASE", 'RELEASE "a"', "RELEASE a;;"):
+                self.error(peer, sql, "42601")
+                self.command(peer, "ROLLBACK TO " + name, "ROLLBACK")
+            self.error(peer, "SAVEPOINT " + name + "b", "42622")
+            self.command(peer, "ROLLBACK TO " + name, "ROLLBACK")
+            for i in range(15):
+                self.command(peer, f"SAVEPOINT p{i}", "SAVEPOINT")
+            self.error(peer, "SAVEPOINT excess", "54000")
+            self.command(peer, "ROLLBACK TO p14", "ROLLBACK")
+            self.command(peer, "RELEASE p14", "RELEASE")
+            self.command(peer, "SAVEPOINT reused", "SAVEPOINT")
+            for key in range(16):
+                self.command(peer, insert(key, key), "INSERT 0 1")
+            self.error(peer, insert(16, 16), "54000")
+            self.command(peer, "ROLLBACK TO reused", "ROLLBACK")
+            self.command(peer, insert(16, 16), "INSERT 0 1")
+            self.command(peer, "COMMIT", "COMMIT", b"I")
+            self.history(batch(1, (16, 16)))
+            self.command(peer, "BEGIN", "BEGIN")
+            self.error(peer, "ROLLBACK TO reused", "3B001")
+            self.command(peer, "ROLLBACK", "ROLLBACK", b"I")
+
+    def test_savepoint_keeps_begin_snapshot_and_conflict_check(self):
+        with serve(compiler, server, self.root) as (peer, _), connect(peer) as other:
+            startup(peer)
+            startup(other)
+            self.seed(peer)
+            self.command(peer, "BEGIN", "BEGIN")
+            self.command(peer, update(7, 1, 29), "UPDATE 1")
+            self.command(peer, "SAVEPOINT s", "SAVEPOINT")
+            self.command(peer, update(127, 1, 72), "UPDATE 1")
+            self.command(other, "BEGIN", "BEGIN")
+            self.command(other, update(127, 1, 80), "UPDATE 1")
+            self.command(other, "COMMIT", "COMMIT", b"I")
+            self.command(peer, "ROLLBACK TO s", "ROLLBACK")
+            self.point(peer, 127, 1, 70, b"T")
+            self.command(peer, update(127, 1, 90), "UPDATE 1")
+            self.error(peer, "COMMIT", "40001", b"I")
+            self.history(batch(1, (7, 30), (127, 70)), batch(2, (127, 80)))
+
+    def test_savepoint_disconnect_clears_failed_session(self):
+        with serve(compiler, server, self.root, places=2) as (peer, _):
+            startup(peer)
+            with connect(peer) as writer:
+                startup(writer)
+                self.command(writer, "BEGIN", "BEGIN")
+                self.command(writer, insert(1, 10), "INSERT 0 1")
+                self.command(writer, "SAVEPOINT hidden", "SAVEPOINT")
+                self.error(writer, insert(128, 99), "42501")
+                writer.sendall(packet(b"Q", b"ROLLBACK TO hidden\0")[:-1])
+            self.point(peer, 1, None, None)
+            with connect(peer) as fresh:
+                startup(fresh)
+                self.command(fresh, "BEGIN", "BEGIN")
+                self.error(fresh, "ROLLBACK TO hidden", "3B001")
+                self.command(fresh, "COMMIT", "ROLLBACK", b"I")
+            self.history()
+
     def test_partial_wal_write_cannot_publish_first_change(self):
         # Linux limits only this child. Permit the frame header and one
         # complete change, then force EFBIG or SIGXFSZ on the remainder.

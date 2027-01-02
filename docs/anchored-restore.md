@@ -1,4 +1,4 @@
-# Offline backup and restore for anchored SQL
+# Online and offline backup for anchored SQL
 
 Use these experimental tools with a local, single-writer
 [`pg_anchored` store](hybrid-sql.md#indexed-sql-with-a-durable-commit-boundary)
@@ -13,12 +13,71 @@ A grouped `CBIG0002` store can restore to zero or to a marked commit
 end. For example, two two-record batches permit targets 0, 2 and 4.
 Restoring to 1 or 3 would split a statement, so the tool rejects those
 targets before creating a stage directory. Restoring to zero retains
-the grouped format. Both tools reject the old experimental `CBIG0001`
+the grouped format. All three tools reject the old experimental `CBIG0001`
 format because its WAL omits historical commit boundaries.
+
+## Online backup of grouped SQL
+
+Run [backup_online](../engine/hybrid/backup_online.crk) from the parent
+of a live `pg_grouped` store. It reads a single CBIG0002 snapshot. The
+writer keeps its exclusive `VERSIONS.WRITER` lock and can continue committing
+batches. The backup process never takes that lock, repairs the source,
+or changes a source file. The ordinary `pg_anchored` service still requires
+offline backup.
+
+Use a trusted private working directory and a filesystem with atomic
+rename and directory sync. Keep the source in place throughout the copy.
+Only the grouped writer may change it. Do not run repair, rotation or
+another backup concurrently. Start with `backup/` and `ANCHORED.STAGE/`
+absent. Set `source_root` to the absolute path containing `store/`.
+
+```sh
+set -eu
+bin=$(mktemp -d)
+crank build engine/hybrid/backup_online.crk --target native --release \
+    --memory-limit 8MiB -o "$bin/backup_online"
+(cd "$source_root" && "$bin/backup_online/program")
+```
+
+On exit zero, `backup/` contains a separate WAL and HEAD. Copy those
+two files to an isolated drill directory for `restore_anchored`, or use
+the [immutable object tool](#transfer-a-backup-through-immutable-local-objects).
+Keep the original writer running only against the original `store/`.
+
+### What the copy includes
+
+The [reader](../engine/hybrid/indexed_anchor.crk) opens the append-only
+WAL and samples its length before opening HEAD. That first sample may
+include up to one unpublished 32-record batch beyond the selected
+watermark. The HEAD descriptor pins a single published inode as the writer
+replaces its name. The WAL may grow by many additional batches during the
+copy. The reader accepts growth within the file limit, checks the file
+has not shrunk and reads only the prefix through that pinned watermark.
+
+HEAD rename is the visibility boundary. A batch that has synced its WAL
+but has yet to rename HEAD stays out of the copy. A complete renamed batch
+can appear before the writer finishes directory sync or acknowledges the
+client. If the writer fails during that interval, reconcile uncertain
+requests against the restored state before retrying. This copy cannot
+establish which replies reached clients.
+
+The copy checks the group bitmap, prefix digest, record order and key
+versions before staging. It then uses the same synced destination and
+reopen checks as offline backup. Use the same failure procedures below.
+A crash in this utility can leave destination staging files, but creates
+no source lock to remove.
+
+The [Linux tests](../benchmarks/test_indexed_backup.py) pin HEAD while
+two SQL peers each commit 32 additional records, then verify the earlier
+snapshot against an independent byte model. They also pause the writer
+on both sides of publication, exercise mid-batch restore rejection and
+inject failures during destination publication. These tests cover process
+interleavings. Device durability and throughput during backup still need
+qualification.
 
 ## Run an isolated restore drill
 
-Build the two native programs from the repository root with the pinned
+For the offline workflow, build the two native programs from the repository root with the pinned
 Crank compiler. Use a fresh build directory.
 
 ```sh
@@ -31,10 +90,12 @@ done
 ```
 
 Set `source_root` to an absolute path containing the original `store/`.
-Stop the service and keep both working directories private throughout
+Stop the service for `backup_anchored`. Skip that command when using a
+completed online backup. Keep both working directories private throughout
 the drill. Use a local filesystem with atomic directory rename and
 directory sync. Each destination must be absent or an empty directory.
-The source must be writable for the exclusive `VERSIONS.WRITER` marker.
+The offline tools require their source directory to be writable for the
+exclusive `VERSIONS.WRITER` marker.
 
 ```sh
 (cd "$source_root" && "$bin/backup_anchored/program")
@@ -68,7 +129,7 @@ recomputes its chained digest and commit marker. Checksums detect damaged
 bytes. They cannot authenticate a backup or detect a coordinated rollback
 of both files.
 
-Both tools write and sync the pair inside a new `ANCHORED.STAGE`
+All three tools write and sync the pair inside a new `ANCHORED.STAGE`
 directory, reopen it with the service recovery code, then rename it into
 place and sync the working directory. Allow space for the source and a
 second copy of up to 2,621,520 bytes for ordinary stores or 2,629,712
@@ -79,7 +140,7 @@ Exit zero means publication and parent sync succeeded. A nonzero exit
 can leave a stage directory, a stale writer marker after process death,
 or a complete visible destination if the final sync failed. Treat that
 last outcome as uncertain. Keep the original, inspect the destination,
-and repeat the drill in a new directory. Neither tool reuses a stage
+and repeat the drill in a new directory. No tool reuses a stage
 directory or replaces a nonempty destination. Only clear a stale marker
 after confirming that no process owns the source. Never start the
 service from a stage directory.

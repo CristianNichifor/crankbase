@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline backup and named-LSN restore against an independent anchored image."""
+"""Live and offline backups and named-LSN restore against independent anchored images."""
 
 import argparse
 import hashlib
@@ -13,6 +13,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 WAL = "ANCHORED.WAL"
@@ -52,7 +53,7 @@ def contents(folder):
 
 def paths(root, operation):
     store, snapshot = root / "store", root / "backup"
-    return (store, snapshot) if operation == backup else (snapshot, store)
+    return (store, snapshot) if operation != restore else (snapshot, store)
 
 
 @unittest.skipUnless(__name__ == "__main__", "needs native anchored backup and restore")
@@ -75,7 +76,7 @@ class IndexedBackup(unittest.TestCase):
                                 capture_output=True, timeout=30)
         # SIGKILL bypasses deferred lock release. No durable source bytes
         # may change, and the next operator must still see the stale marker.
-        if result.returncode == -signal.SIGKILL:
+        if operation != online and result.returncode == -signal.SIGKILL:
             before[LOCK] = b""
         self.assertEqual(contents(source), before)
         self.assertEqual(result.stdout, b"")
@@ -99,6 +100,113 @@ class IndexedBackup(unittest.TestCase):
         messages = query(peer, sql)
         self.assertEqual([tag for tag, _ in messages], [b"E", b"Z"])
         self.assertEqual(decode_error(messages[0][1])["C"], code)
+
+    def test_online_pins_one_head_while_two_peers_advance_past_a_full_batch(self):
+        pinned = image(ends=[3, 4, 6])
+        root, snapshot = self.fixture("active", online, pinned)
+        with serve(compiler, grouped_server, root) as (first, _), connect(first) as second:
+            startup(first)
+            startup(second)
+            # Ordinary backup cannot take the live writer's lock.
+            self.invoke(root, backup, success=False)
+            lock = root / "store" / LOCK
+            inode = lock.stat().st_ino
+            with subprocess.Popen([online.with_name("gate")], cwd=root,
+                                  env=dict(os.environ, CB_PAUSE_BACKUP="1"),
+                                  stderr=subprocess.PIPE) as child:
+                try:
+                    wait_stopped(child)
+                    self.assertFalse(snapshot.exists())
+                    self.assertFalse((root / STAGE).exists())
+                    # The gate holds the original HEAD descriptor, before reading
+                    # its bytes. Two commits change both WAL length and bitmap size.
+                    for peer, start in ((first, 200), (second, 300)):
+                        values = ",".join(f"({key},0,7)" for key in range(start, start + 32))
+                        peer.sendall(packet(b"Q", f"BATCH {values}\0".encode()))
+                    for peer in (first, second):
+                        self.assertEqual(cycle(peer), [(b"C", b"BATCH 32\0"), (b"Z", b"I")])
+                    one(first, "SELECT crank_lsn()", "crank_lsn", ["70"], "SELECT 1")
+                    before = contents(root / "store")
+                finally:
+                    if child.poll() is None:
+                        child.send_signal(signal.SIGCONT)
+                _, trace = child.communicate(timeout=10)
+                self.assertEqual((child.returncode, trace), (0, b"WSSHSSSPD"))
+            self.assertEqual(contents(root / "store"), before)
+            self.assertEqual(lock.stat().st_ino, inode)
+            self.assertEqual(contents(snapshot), pinned)
+            self.invoke(root, online, success=False)
+            one(second, "SELECT crank_lsn()", "crank_lsn", ["70"], "SELECT 1")
+
+        for lsn in range(8):
+            with self.subTest(lsn=lsn):
+                drill = self.root / str(lsn)
+                shutil.copytree(snapshot, drill / "backup")
+                (drill / TARGET).write_text(str(lsn))
+                ends = [3, 4, 6]
+                allowed = lsn == 0 or lsn in ends
+                self.invoke(drill, restore, success=allowed)
+                if allowed:
+                    expected = image(HISTORY[:lsn], ends=[end for end in ends if end <= lsn])
+                    self.assertEqual(contents(drill / "store"), expected)
+                else:
+                    self.assertFalse((drill / "store").exists())
+
+    def test_online_never_promotes_an_unpublished_wal_suffix(self):
+        prior = image(HISTORY[:3], ends=[3])
+        committed = image((*HISTORY[:4], (29, 2, 8)), ends=[3, 5])
+        for fault in ("SP", "PP", "DP"):
+            with self.subTest(fault=fault):
+                root, snapshot = self.fixture(fault, online, prior)
+                children = []
+                with patch.dict(os.environ, CB_ANCHORED_FAULT=fault), serve(
+                        compiler, grouped_server.with_name("gate"), root,
+                        on_start=children.append, stderr=subprocess.DEVNULL) as (peer, _):
+                    startup(peer)
+                    peer.sendall(packet(b"Q", b"BATCH (17,1,9),(29,1,8)\0"))
+                    writer = children[0]
+                    try:
+                        wait_stopped(writer)
+                        self.assertEqual((root / "store" / WAL).read_bytes(), committed[WAL])
+                        self.invoke(root, online)
+                        # Rename publishes the marker before the final sync and ACK.
+                        self.assertEqual(contents(snapshot), committed if fault == "DP" else prior)
+                    finally:
+                        if writer.poll() is None:
+                            writer.send_signal(signal.SIGCONT)
+                    self.assertEqual(cycle(peer), [(b"C", b"BATCH 2\0"), (b"Z", b"I")])
+                self.assertEqual(contents(root / "store"), committed)
+
+    def test_online_corruption_and_unsupported_stores_fail_without_repair(self):
+        valid = image(ends=[3, 4, 6])
+        wal, head = valid[WAL], valid[HEAD]
+        bad = (image(), {WAL: wal}, {HEAD: head},
+               {**valid, HEAD: head[:-1]}, {**valid, WAL: wal[:-1]},
+               {**valid, WAL: wal + bytes(32 * 40 + 1)},
+               {**valid, WAL: wal[:-1] + bytes([wal[-1] ^ 1])},
+               {**valid, HEAD: image(identity=90, ends=[3, 4, 6])[HEAD]},
+               image((*HISTORY[:5], (17, 7, 42)), ends=[3, 4, 5, 6]),
+               image(ends=[3, 4, 5]))
+        for index, files in enumerate(bad):
+            with self.subTest(index=index):
+                root, destination = self.fixture(str(index), online, files)
+                self.invoke(root, online, success=False)
+                self.assertFalse(destination.exists())
+                self.assertFalse((root / STAGE).exists())
+        root, destination = self.fixture("torn", online, {**valid, WAL: wal + bytes(31)})
+        self.invoke(root, online)
+        self.assertEqual(contents(destination), valid)
+
+    def test_online_destination_failures_leave_source_untouched(self):
+        valid = image(ends=[3, 4, 6])
+        for fault in ("WE", "HE", "PB", "PE", "PA", "DE"):
+            with self.subTest(fault=fault):
+                root, destination = self.fixture(fault, online, valid)
+                self.invoke(root, online, fault=fault)
+                if fault in ("PA", "DE"):
+                    self.assertEqual(contents(destination), valid)
+                else:
+                    self.assertFalse(destination.exists())
 
     def test_grouped_history_cannot_be_split_or_downgraded(self):
         live = self.root / "grouped"
@@ -408,7 +516,7 @@ class IndexedBackup(unittest.TestCase):
         # Sixteen versions per key at both independent capacity boundaries.
         history = [(i % 4096, i // 4096 + 1, i % 7) for i in range(65536)]
         grouped_full = image(history, ends=range(32, 65537, 32))
-        for operation in (backup, restore):
+        for operation in (backup, online, restore):
             root, destination = self.fixture(operation.parent.name + "-grouped", operation, grouped_full, b"65536")
             self.invoke(root, operation)
             self.assertEqual(contents(destination), grouped_full)
@@ -436,7 +544,9 @@ if __name__ == "__main__":
     import anchored_objects as transfer
     sys.path.pop(0)
     from resident import serve
-    from test_pg_current import decode_error, one, query, rows, startup
+    from test_generations import wait_stopped
+    from test_pg_current import cycle, decode_error, one, packet, query, rows, startup
+    from test_updates import connect
     from test_pg_indexed import grouped, insert
     from unit_report import native_main
     from word_oracle import xxh64
@@ -452,4 +562,5 @@ if __name__ == "__main__":
     initializer = out / "init_anchored" / "program"
     backup = out / "backup_anchored" / "program"
     restore = out / "restore_anchored" / "program"
+    online = out / "backup_online" / "program"
     native_main(argv=[__file__])

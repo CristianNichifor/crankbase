@@ -18,17 +18,39 @@ import "row:transaction"
 // Trusted loopback only. The writer holds ROW.WRITER throughout recovery
 // and serving. No statement other than COMMIT changes the published state.
 const BATCH: usize = 16
+const SAVEPOINTS: usize = 16
+const NAME_BYTES: usize = 63
+
+// Staging appends one change per distinct key. A prefix length therefore
+// captures all visible local writes without copying a batch or publishing.
+type Savepoint {
+    count: usize
+    length: usize
+    name: [NAME_BYTES]u8
+}
+
+fn blank_mark() -> Savepoint {
+    return Savepoint { count: 0, length: 0, name: [NAME_BYTES]u8 { repeat 0 } }
+}
+
 type Tx {
     active: bool
     aborted: bool
     snapshot: u64
     count: usize
     changes: [BATCH]index.Change
+    depth: usize
+    marks: [SAVEPOINTS]Savepoint
 }
 
 fn idle() -> Tx {
     let blank = index.Change { key: 0, value: 0, deleted: false }
-    return Tx { active: false, aborted: false, snapshot: 0, count: 0, changes: [BATCH]index.Change { repeat blank } }
+    let mark = blank_mark()
+    return Tx {
+        active: false, aborted: false, snapshot: 0, count: 0,
+        changes: [BATCH]index.Change { repeat blank },
+        depth: 0, marks: [SAVEPOINTS]Savepoint { repeat mark },
+    }
 }
 
 type Engine {
@@ -142,11 +164,64 @@ fn point(state: ref index.State, tx: ref Tx, grant: ref query_context.QueryConte
     return try pgwire.ready(mut out, end)
 }
 
-fn boundary(text: []u8, keyword: []u8) -> bool {
-    mut at: usize = 0
-    if !sql.matches(sql.take(text, mut at), keyword) { return false }
+fn complete(text: []u8, start: usize) -> bool {
+    mut at = start
     let tail = sql.take(text, mut at)
     return tail.len == 0 or (tail == ";" and sql.take(text, mut at).len == 0)
+}
+
+fn savepoint(tx: mut Tx, command: []u8, text: []u8, start: usize, out: mut []u8) -> pgwire.WireError!usize {
+    mut at = start
+    let saving = sql.matches(command, "savepoint")
+    let rewind = sql.matches(command, "rollback")
+    if tx.aborted and !rewind { return try pg_current.pg_error(mut out, "25P02", "transaction aborted") }
+    if rewind and !sql.matches(sql.take(text, mut at), "to") {
+        return try pg_current.pg_error(mut out, "42601", "expected ROLLBACK TO")
+    }
+    if !saving {
+        let before = at
+        if !sql.matches(sql.take(text, mut at), "savepoint") { at = before }
+    }
+    let name = sql.take(text, mut at)
+    if name.len == 0 or !complete(text, at) { return try pg_current.pg_error(mut out, "42601", "expected one savepoint name") }
+    if name.len > NAME_BYTES { return try pg_current.pg_error(mut out, "42622", "savepoint name too long") }
+    mut mark = blank_mark()
+    for i in 0..name.len {
+        mut c = name[i]
+        if c >= 'A' and c <= 'Z' { c += 32 }
+        if c != '_' and !(c >= 'a' and c <= 'z') and !(i > 0 and c >= '0' and c <= '9') {
+            return try pg_current.pg_error(mut out, "42601", "invalid savepoint name")
+        }
+        mark.name[i] = c
+    }
+    if !tx.active { return try pg_current.pg_error(mut out, "25000", "BEGIN required") }
+    if saving {
+        if tx.depth == SAVEPOINTS { return try pg_current.pg_error(mut out, "54000", "savepoint capacity exceeded") }
+        mark.length = name.len
+        mark.count = tx.count
+        tx.marks[tx.depth] = mark
+        tx.depth += 1
+        return try done(mut out, "SAVEPOINT\x00")
+    }
+
+    // The newest matching name shadows older ones. Both operations remove
+    // younger marks. Only ROLLBACK TO keeps the named mark for another use.
+    mut depth = tx.depth
+    while depth > 0 {
+        depth -= 1
+        let prior = tx.marks[depth]
+        if sql.matches(name, prior.name[0..prior.length]) {
+            if rewind {
+                tx.count = prior.count
+                tx.depth = depth + 1
+                tx.aborted = false
+                return try done(mut out, "ROLLBACK\x00")
+            }
+            tx.depth = depth
+            return try done(mut out, "RELEASE\x00")
+        }
+    }
+    return try pg_current.pg_error(mut out, "3B001", "unknown savepoint")
 }
 
 impl pg_current.Session for Engine {
@@ -168,15 +243,23 @@ impl pg_current.Session for Engine {
         for c in text { if c == 0 { return try pg_current.pg_error(mut out, "08P01", "invalid query frame") } }
         let slot = self.peer
         mut tx = self.sessions[slot]
-        if boundary(text, "rollback") or boundary(text, "commit") {
+        mut cursor: usize = 0
+        let command = sql.take(text, mut cursor)
+        let rollback = sql.matches(command, "rollback")
+        if (rollback or sql.matches(command, "commit")) and complete(text, cursor) {
             self.sessions[slot] = idle()
             if !tx.active { return try pg_current.pg_error(mut out, "25000", "no active transaction") }
-            if tx.aborted or boundary(text, "rollback") { return try done(mut out, "ROLLBACK\x00") }
+            if tx.aborted or rollback { return try done(mut out, "ROLLBACK\x00") }
             return try commit(mut self, ref folder, tx, mut out)
+        }
+        if rollback or sql.matches(command, "savepoint") or sql.matches(command, "release") {
+            let end = try savepoint(mut tx, command, text, cursor, mut out)
+            self.sessions[slot] = tx
+            return end
         }
         if tx.aborted { return try pg_current.pg_error(mut out, "25P02", "transaction aborted") }
         if !tx.active { tx.snapshot = self.state.sequence }
-        if boundary(text, "begin") {
+        if sql.matches(command, "begin") and complete(text, cursor) {
             if tx.active { return try pg_current.pg_error(mut out, "25001", "transaction already active") }
             tx.active = true
             self.sessions[slot] = tx

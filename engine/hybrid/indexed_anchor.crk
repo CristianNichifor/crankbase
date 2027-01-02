@@ -156,6 +156,29 @@ pub fn load_grouped(folder: ref host.DirectoryAccess) -> AnchorError!Prefix {
 fn load_bounded(folder: ref host.DirectoryAccess, allow_grouped: bool) -> AnchorError!Prefix {
     let bound = try read_head(ref folder)
     if bound.grouped and !allow_grouped { fail AnchorError.InvalidAnchor }
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "ANCHORED.WAL")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    let actual = try fs.size(ref file)
+    return try read_committed(mut file, ref bound, actual, false)
+}
+
+// The anchored writer only appends and atomically replaces HEAD. Open the
+// WAL first and measure its length before pinning one immutable HEAD inode.
+// New batches can finish between that pin and the eventual WAL read.
+pub fn capture_grouped(folder: ref host.DirectoryAccess) -> AnchorError!Prefix {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "ANCHORED.WAL")
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    let before = try fs.size(ref file)
+    let bound = try read_head(ref folder)
+    if !bound.grouped { fail AnchorError.InvalidAnchor }
+    return try read_committed(mut file, ref bound, before, true)
+}
+
+fn read_committed(file: mut host.FileAccess, bound: ref Boundary, before: u64, online: bool) -> AnchorError!Prefix {
     mut rows: usize = 1
     if bound.grouped {
         rows = BATCH_LIMIT
@@ -163,16 +186,16 @@ fn load_bounded(folder: ref host.DirectoryAccess, allow_grouped: bool) -> Anchor
             if marked(bound.ends, i) { fail AnchorError.InvalidAnchor }
         }
     }
-    mut heap = system_allocator()
-    let name = try path.parse(mut heap, "ANCHORED.WAL")
-    mut file = try dir.open_read(ref folder, ref name)
-    defer fs.discard(move file)
-    let actual = try fs.size(ref file)
     let committed = length(bound.high)
-    // At most one append can be in flight. Never promote it on recovery.
-    if actual < committed or actual > committed + (rows * RECORD) as u64 or actual > length(LIMIT) {
+    // Only one append may be in flight at the earlier sample. Later growth
+    // can span many batches. Never adopt those bytes or authorize trimming
+    // them from an online snapshot.
+    mut actual = before
+    if online { actual = try fs.size(ref file) }
+    if before > committed + (rows * RECORD) as u64 or actual < before or actual < committed or actual > length(LIMIT) {
         fail AnchorError.InvalidAnchor
     }
+    mut heap = system_allocator()
     mut data = try buffer.fill(mut heap, committed as usize, 0 as u8)
     try fs.read_exact(mut file, mut data)
     try check_header(data, bound.id)
@@ -196,7 +219,7 @@ fn load_bounded(folder: ref host.DirectoryAccess, allow_grouped: bool) -> Anchor
         }
     }
     if pending != 0 or hash != bound.digest { fail AnchorError.InvalidAnchor }
-    return Prefix { bound, data: move data, repair: actual != committed }
+    return Prefix { bound, data: move data, repair: !online and actual != committed }
 }
 
 // Call only after semantic replay. A crash during repair leaves either the
