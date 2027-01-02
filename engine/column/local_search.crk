@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module local_search
+import "core:utf8"
+
+pub const TERM_BYTES: usize = 63
+
+pub error SearchError {
+    BadDocument = "document slot must be in 0..63",
+    Occupied = "document slot already indexed",
+    InvalidText = "expected UTF-8",
+    BadQuery = "expected one nonempty token",
+    LongToken = "token exceeds 63 bytes",
+    Full = "term dictionary full",
+}
+
+pub type Term {
+    bytes: [TERM_BYTES]u8
+    length: u8
+    docs: u64
+}
+
+pub type LocalIndex {
+    used: usize
+    docs: u64
+    terms: mut []Term
+}
+
+pub fn blank() -> Term {
+    return Term { bytes: [TERM_BYTES]u8 { repeat 0 }, length: 0, docs: 0 }
+}
+
+pub fn empty_index(storage: mut []Term) -> LocalIndex {
+    return LocalIndex { used: 0, docs: 0, terms: storage }
+}
+
+fn constituent(byte: u8) -> bool {
+    return (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or (byte >= '0' and byte <= '9') or byte >= 128
+}
+
+fn canonical(token: []u8) -> SearchError!Term {
+    if token.len > TERM_BYTES { fail SearchError.LongToken }
+    mut term = blank()
+    term.length = token.len as u8
+    for i in 0..token.len {
+        let byte = token[i]
+        if byte >= 'A' and byte <= 'Z' {
+            term.bytes[i] = byte + 32
+        } else {
+            term.bytes[i] = byte
+        }
+    }
+    return term
+}
+
+// Lexicographic order puts all completions next to the exact term.
+fn compare(left: ref Term, right: ref Term) -> i32 {
+    for i in 0..(right.length as usize) {
+        if i >= left.length as usize or left.bytes[i] < right.bytes[i] { return -1 }
+        if left.bytes[i] > right.bytes[i] { return 1 }
+    }
+    if left.length > right.length { return 1 }
+    return 0
+}
+
+fn lower_bound(index: LocalIndex, key: ref Term) -> usize {
+    mut low: usize = 0
+    mut high = index.used
+    while low < high {
+        let mid = low + (high - low) / 2
+        if compare(ref index.terms[mid], ref key) < 0 {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    return low
+}
+
+fn post(index: mut LocalIndex, key: ref Term, bit: u64) -> SearchError!void {
+    let at = lower_bound(index, ref key)
+    if at < index.used and compare(ref index.terms[at], ref key) == 0 {
+        index.terms[at].docs |= bit
+        return
+    }
+    if index.used == index.terms.len { fail SearchError.Full }
+    mut end = index.used
+    while end > at {
+        index.terms[end] = index.terms[end - 1]
+        end -= 1
+    }
+    index.terms[at] = key
+    index.terms[at].docs = bit
+    index.used += 1
+}
+
+// Used both for explicit deletion and rollback of an uncommitted slot.
+fn erase(index: mut LocalIndex, bit: u64) {
+    mut kept: usize = 0
+    for i in 0..index.used {
+        index.terms[i].docs &= ~bit
+        if index.terms[i].docs != 0 {
+            if kept != i { index.terms[kept] = index.terms[i] }
+            kept += 1
+        }
+    }
+    for i in kept..index.used { index.terms[i] = blank() }
+    index.used = kept
+    index.docs &= ~bit
+}
+
+pub fn remove_document(index: mut LocalIndex, slot: usize) -> SearchError!bool {
+    if slot >= 64 { fail SearchError.BadDocument }
+    let bit = (1 as u64) << (slot as u64)
+    if (index.docs & bit) == 0 { return false }
+    erase(mut index, bit)
+    return true
+}
+
+fn tokenize(index: mut LocalIndex, bit: u64, data: []u8) -> SearchError!void {
+    mut i: usize = 0
+    while i < data.len {
+        if !constituent(data[i]) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < data.len and constituent(data[i]) { i += 1 }
+        let key = try canonical(data[start..i])
+        try post(mut index, ref key, bit)
+    }
+}
+
+pub fn add_document(index: mut LocalIndex, slot: usize, data: []u8) -> SearchError!void {
+    if slot >= 64 { fail SearchError.BadDocument }
+    let bit = (1 as u64) << (slot as u64)
+    if (index.docs & bit) != 0 { fail SearchError.Occupied }
+    utf8.validate(data) catch fail SearchError.InvalidText
+    tokenize(mut index, bit, data) catch |why| {
+        erase(mut index, bit)
+        fail why
+    }
+    index.docs |= bit
+}
+
+pub fn prefix_documents(index: LocalIndex, prefix: []u8) -> SearchError!u64 {
+    if prefix.len == 0 { fail SearchError.BadQuery }
+    utf8.validate(prefix) catch fail SearchError.InvalidText
+    for byte in prefix { if !constituent(byte) { fail SearchError.BadQuery } }
+    let key = try canonical(prefix)
+    let first = lower_bound(index, ref key)
+    mut hits: u64 = 0
+    for i in first..index.used {
+        if index.terms[i].length < key.length { break }
+        for j in 0..prefix.len {
+            if index.terms[i].bytes[j] != key.bytes[j] { return hits }
+        }
+        hits |= index.terms[i].docs
+    }
+    return hits
+}
+
+fn rejects_document(index: mut LocalIndex, slot: usize, data: []u8, expected: SearchError) -> bool {
+    add_document(mut index, slot, data) catch |why| { return why == expected }
+    return false
+}
+
+fn rejects_prefix(index: LocalIndex, prefix: []u8, expected: SearchError) -> bool {
+    let _ = prefix_documents(index, prefix) catch |why| { return why == expected }
+    return false
+}
+
+test "prefix union folds ASCII, suppresses repeats and supports intersection" {
+    let zero = blank()
+    mut storage = [16]Term { repeat zero }
+    mut index = empty_index(mut storage)
+    try add_document(mut index, 0, "Zero MAIL Mailbox mail. Inbox")
+    try add_document(mut index, 1, "mailer: spam")
+    try add_document(mut index, 2, "email_inbox")
+    try add_document(mut index, 63, "mail")
+    let mask = try prefix_documents(index, "MaIL")
+    assert_equal(mask, ((1 as u64) << 63) | 3)
+    assert_equal(mask & (try prefix_documents(index, "in")), 1)
+    assert_equal(try prefix_documents(index, "mailb"), 1)
+    assert_equal(try prefix_documents(index, "maiLERS"), 0)
+    assert_equal(try prefix_documents(index, "box"), 0)
+    assert_equal(try prefix_documents(index, "zz"), 0)
+    assert_equal(try prefix_documents(index, "a"), 0)
+    assert(try remove_document(mut index, 0))
+    assert(!(try remove_document(mut index, 0)))
+    assert_equal(try prefix_documents(index, "mail"), ((1 as u64) << 63) | 2)
+    try add_document(mut index, 0, "archive")
+    assert_equal(try prefix_documents(index, "arch"), 1)
+    assert_equal(try prefix_documents(index, "in"), 4)
+}
+
+test "UTF-8 boundaries and empty document occupancy" {
+    let zero = blank()
+    mut storage = [8]Term { repeat zero }
+    mut index = empty_index(mut storage)
+    try add_document(mut index, 2, "Žilina 42")
+    try add_document(mut index, 3, "")
+    assert_equal(try prefix_documents(index, "ŽI"), 4)
+    assert_equal(try prefix_documents(index, "ži"), 0)
+    assert_equal(try prefix_documents(index, "42"), 4)
+    assert(rejects_document(mut index, 3, "new", SearchError.Occupied))
+    assert(rejects_document(mut index, 64, "new", SearchError.BadDocument))
+    let bad = [1]u8 { 195 }
+    assert(rejects_document(mut index, 4, bad, SearchError.InvalidText))
+    assert(rejects_prefix(index, bad, SearchError.InvalidText))
+    assert(rejects_prefix(index, "", SearchError.BadQuery))
+    assert(rejects_prefix(index, "a b", SearchError.BadQuery))
+    assert(rejects_prefix(index, "_", SearchError.BadQuery))
+    assert(try remove_document(mut index, 3))
+}
+
+test "long token rolls back earlier terms and allows retry" {
+    let zero = blank()
+    mut storage = [8]Term { repeat zero }
+    mut index = empty_index(mut storage)
+    let maximum = [63]u8 { repeat 'q' }
+    let long = [64]u8 { repeat 'q' }
+    try add_document(mut index, 0, maximum)
+    assert_equal(try prefix_documents(index, maximum), 1)
+    assert(rejects_document(mut index, 1, "before 0123456789012345678901234567890123456789012345678901234567890123", SearchError.LongToken))
+    assert(rejects_prefix(index, long, SearchError.LongToken))
+    assert_equal(try prefix_documents(index, "be"), 0)
+    try add_document(mut index, 1, "after")
+    assert_equal(try prefix_documents(index, "after"), 2)
+}
+
+test "full dictionary unwinds shared and unique postings, then reuses capacity" {
+    let zero = blank()
+    mut storage = [128]Term { repeat zero }
+    mut index = empty_index(mut storage)
+    mut text = [381]u8 { repeat ' ' }
+    for i in 0..127 {
+        text[3 * i] = 'a' + ((i / 26) as u8)
+        text[3 * i + 1] = 'a' + ((i % 26) as u8)
+    }
+    try add_document(mut index, 0, text)
+    assert_equal(index.used, 127)
+    assert(rejects_document(mut index, 1, "aa a z", SearchError.Full))
+    assert_equal(index.used, 127)
+    assert_equal(try prefix_documents(index, "a"), 1)
+    assert_equal(try prefix_documents(index, "z"), 0)
+    try add_document(mut index, 1, "z z")
+    try add_document(mut index, 2, "aa")
+    assert_equal(index.used, 128)
+    assert(try remove_document(mut index, 0))
+    assert_equal(index.used, 2)
+    try add_document(mut index, 0, "new")
+    assert_equal(try prefix_documents(index, "a"), 4)
+    assert_equal(try prefix_documents(index, "z"), 2)
+}
+
+test "zero term budget accepts tokenless documents and rejects the first term" {
+    let zero = blank()
+    mut storage = [1]Term { repeat zero }
+    mut index = empty_index(mut storage[0..0])
+    try add_document(mut index, 0, "?!")
+    assert(rejects_document(mut index, 1, "x", SearchError.Full))
+    assert_equal(try prefix_documents(index, "x"), 0)
+    assert_equal(index.docs, 1)
+}
+
+test "all document slots match independently generated posting masks after deletions" {
+    let zero = blank()
+    mut storage = [8]Term { repeat zero }
+    mut index = empty_index(mut storage)
+    for slot in 0..64 {
+        mut data = [3]u8 { 'D', 'b', '0' }
+        data[2] += ((slot % 8) as u8)
+        try add_document(mut index, slot, data)
+    }
+    assert_equal(try prefix_documents(index, "db"), 0xffffffffffffffff)
+    for slot in 0..64 {
+        if slot % 3 == 0 { assert(try remove_document(mut index, slot)) }
+    }
+    for digit in 0..8 {
+        mut key = [3]u8 { 'd', 'B', '0' }
+        key[2] += (digit as u8)
+        mut expected: u64 = 0
+        for group in 0..8 {
+            let slot = 8 * group + digit
+            if slot % 3 != 0 { expected |= (1 as u64) << (slot as u64) }
+        }
+        assert_equal(try prefix_documents(index, key), expected)
+    }
+}

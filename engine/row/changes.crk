@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "base:mem"
+import "core:binary"
+import "core:host"
+import "core:io"
+import frame.{hash_bytes, hash_from}
+import index.{empty}
+import store.{LOG_BYTES, StoreError, read_head, recover}
+
+const MAGIC: u64 = 0x31444352
+const MAX_BATCHES: u64 = 32
+
+error FeedError {
+    include StoreError,
+    include mem.Error,
+    include io.ExactReadError,
+    InvalidRequest,
+    CursorGap,
+}
+
+fn word(data: []u8, at: usize) -> FeedError!u64 {
+    return try binary.read_u64(data, at, binary.Endian.Little)
+}
+
+// Only called on a completely recovered WAL. Each frame is one atomic batch.
+fn advance(log: []u8, start: usize, count: u64) -> FeedError!usize {
+    mut at = start
+    for i in 0..count as usize {
+        let size = try word(log, at + 16)
+        at += size as usize
+    }
+    return at
+}
+
+fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream) -> FeedError!void {
+    mut request = [40]u8 { repeat 0 }
+    mut received: usize = 0
+    try io.read_exact(ref input, mut request, mut received)
+    mut extra = [1]u8 { 0 }
+    if try io.read(ref input, mut extra) != 0 { fail FeedError.InvalidRequest }
+    if try word(request, 0) != MAGIC or try word(request, 32) != hash_bytes(request[0..32]) {
+        fail FeedError.InvalidRequest
+    }
+    let after = try word(request, 8)
+    let prefix = try word(request, 16)
+    let limit = try word(request, 24)
+    if limit == 0 or limit > MAX_BATCHES { fail FeedError.InvalidRequest }
+
+    let head = try read_head(ref folder)
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, LOG_BYTES, 0 as u8)
+    mut state = empty()
+    let prior = try recover(ref folder, head, mut data, mut state, "")
+    if after > head.sequence { fail FeedError.CursorGap }
+    let start = try advance(data[0..head.end], 0, after)
+    if hash_bytes(data[0..start]) != prefix { fail FeedError.CursorGap }
+    mut count = head.sequence - after
+    if count > limit { count = limit }
+    let end = try advance(data[0..head.end], start, count)
+    let payload = data[start..end]
+    let words = [5]u64 { MAGIC, head.sequence, after + count, hash_from(prefix, payload), payload.len as u64 }
+    mut reply = [48]u8 { repeat 0 }
+    for i in 0..words.len {
+        let used = try binary.write_u64(mut reply, i * 8, words[i], binary.Endian.Little)
+    }
+    let checksum = hash_from(hash_bytes(reply[0..40]), payload)
+    let written = try binary.write_u64(mut reply, 40, checksum, binary.Endian.Little)
+    try io.write_stream(ref output, reply)
+    if payload.len > 0 { try io.write_stream(ref output, payload) }
+}
+
+fn main(system: host.Host) -> i32 {
+    run(ref system.files, ref system.stdin, ref system.stdout) catch |why| {
+        if why == FeedError.CursorGap { return 2 }
+        return 1
+    }
+    return 0
+}
