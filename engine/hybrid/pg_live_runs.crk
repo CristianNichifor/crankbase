@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Trusted loopback simple-query fixture. All connections share one
+// serialized commit order over a pinned WINNERS file and its durable tail.
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "core:server"
+import "col:pgwire"
+import "col:query_context"
+import "col:sql"
+import live_runs.{Delta, Outcome, MAX_BIGINT, commit, recover}
+import pg_current.{Session, pg_error, pg_bind_error, pg_serve, starts}
+import pg_runs_sql.{read_point}
+import transport.{WIDTH}
+import winner_runs.{Snapshot, open_file, open_snapshot}
+
+type Live {
+    file: host.FileAccess
+    snapshot: Snapshot
+    delta: Delta
+    binding: query_context.Binding
+    grant: query_context.QueryContext
+    fatal: bool
+}
+
+impl Session for Live {
+    fn failed(self: ref Live) -> bool { return self.fatal }
+
+    fn execute_sql(self: mut Live, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+        if input.len == 0 or input[input.len - 1] != 0 { return try pg_error(mut out, "08P01", "invalid query frame") }
+        let text = input[0..input.len - 1]
+        for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
+        let snapshot = self.snapshot
+        if !starts(text, "insert") and !starts(text, "update") {
+            let tail = self.delta.tail
+            let grant = self.grant
+            let binding = self.binding
+            return try read_point(mut self.file, ref snapshot, ref tail, ref grant, binding, text, mut out)
+        }
+        let mutation = sql.bind_mutation(text) catch |why| { return try pg_bind_error(mut out, why) }
+        let columns = [3]usize { 0, 1, 2 }
+        query_context.check_write(ref self.grant, self.binding, mutation.key, columns) catch {
+            return try pg_error(mut out, "42501", "access denied")
+        }
+        if mutation.value > MAX_BIGINT or mutation.expected >= MAX_BIGINT {
+            return try pg_error(mut out, "22003", "out of BIGINT range")
+        }
+        mut delta = self.delta
+        let result = commit(ref folder, mut self.file, ref snapshot, mut delta, mutation) catch {
+            self.fatal = true
+            fail pgwire.WireError.Full
+        }
+        if result == Outcome.Conflict { return try pg_error(mut out, "40001", "row version conflict") }
+        if result == Outcome.Full { return try pg_error(mut out, "53300", "write capacity is full") }
+        self.delta = delta
+        mut tag: []u8 = "UPDATE 1\x00"
+        if mutation.expected == 0 { tag = "INSERT 0 1\x00" }
+        let end = try pgwire.message(mut out, 0, 'C', tag)
+        return try pgwire.ready(mut out, end)
+    }
+}
+
+fn release(session: Live) {
+    let file = move session.file
+    fs.discard(move file)
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "LIVE.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
+    let columns = [3]usize { 0, 1, 2 }
+    let grant = query_context.issue(binding, columns, columns, 0, MAX_BIGINT + 1) catch { return 1 }
+    mut file = open_file(ref folder) catch { return 3 }
+    let snapshot = open_snapshot(mut file) catch {
+        fs.discard(move file)
+        return 3
+    }
+    let delta = recover(ref folder, mut file, ref snapshot) catch {
+        fs.discard(move file)
+        return 3
+    }
+    mut session = Live { file: move file, snapshot, delta, binding, grant, fatal: false }
+    defer release(move session)
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    pg_serve(Live, mut door, clock, ref folder, mut session) catch { return 3 }
+    return 0
+}

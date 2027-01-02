@@ -83,3 +83,18 @@ resolve against the pinned file with an empty overlay. Opening validates
 the snapshot. Lookups read pages on demand. A metadata copy per query
 remains in this fixture. See the [native checks](../benchmarks/test_pg_runs.py)
 for the 65,539-key case and failures on damaged files.
+
+## Mutable SQL overlay
+
+Run live_runs_init once beside the dedicated store containing WINNERS,
+then open pg_live_runs on the same trusted host. LIVE.BASE binds the
+store to that snapshot. LIVE.WAL holds up to 256 sparse, conditional
+changes. Each commit replaces the entire tail and syncs the directory.
+The [SQL tests](../benchmarks/test_pg_live_runs.py) check separate peers
+and restart, including retries, NULLs, deleted winners and mismatched
+snapshot metadata. Once the tail fills, new changes receive 53300.
+
+The file set needs exclusive ownership. A complete rollback to an older
+valid tail for the same store is undetectable without an outside anchor.
+This experiment does not roll its tail into new runs or PAX segments.
+The 65,537-key test exercises point queries on a sparse index.
