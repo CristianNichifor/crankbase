@@ -219,3 +219,41 @@ exclusions. The [aggregate tests](../benchmarks/test_typed_aggregate.py)
 check the manifest bytes, parity with Python integers, skipped files
 and malformed statistics. The [publication tests](../benchmarks/test_typed_store.py)
 kill the writer on either side of the manifest rename.
+
+## Reopened typed predicate comparison
+
+The hosted [comparison](../benchmarks/typed_predicates.py) writes a
+four-column CBTP0003 page through the native publisher. An independent
+Python encoder checks every persisted byte. Fresh processes reopen the
+same page for four alternating pairs of direct and full-decode trials per
+predicate. Each trial runs four queries 128 times on resident bytes.
+
+| Column | Encoded form | Checks |
+| --- | --- | --- |
+| Account | Two-bit deltas | Four inclusive ranges over increasing values |
+| Label | UTF-8 dictionary | Empty, two present and one absent string, excluding NULL |
+| Score | Ten-bit unsigned words | Four inclusive ranges including zero with NULL placeholders |
+| Payload | Direct bytes | A sibling column that both paths must validate |
+
+The direct path calls the existing checked range or equality operator.
+The baseline calls the full checked unpacker on all four columns and then
+filters the materialized values. Each path validates the page checksum,
+catalog identity, every column extent, and canonical encodings on every
+query. Each returns a count and a 256-bit mask. Python checks every reply
+against the original logical rows. Separate correctness cases cover a
+65-row tail, truncation, damaged checksums and resealed invalid blocks.
+Both paths must reject damage without output, including in another column.
+
+The receipt in `typed-predicates.json` records process order, elapsed
+nanoseconds, binary and page digests, and result digests. The summary
+divides median full-decode time by median direct time for equal work.
+The clock covers validation, execution and assembling replies. It excludes
+process startup, allocation, file access and stdout. These numbers apply
+to the four-column in-memory query after reopening. They do not measure
+cold storage, a 1,500-column scan or decimal floating-point predicates.
+The shared executable allocates both buffers under a 16 MiB heap limit.
+
+For correctness alone, build `catalog_tool`, `typed_page` and
+`typed_predicates` under `$out/<name>/program` as in the tests workflow
+and run `python3 benchmarks/typed_predicates.py ../crank-lang "$out"`.
+The workflow adds a receipt path to enable timing.

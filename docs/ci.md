@@ -344,3 +344,20 @@ A p99 target can be met over the offered schedule despite incomplete
 coverage. Require the coverage table alongside the latency table when
 judging interference. Full file coverage alone does not establish that
 the worker keeps up with a sustained stream of new generations.
+
+## Short write and predicate trials
+
+Engine tests seal two additional receipts for diagnosis. Replay the
+archive with the same engine revision as the workflow.
+
+- `cbj2-rates.json` contains 64-peer CBJ2 trials at 1,600, 3,200,
+  6,400 and 12,800 scheduled writes per second, then repeats the rates
+  in reverse. Each trial starts empty and submits eight waves. Check
+  driver lag, send-to-reply time and outstanding requests together.
+  A short burst cannot establish steady-state capacity. This measure
+  includes every scheduled write through drain and verifies restart
+  and exact retries. CPU placement comes from the runner's topology.
+- `typed-predicates.json` compares direct predicates and full unpack
+  on the same persisted [typed page](catalog.md). Timing excludes
+  opening the file. The result hashes cover every count and selection
+  mask. Interpret each predicate independently.
