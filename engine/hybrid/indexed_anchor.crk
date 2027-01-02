@@ -26,14 +26,14 @@ fn length(high: u64) -> u64 {
     return HEADER as u64 + high * RECORD as u64
 }
 
-fn chain(previous: u64, record: []u8) -> u64 {
+pub fn chain(previous: u64, record: []u8) -> u64 {
     mut block = [8 + RECORD]u8 { repeat 0 }
     bytes.write_le(u64, mut block, 0, previous)
     for i in 0..RECORD { block[8 + i] = record[i] }
     return digest64(block)
 }
 
-fn publish_head(folder: ref host.DirectoryAccess, bound: Boundary) -> AnchorError!void {
+pub fn publish_head(folder: ref host.DirectoryAccess, bound: Boundary) -> AnchorError!void {
     mut data = [HEAD]u8 { repeat 0 }
     mut magic: []u8 = "CBIH0001"
     if bound.grouped { magic = "CBIG0001" }

@@ -456,6 +456,11 @@ jobs:
           python3 benchmarks/test_pg_current.py ../crank-lang "$out"
           python3 benchmarks/test_pg_indexed.py ../crank-lang "$out"
           python3 benchmarks/test_pg_anchored.py ../crank-lang "$out"
+          for entry in backup_anchored restore_anchored; do
+            ../crank-lang/crank build engine/hybrid/${entry}.crk --target native --release --memory-limit 8MiB -o "$out/$entry"
+            clang -std=gnu11 -O1 "$out/$entry/module.c" benchmarks/indexed_backup_gate.c -Wl,--wrap=renameat -Wl,--wrap=fsync -lm -o "$out/$entry/gate"
+          done
+          python3 benchmarks/test_indexed_backup.py ../crank-lang "$out"
           python3 benchmarks/test_pg_grouped.py ../crank-lang "$out"
           python3 benchmarks/test_wide_sql.py ../crank-lang "$out/pg_wide/program"
           python3 benchmarks/test_wide_rotation.py ../crank-lang "$out"

@@ -189,11 +189,17 @@ pub fn open_grouped(folder: ref host.DirectoryAccess) -> StoreError!Store {
 }
 
 fn restore(folder: ref host.DirectoryAccess, prefix: ref Prefix) -> StoreError!Store {
+    let store = try replay_prefix(ref prefix)
+    try stabilize(ref folder, ref prefix)
+    return move store
+}
+
+// Backup validates the entire committed history without repairing the source.
+pub fn replay_prefix(prefix: ref Prefix) -> StoreError!Store {
     mut store = try empty_store(prefix.bound)
     for i in 0..prefix.bound.high as usize {
         let at = HEADER + i * RECORD
         try apply(mut store, prefix.data[at..at + RECORD])
     }
-    try stabilize(ref folder, ref prefix)
     return move store
 }

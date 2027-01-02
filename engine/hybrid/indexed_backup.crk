@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Offline single-directory publication for the bounded anchored fixture.
+module indexed_backup
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+import indexed_anchor.{Boundary, Prefix, HEADER, RECORD, chain, load_prefix, publish_head}
+import indexed_store.{StoreError, open_store, replay_prefix}
+import xxh64.{digest64}
+
+// Canonical decimal, optional final LF, bounded by the five-digit WAL limit.
+fn requested(root: ref host.DirectoryAccess) -> StoreError!u64 {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "RESTORE.LSN")
+    mut file = try dir.open_read(ref root, ref name)
+    defer fs.discard(move file)
+    let size = try fs.size(ref file)
+    if size == 0 or size > 6 { fail StoreError.Invalid }
+    mut data = [6]u8 { repeat 0 }
+    mut end = size as usize
+    try fs.read_exact(mut file, mut data[0..end])
+    if data[end - 1] == '\n' { end -= 1 }
+    if end == 0 or end > 5 or (end > 1 and data[0] == '0') { fail StoreError.Invalid }
+    mut high: u64 = 0
+    for byte in data[0..end] {
+        if byte < '0' or byte > '9' { fail StoreError.Invalid }
+        high = high * 10 + (byte - '0') as u64
+    }
+    return high
+}
+
+fn check_target(root: ref host.DirectoryAccess, destination: ref path.Path) -> StoreError!void {
+    let target = dir.open_dir(ref root, ref destination) catch |why| {
+        if why == fs.Error.NotFound { return }
+        fail why
+    }
+    defer dir.discard(move target)
+    mut heap = system_allocator()
+    let entries = try dir.entries(ref target, mut heap)
+    if dir.count(entries) != 0 { fail StoreError.Invalid }
+}
+
+fn select_prefix(prefix: ref Prefix, high: u64) -> StoreError!Boundary {
+    if high > prefix.bound.high { fail StoreError.Invalid }
+    if high == prefix.bound.high { return prefix.bound }
+    mut digest = digest64(prefix.data[0..HEADER])
+    for i in 0..high as usize {
+        let at = HEADER + i * RECORD
+        digest = chain(digest, prefix.data[at..at + RECORD])
+    }
+    return Boundary { id: prefix.bound.id, high, digest, grouped: false }
+}
+
+fn stage(folder: ref host.DirectoryAccess, prefix: ref Prefix, bound: Boundary) -> StoreError!void {
+    mut heap = system_allocator()
+    let wal = try path.parse(mut heap, "ANCHORED.WAL")
+    let length = HEADER + bound.high as usize * RECORD
+    try dir.replace_file(ref folder, ref wal, prefix.data[0..length])
+    try dir.sync(ref folder)
+    try publish_head(ref folder, bound)
+    // Use the same on-disk reopen and row-version checks as pg_anchored.
+    let check = try open_store(ref folder, true)
+    if check.bound.id != bound.id or check.high != bound.high or check.bound.digest != bound.digest {
+        fail StoreError.Invalid
+    }
+}
+
+fn transfer(root: ref host.DirectoryAccess, source: ref host.DirectoryAccess, destination: ref path.Path, restore: bool) -> StoreError!void {
+    try check_target(ref root, ref destination)
+    // load_prefix rejects CBIG0001. Its records do not encode the
+    // publication boundaries needed to rule out a split batch.
+    let prefix = try load_prefix(ref source)
+    mut high = prefix.bound.high
+    mut heap = system_allocator()
+    if restore {
+        // A published backup has exactly two files plus our writer lock.
+        let entries = try dir.entries(ref source, mut heap)
+        if prefix.repair or dir.count(entries) != 3 { fail StoreError.Invalid }
+        high = try requested(ref root)
+    }
+    let bound = try select_prefix(ref prefix, high)
+    let verified = try replay_prefix(ref prefix)
+    if verified.high != prefix.bound.high { fail StoreError.Invalid }
+    let temporary = try path.parse(mut heap, "ANCHORED.STAGE")
+    try dir.create_dir(ref root, ref temporary)
+    let folder = try dir.open_dir(ref root, ref temporary)
+    defer dir.discard(move folder)
+    try stage(ref folder, ref prefix, bound)
+    // renameat cannot replace a nonempty directory. Keep both files out of
+    // the destination until validation, and report a failed parent sync.
+    try dir.rename(ref root, ref temporary, ref destination)
+    try dir.sync(ref root)
+}
+
+pub fn copy_anchored(root: ref host.DirectoryAccess, restore: bool) -> i32 {
+    mut heap = system_allocator()
+    mut from: []u8 = "store"
+    mut to: []u8 = "backup"
+    if restore {
+        from = "backup"
+        to = "store"
+    }
+    let name = path.parse(mut heap, from) catch { return 1 }
+    let destination = path.parse(mut heap, to) catch { return 1 }
+    let source = dir.open_dir(ref root, ref name) catch { return 1 }
+    defer dir.discard(move source)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
+    file_lock.acquire(ref source, ref lock) catch { return 2 }
+    defer file_lock.discard(ref source, ref lock)
+    transfer(ref root, ref source, ref destination, restore) catch { return 3 }
+    return 0
+}
