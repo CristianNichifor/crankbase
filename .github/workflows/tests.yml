@@ -213,6 +213,9 @@ jobs:
           done
           clang -std=gnu11 -O1 "$out/typed_page/module.c" benchmarks/typed_gate.c -Wl,--wrap=renameat -lm -o "$out/typed_page/gate"
           python3 benchmarks/test_typed_page.py ../crank-lang "$out"
+          ../crank-lang/crank build engine/column/typed_store.crk --target native --release --memory-limit 16MiB -o "$out/typed_store"
+          clang -std=gnu11 -O1 "$out/typed_store/module.c" benchmarks/typed_gate.c -Wl,--wrap=renameat -lm -o "$out/typed_store/gate"
+          python3 benchmarks/test_typed_store.py ../crank-lang "$out"
           python3 benchmarks/test_typed_filter.py ../crank-lang "$out"
           ../crank-lang/crank build engine/column/string_dictionary_tool.crk --target native --release --memory-limit 1MiB -o "$out/string_dictionary_tool"
           python3 benchmarks/test_string_dictionary.py ../crank-lang "$out"

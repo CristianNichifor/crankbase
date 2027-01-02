@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Fault PAGE replacement before and after the atomic rename boundary.
+// Fault PAGE or PAGES replacement before and after the atomic rename boundary.
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <signal.h>
@@ -15,7 +15,7 @@ static void die(void) {
 
 int __wrap_renameat(int from_dir, const char *from, int to_dir, const char *to) {
     const char *fault = getenv("CB_TYPED_PAGE_FAULT");
-    if (strcmp(to, "PAGE") != 0 || !fault || !*fault) {
+    if ((strcmp(to, "PAGE") != 0 && strcmp(to, "PAGES") != 0) || !fault || !*fault) {
         return __real_renameat(from_dir, from, to_dir, to);
     }
     if (strcmp(fault, "R") == 0) {

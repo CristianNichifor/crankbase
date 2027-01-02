@@ -223,6 +223,33 @@ pub fn filter_page(schema: ref Catalog, schema_hash: u64, page: []u8, predicate:
     return plan.selection
 }
 
+// A store accepts only adaptive pages. Check all blocks even for a
+// projection so an invalid sibling column cannot hide behind a valid one.
+pub fn verify_adaptive(schema: ref Catalog, schema_hash: u64, page: []u8) -> PageError!u64 {
+    let plan = try inspect_page(ref schema, schema_hash, page, NO_RANGE, 0, "")
+    if !plan.adaptive { fail PageError.BadHeader }
+    return plan.rows
+}
+
+pub fn project_adaptive(schema: ref Catalog, schema_hash: u64, page: []u8, id: u64, dest: mut []u8) -> PageError!usize {
+    let rows = try verify_adaptive(ref schema, schema_hash, page)
+    mut at = HEADER
+    for i in 0..schema.column_count {
+        let length = try read(page, at)
+        at += 8
+        let end = at + length as usize
+        if schema.columns[i].id == id {
+            let block = page[at..end]
+            if schema.columns[i].kind == ColumnType.U64 {
+                return decode_version(ref schema, block, mut dest, true) catch fail PageError.BadBlock
+            }
+            return text_decode(ref schema, block, mut dest) catch fail PageError.BadBlock
+        }
+        at = end
+    }
+    fail PageError.BadColumn
+}
+
 pub fn unpack(schema: ref Catalog, schema_hash: u64, page: []u8, dest: mut []u8) -> PageError!usize {
     let plan = try inspect_page(ref schema, schema_hash, page, NO_RANGE, 0, "")
     let body = page[HEADER..page.len - FOOTER]
