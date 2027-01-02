@@ -11,6 +11,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+if __package__:
+    from .word_oracle import xxh64
+else:
+    from word_oracle import xxh64
+
 
 WAL = "ANCHORED.WAL"
 HEAD = "ANCHORED.HEAD"
@@ -25,14 +30,14 @@ def sealed(data):
 
 
 def image(identity, history):
-    wal = struct.pack("<8sQQ", b"CBIW0001", identity, 1)
+    wal = bytearray(struct.pack("<8sQQ", b"CBIW0001", identity, 1))
     digest = xxh64(wal)
     for lsn, mutation in enumerate(history, 1):
         record = sealed(struct.pack("<4Q", lsn, *mutation))
         digest = xxh64(struct.pack("<Q", digest) + record)
         wal += record
     head = sealed(struct.pack("<8s5Q", b"CBIH0001", identity, 1, len(history), len(wal), digest))
-    return {WAL: wal, HEAD: head}
+    return {WAL: bytes(wal), HEAD: head}
 
 
 @unittest.skipUnless(__name__ == "__main__", "needs native anchored pgwire service")
@@ -243,7 +248,6 @@ if __name__ == "__main__":
     from test_pg_current import decode_error, one, packet, query, rows, startup
     from test_pg_indexed import grouped, insert
     from unit_report import native_main
-    from word_oracle import xxh64
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)

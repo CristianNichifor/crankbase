@@ -263,3 +263,44 @@ Exclusive directory ownership is required. Coordinated rollback of both
 files, or restoration of a valid head one record behind, requires an
 external trusted generation to detect. Keep this option isolated from
 CBJ2. Its extra publication barrier requires separate latency evidence.
+
+## Explicit grouped publication
+
+Run `init_anchored` once in a fresh store, then run `pg_grouped` with
+the same loopback grant as `pg_anchored`. Opening an existing anchored
+store with `pg_grouped` **permanently upgrades it**, even before the
+first write. Stop the ordinary writer first. The grouped service checks
+the existing history and repairs at most one outstanding record before
+atomically changing the checksummed ANCHORED.HEAD magic from CBIH0001
+to CBIG0001. It syncs the directory before serving clients.
+
+Only grouped recovery accepts CBIG0001. It can discard up to 32
+unpublished records (1,280 bytes) beyond the committed prefix. Ordinary
+anchored recovery and backup using the ordinary prefix reader refuse
+the grouped format. The WAL holds individual rows without historical
+batch boundaries, so restoring at an arbitrary LSN could split a batch.
+
+Send one statement per simple query. Each tuple supplies the key,
+expected version and new c2 value. On an empty store these statements
+insert two rows, then update both and return a published LSN of 4.
+
+```sql
+BATCH (17,0,7), (29,0,9);
+BATCH (17,1,8), (29,1,10);
+SELECT crank_lsn();
+```
+
+A batch contains 1 to 32 distinct keys. Expected version zero requests
+an insert. The server checks grants, versions, free slots and WAL
+capacity before appending anything. Exact retries of current values
+and resulting versions count towards the command tag but consume no
+new LSN. A conflict rejects the whole statement. New records get
+consecutive LSNs in tuple order and share one WAL sync and one durable
+HEAD publication. A lost reply leaves the result uncertain. Retry the
+same statement before issuing later writes to those keys.
+
+The endpoint also accepts ordinary indexed SQL. Each statement runs
+to completion before dispatching another client. The
+[native tests](../benchmarks/test_pg_grouped.py) cover explicit batches,
+capacity, interrupted publication and restart. Requests from separate
+connections remain independent.

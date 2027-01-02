@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Explicit single-statement groups. No waiting for other clients.
+import "core:dir"
+import "core:file_lock"
+import "core:format_digits"
+import "core:host"
+import "core:path"
+import "core:server"
+import "col:pgwire"
+import "col:sql"
+import indexed_anchor.{BATCH_LIMIT}
+import indexed_store.{Outcome, open_grouped, write_group}
+import pg_current.{Session, pg_error, pg_bind_error, starts, pg_serve, PG_CLIENTS}
+import pg_indexed.{Indexed}
+
+// BATCH (key,expected,value),... . Expected zero means insert.
+fn parse_batch(text: []u8, rows: mut []sql.Mutation) -> sql.SqlError!usize {
+    if text.len > sql.MAX_SQL_BYTES { fail sql.SqlError.TooLong }
+    mut at: usize = 0
+    if !sql.matches(sql.take(text, mut at), "batch") { fail sql.SqlError.Syntax }
+    mut count: usize = 0
+    while true {
+        if sql.take(text, mut at) != "(" { fail sql.SqlError.Syntax }
+        if count == BATCH_LIMIT or count == rows.len { fail sql.SqlError.TooLong }
+        let key = try sql.number(sql.take(text, mut at))
+        for i in 0..count {
+            if rows[i].key == key { fail sql.SqlError.Syntax }
+        }
+        if sql.take(text, mut at) != "," { fail sql.SqlError.Syntax }
+        let expected = try sql.number(sql.take(text, mut at))
+        if expected == int.max_value(u64) { fail sql.SqlError.Syntax }
+        if sql.take(text, mut at) != "," { fail sql.SqlError.Syntax }
+        let value = try sql.number(sql.take(text, mut at))
+        if sql.take(text, mut at) != ")" { fail sql.SqlError.Syntax }
+        rows[count] = sql.Mutation { key, expected, value }
+        count += 1
+        mut tail = sql.take(text, mut at)
+        if tail == "," { continue }
+        if tail == ";" { tail = sql.take(text, mut at) }
+        if tail.len != 0 { fail sql.SqlError.Syntax }
+        return count
+    }
+}
+
+type Grouped { inner: Indexed }
+
+impl Session for Grouped {
+    fn failed(self: ref Grouped) -> bool { return self.inner.store.fatal }
+
+    fn execute_sql(self: mut Grouped, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+        if !starts(input, "batch") { return try Session.execute_sql(mut self.inner, ref folder, input, mut out) }
+        if input[input.len - 1] != 0 { return try pg_error(mut out, "08P01", "invalid query frame") }
+        let text = input[0..input.len - 1]
+        for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
+        mut rows = [BATCH_LIMIT]sql.Mutation { repeat sql.Mutation { key: 0, expected: 0, value: 0 } }
+        let count = parse_batch(text, mut rows) catch |why| { return try pg_bind_error(mut out, why) }
+        let result = write_group(mut self.inner.store, ref folder, rows[0..count]) catch {
+            self.inner.store.fatal = true
+            fail pgwire.WireError.Full
+        }
+        if result == Outcome.Denied { return try pg_error(mut out, "42501", "access denied") }
+        if result == Outcome.Conflict { return try pg_error(mut out, "40001", "row version conflict") }
+        if result == Outcome.Full { return try pg_error(mut out, "53300", "write capacity is full") }
+        mut tag = [16]u8 { repeat 0 }
+        let pos = try pgwire.copy_bytes(mut tag, 0, "BATCH ")
+        let digits = format_digits.decimal_u64(mut tag, pos, count as u64) catch fail pgwire.WireError.Full
+        let end = try pgwire.message(mut out, 0, 'C', tag[0..pos + digits + 1])
+        return try pgwire.ready(mut out, end)
+    }
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "VERSIONS.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let store = open_grouped(ref folder) catch { return 3 }
+    mut query = Grouped { inner: Indexed { store: move store } }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { return 2 }
+    pg_serve(Grouped, mut door, clock, ref folder, mut query) catch { return 3 }
+    return 0
+}
+
+test "group tuples keep wire order and unsigned bounds" {
+    mut rows = [BATCH_LIMIT]sql.Mutation { repeat sql.Mutation { key: 0, expected: 0, value: 0 } }
+    let count = try parse_batch(" bAtCh (7,0,18446744073709551615), (3,1,0); ", mut rows)
+    assert(count == 2 and rows[0].key == 7 and rows[0].expected == 0)
+    assert(rows[0].value == int.max_value(u64))
+    assert(rows[1].key == 3 and rows[1].expected == 1 and rows[1].value == 0)
+}
+
+fn rejects(text: []u8, expected: sql.SqlError) -> bool {
+    mut rows = [BATCH_LIMIT]sql.Mutation { repeat sql.Mutation { key: 0, expected: 0, value: 0 } }
+    let count = parse_batch(text, mut rows) catch |why| { return why == expected }
+    return false
+}
+
+test "group rejects ambiguous, incomplete or overflowing mutations" {
+    assert(rejects("batch", sql.SqlError.Syntax))
+    assert(rejects("batch (2,1,4),(02,2,5)", sql.SqlError.Syntax))
+    assert(rejects("batch (2,1,4),", sql.SqlError.Syntax))
+    assert(rejects("batch (2,1,4); batch (3,0,1)", sql.SqlError.Syntax))
+    assert(rejects("batch (2,18446744073709551615,1)", sql.SqlError.Syntax))
+    assert(rejects("batch (2,1,18446744073709551616)", sql.SqlError.Overflow))
+}

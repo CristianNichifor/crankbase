@@ -13,10 +13,11 @@ import "core:path"
 import "col:query_context"
 import "col:sql"
 import hot_index.{Index, IndexError, create, size, lookup, publish}
-import indexed_anchor.{Boundary, AnchorError, RECORD, LIMIT, HEADER, commit, load_prefix, stabilize}
+import indexed_anchor.{Prefix, Boundary, AnchorError, RECORD, LIMIT, HEADER, BATCH_LIMIT, commit, commit_group, load_prefix, load_grouped, mark_grouped, stabilize}
 import transport.{WIDTH}
 import xxh64.{digest64}
 
+const GROUP_BYTES: usize = BATCH_LIMIT * RECORD
 pub const STRIDE: usize = 44
 pub const SLOTS: usize = 4096
 pub const KEY_LIMIT: u64 = 1000000
@@ -79,35 +80,67 @@ fn append(folder: ref host.DirectoryAccess, high: u64, record: []u8) -> StoreErr
 }
 
 pub fn write(store: mut Store, folder: ref host.DirectoryAccess, mutation: sql.Mutation) -> StoreError!Outcome {
+    let single = [1]sql.Mutation { mutation }
+    return try publish_rows(mut store, ref folder, single)
+}
+
+pub fn write_group(store: mut Store, folder: ref host.DirectoryAccess, mutations: []sql.Mutation) -> StoreError!Outcome {
+    if !store.bound.grouped or mutations.len == 0 or mutations.len > BATCH_LIMIT { fail StoreError.Invalid }
+    return try publish_rows(mut store, ref folder, mutations)
+}
+
+// Distinct keys let each conditional write compare against one published
+// snapshot. Exact retries require neither WAL space nor a fresh slot.
+fn publish_rows(store: mut Store, folder: ref host.DirectoryAccess, mutations: []sql.Mutation) -> StoreError!Outcome {
     let columns = [3]usize { 0, 1, 2 }
-    query_context.check_write(ref store.grant, store.binding, mutation.key, columns) catch { return Outcome.Denied }
-    let slot = locate(ref store, mutation.key)
-    let next = mutation.expected + 1
-    if slot == 0 {
-        if mutation.expected != 0 { return Outcome.Conflict }
-        if size(ref store.slots) == SLOTS { return Outcome.Full }
-    } else {
-        let at = (slot - 1) * STRIDE
-        let version = bytes.read_le(u64, store.latest, at + 28)
-        if version == next and bytes.read_le(u64, store.latest, at + 36) == mutation.value {
-            return Outcome.Written
+    for mutation in mutations {
+        query_context.check_write(ref store.grant, store.binding, mutation.key, columns) catch { return Outcome.Denied }
+    }
+    mut records = [GROUP_BYTES]u8 { repeat 0 }
+    mut used: usize = 0
+    mut slots = size(ref store.slots)
+    for i in 0..mutations.len {
+        let mutation = mutations[i]
+        for j in 0..i {
+            if mutations[j].key == mutation.key { return Outcome.Conflict }
         }
-        if version != mutation.expected { return Outcome.Conflict }
+        if mutation.expected == int.max_value(u64) { return Outcome.Conflict }
+        let slot = locate(ref store, mutation.key)
+        let next = mutation.expected + 1
+        if slot == 0 {
+            if mutation.expected != 0 { return Outcome.Conflict }
+            if slots == SLOTS { return Outcome.Full }
+            slots += 1
+        } else {
+            let at = (slot - 1) * STRIDE
+            let version = bytes.read_le(u64, store.latest, at + 28)
+            if version == next and bytes.read_le(u64, store.latest, at + 36) == mutation.value { continue }
+            if version != mutation.expected { return Outcome.Conflict }
+        }
+        if store.high + used as u64 >= LIMIT { return Outcome.Full }
+        let offset = used * RECORD
+        used += 1
+        bytes.write_le(u64, mut records, offset, store.high + used as u64)
+        bytes.write_le(u64, mut records, offset + 8, mutation.key)
+        bytes.write_le(u64, mut records, offset + 16, next)
+        bytes.write_le(u64, mut records, offset + 24, mutation.value)
+        let hash = digest64(records[offset..offset + 32])
+        bytes.write_le(u64, mut records, offset + 32, hash)
     }
-    if store.high == LIMIT { return Outcome.Full }
-    mut record = [RECORD]u8 { repeat 0 }
-    bytes.write_le(u64, mut record, 0, store.high + 1)
-    bytes.write_le(u64, mut record, 8, mutation.key)
-    bytes.write_le(u64, mut record, 16, next)
-    bytes.write_le(u64, mut record, 24, mutation.value)
-    let hash = digest64(record[0..32])
-    bytes.write_le(u64, mut record, 32, hash)
+    if used == 0 { return Outcome.Written }
+    let data = records[0..used * RECORD]
     if store.bound.id == 0 {
-        try append(ref folder, store.high, record)
+        try append(ref folder, store.high, data)
+    } else if used == 1 {
+        store.bound = try commit(ref folder, store.bound, data)
     } else {
-        store.bound = try commit(ref folder, store.bound, record)
+        store.bound = try commit_group(ref folder, store.bound, data)
     }
-    try apply(mut store, record)
+    // No dispatch can interleave with apply. Any failure terminates the
+    // session loop, leaving the published HEAD authoritative on restart.
+    for i in 0..used {
+        try apply(mut store, data[i * RECORD..(i + 1) * RECORD])
+    }
     return Outcome.Written
 }
 
@@ -124,13 +157,7 @@ fn empty_store(bound: Boundary) -> StoreError!Store {
 pub fn open_store(folder: ref host.DirectoryAccess, anchored: bool) -> StoreError!Store {
     if anchored {
         let prefix = try load_prefix(ref folder)
-        mut store = try empty_store(prefix.bound)
-        for i in 0..prefix.bound.high as usize {
-            let at = HEADER + i * RECORD
-            try apply(mut store, prefix.data[at..at + RECORD])
-        }
-        try stabilize(ref folder, ref prefix)
-        return move store
+        return try restore(ref folder, ref prefix)
     }
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "INDEXED.WAL")
@@ -145,11 +172,28 @@ pub fn open_store(folder: ref host.DirectoryAccess, anchored: bool) -> StoreErro
     defer fs.discard(move file)
     let length = try fs.size(ref file)
     if length % RECORD as u64 != 0 or length > LIMIT * RECORD as u64 { fail StoreError.Invalid }
-    mut store = try empty_store(Boundary { id: 0, high: 0, digest: 0 })
+    mut store = try empty_store(Boundary { id: 0, high: 0, digest: 0, grouped: false })
     mut record = [RECORD]u8 { repeat 0 }
     while store.high < length / RECORD as u64 {
         try fs.read_exact(mut file, mut record)
         try apply(mut store, record)
     }
+    return move store
+}
+
+pub fn open_grouped(folder: ref host.DirectoryAccess) -> StoreError!Store {
+    let prefix = try load_grouped(ref folder)
+    mut store = try restore(ref folder, ref prefix)
+    store.bound = try mark_grouped(ref folder, store.bound)
+    return move store
+}
+
+fn restore(folder: ref host.DirectoryAccess, prefix: ref Prefix) -> StoreError!Store {
+    mut store = try empty_store(prefix.bound)
+    for i in 0..prefix.bound.high as usize {
+        let at = HEADER + i * RECORD
+        try apply(mut store, prefix.data[at..at + RECORD])
+    }
+    try stabilize(ref folder, ref prefix)
     return move store
 }

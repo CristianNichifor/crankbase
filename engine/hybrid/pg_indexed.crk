@@ -63,7 +63,7 @@ fn read_current(store: ref Store, text: []u8, out: mut []u8) -> pgwire.WireError
     return try single(mut out, name[0..1 + digits], found, value)
 }
 
-type Indexed { store: Store }
+pub type Indexed { store: Store }
 
 impl Session for Indexed {
     fn failed(self: ref Indexed) -> bool { return self.store.fatal }

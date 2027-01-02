@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Linux test executable with a single client issuing one UPDATE after startup,
+// Linux test executable with a client issuing a mutation after startup,
 // or a fault during repair before the service accepts its first client.
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -34,6 +34,7 @@ static char before(char operation) {
     const char *fault = getenv("CB_ANCHORED_FAULT");
     if (!fault || fault[0] != operation) return 0;
     if (fault[1] == 'B') raise(SIGKILL);
+    if (fault[1] == 'P') raise(SIGSTOP);
     if (fault[1] == 'E') errno = EIO;
     return fault[1];
 }
@@ -88,6 +89,7 @@ int __wrap_fsync(int fd) {
 
 int __wrap_renameat(int from_dir, const char *from, int to_dir, const char *to) {
     const char *target = getenv("CB_ANCHORED_REPAIR") ? "ANCHORED.WAL" : "ANCHORED.HEAD";
+    if (active() && !strcmp(to, target)) directories = 0;
     char action = active() && !strcmp(to, target) ? before('P') : 0;
     if (action == 'E') return -1;
     int result = __real_renameat(from_dir, from, to_dir, to);
