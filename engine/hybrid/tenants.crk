@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+module tenants
 // Trusted loopback experiment. A numeric route selects a single-row fixture.
 // A tenant number identifies a store and grants no authentication.
 import "core:binary"
@@ -10,6 +11,7 @@ import "core:net_address"
 import "core:path"
 import "core:server"
 import layout.{HEAD_BYTES, HEADER_BYTES, SEED, encode, hash_from}
+import tenant_rule.{Quota, initial, check, OK, UNAVAILABLE}
 import store.{StoreError, read_head, recover}
 
 const CLIENTS: usize = 8
@@ -19,9 +21,12 @@ const WAL: usize = HEADER_BYTES + WIDTH * 8
 const PREFIX: usize = 16 + HEAD_BYTES
 const END: usize = PREFIX + WIDTH * 8
 const REQUEST: usize = 8
+const GUARDED: usize = 16
 const REPLY: usize = 40
 
 type Router {
+    quotas: Buffer(Quota)
+    request_bytes: usize
     heads: Buffer(u8)
     scratch: Buffer(u8)
     visited: usize
@@ -29,14 +34,14 @@ type Router {
 
 type Client {
     peer: server.Peer
-    request: [REQUEST]u8
+    request: [GUARDED]u8
     received: usize
     reply: [REPLY]u8
     sent: usize
 }
 
 fn blank(peer: server.Peer) -> Client {
-    return Client { peer, request: [REQUEST]u8 { repeat 0 }, received: 0, reply: [REPLY]u8 { repeat 0 }, sent: 0 }
+    return Client { peer, request: [GUARDED]u8 { repeat 0 }, received: 0, reply: [REPLY]u8 { repeat 0 }, sent: 0 }
 }
 
 // For one row HCP1 column strips are consecutive row values. Verify both
@@ -64,19 +69,17 @@ fn project(folder: ref host.DirectoryAccess, id: usize, column: usize, scratch: 
     return try binary.read_u64(data, PREFIX + 8 * column, binary.Endian.Little)
 }
 
-fn answer(root: ref host.DirectoryAccess, state: mut Router, client: mut Client) -> StoreError!void {
-    if client.request[0..4] != "CBT1" { fail StoreError.BadRequest }
-    let id = (try binary.read_u16(client.request, 4, binary.Endian.Little)) as usize
-    let column = (try binary.read_u16(client.request, 6, binary.Endian.Little)) as usize
-    if id == 0 or id > TENANTS or column >= WIDTH { fail StoreError.BadRequest }
+fn read_value(root: ref host.DirectoryAccess, id: usize, column: usize, scratch: mut []u8, current: mut []u8) -> StoreError!u64 {
     mut digits = [4]u8 { repeat 0 }
     let n = format_digits.decimal_u64(mut digits, 0, id as u64) catch fail StoreError.BadRequest
     mut heap = system_allocator()
     let name = try path.parse(mut heap, digits[0..n])
     let folder = try dir.open_dir(ref root, ref name)
     defer dir.discard(move folder)
-    mut current = [HEAD_BYTES]u8 { repeat 0 }
-    let value = try project(ref folder, id, column, mut state.scratch, mut current)
+    return try project(ref folder, id, column, mut scratch, mut current)
+}
+
+fn retain_head(state: mut Router, id: usize, current: []u8) -> StoreError!void {
     // An encoded CHM1 manifest never starts with zero. Pin the exact bytes
     // on first successful validation and refuse a replacement until restart.
     let at = (id - 1) * HEAD_BYTES
@@ -84,7 +87,46 @@ fn answer(root: ref host.DirectoryAccess, state: mut Router, client: mut Client)
         for i in 0..HEAD_BYTES { state.heads[at + i] = current[i] }
         state.visited += 1
     } else if state.heads[at..at + HEAD_BYTES] != current { fail StoreError.BadHead }
-    let words = [5]u64 { id as u64, column as u64, value, state.visited as u64, (state.visited * HEAD_BYTES) as u64 }
+}
+
+fn guarded(root: ref host.DirectoryAccess, state: mut Router, id: usize, column: usize, epoch: u64) -> [5]u64 {
+    // Error frames echo only request fields. Never expose global visit
+    // counters, other tenants' quotas or bytes from a previous reply.
+    mut words = [5]u64 { UNAVAILABLE, id as u64, column as u64, epoch, 0 }
+    let status = check(ref root, id, WIDTH, column, epoch, mut state.quotas[id - 1], true)
+    if status != OK {
+        words[0] = status
+        return words
+    }
+    mut current = [HEAD_BYTES]u8 { repeat 0 }
+    let value = read_value(ref root, id, column, mut state.scratch, mut current) catch return words
+    let final = check(ref root, id, WIDTH, column, epoch, mut state.quotas[id - 1], false)
+    if final != OK {
+        words[0] = final
+        return words
+    }
+    retain_head(mut state, id, current) catch return words
+    words[0] = OK
+    words[4] = value
+    return words
+}
+
+fn answer(root: ref host.DirectoryAccess, state: mut Router, client: mut Client) -> StoreError!void {
+    let id = (try binary.read_u16(client.request, 4, binary.Endian.Little)) as usize
+    let column = (try binary.read_u16(client.request, 6, binary.Endian.Little)) as usize
+    if id == 0 or id > TENANTS or column >= WIDTH { fail StoreError.BadRequest }
+    mut words = [5]u64 { repeat 0 }
+    if state.request_bytes == GUARDED {
+        if client.request[0..4] != "CBT2" { fail StoreError.BadRequest }
+        let epoch = try binary.read_u64(client.request, 8, binary.Endian.Little)
+        words = guarded(ref root, mut state, id, column, epoch)
+    } else {
+        if client.request[0..4] != "CBT1" { fail StoreError.BadRequest }
+        mut current = [HEAD_BYTES]u8 { repeat 0 }
+        let value = try read_value(ref root, id, column, mut state.scratch, mut current)
+        try retain_head(mut state, id, current)
+        words = [5]u64 { id as u64, column as u64, value, state.visited as u64, (state.visited * HEAD_BYTES) as u64 }
+    }
     for i in 0..words.len {
         let written = try binary.write_u64(mut client.reply, i * 8, words[i], binary.Endian.Little)
     }
@@ -92,11 +134,11 @@ fn answer(root: ref host.DirectoryAccess, state: mut Router, client: mut Client)
 
 fn step(door: mut server.Server, event: server.Event, client: mut Client, clock: time.Clock, root: ref host.DirectoryAccess, state: mut Router) -> server.Error!void {
     if event.expired { fail server.Error.Lost }
-    if client.received < REQUEST {
-        let n = try server.read(mut door, event.peer, mut client.request[client.received..])
+    if client.received < state.request_bytes {
+        let n = try server.read(mut door, event.peer, mut client.request[client.received..state.request_bytes])
         if n == 0 { fail server.Error.Lost }
         client.received += n
-        if client.received < REQUEST { return }
+        if client.received < state.request_bytes { return }
         answer(ref root, mut state, mut client) catch { fail server.Error.Lost }
         server.deadline(mut door, event.peer, time.now(clock) + time.from_seconds(30))
     }
@@ -135,7 +177,7 @@ fn serve(door: mut server.Server, clock: time.Clock, root: ref host.DirectoryAcc
                 clients[at] = idle
                 continue
             }
-            if stopping and clients[at].received < REQUEST {
+            if stopping and clients[at].received < state.request_bytes {
                 server.drop(mut door, event.peer)
                 clients[at] = idle
             }
@@ -144,7 +186,7 @@ fn serve(door: mut server.Server, clock: time.Clock, root: ref host.DirectoryAcc
             stopping = true
             server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
             for client in clients {
-                if client.received < REQUEST { server.drop(mut door, client.peer) }
+                if client.received < state.request_bytes { server.drop(mut door, client.peer) }
             }
         }
         if turn.incoming and !stopping {
@@ -165,17 +207,28 @@ fn serve(door: mut server.Server, clock: time.Clock, root: ref host.DirectoryAcc
     }
 }
 
-fn main(system: host.Host) -> i32 {
+pub(package) fn launch(system: host.Host, restricted: bool) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let root = dir.read_only(ref system.files) catch { return 1 }
     defer dir.discard(move root)
     let heads = buffer.fill(mut heap, TENANTS * HEAD_BYTES, 0 as u8) catch { return 1 }
     let scratch = buffer.fill(mut heap, WAL + END + 8, 0 as u8) catch { return 1 }
-    mut state = Router { heads: move heads, scratch: move scratch, visited: 0 }
+    mut count: usize = 0
+    mut request_bytes = REQUEST
+    if restricted {
+        count = TENANTS
+        request_bytes = GUARDED
+    }
+    let quotas = buffer.fill(mut heap, count, initial()) catch { return 1 }
+    mut state = Router { quotas: move quotas, request_bytes, heads: move heads, scratch: move scratch, visited: 0 }
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if server.capacity(door) == 0 or server.capacity(door) > CLIENTS { return 2 }
     serve(mut door, clock, ref root, mut state) catch { return 3 }
     return 0
+}
+
+fn main(system: host.Host) -> i32 {
+    return launch(move system, false)
 }

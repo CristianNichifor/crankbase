@@ -22,21 +22,27 @@ type Journal {
     latest: Buffer(u8)
     group: Buffer(u8)
     end: u64
+    data_only: bool
 }
 
-fn write_group(file: mut host.FileAccess, end: u64, data: []u8) -> OpenError!void {
+fn write_group(file: mut host.FileAccess, end: u64, data: []u8, data_only: bool) -> OpenError!void {
     if try fs.size(ref file) != end { fail OpenError.BadHistory }
-    if data.len != 0 { try fs.write(mut file, data) }
+    if data.len != 0 {
+        try fs.write(mut file, data)
+        // Unsupported hosts return false. A real barrier error must stop
+        // publication, even if a subsequent full sync might succeed.
+        if data_only and try fs.sync_data(mut file) { return }
+    }
     try fs.sync(mut file)
 }
 
-fn append(folder: ref host.DirectoryAccess, base: usize, end: u64, data: []u8) -> OpenError!void {
+fn append(folder: ref host.DirectoryAccess, base: usize, end: u64, data: []u8, data_only: bool) -> OpenError!void {
     mut heap = system_allocator()
     mut label: []u8 = "JOURNAL"
     if base != 0 { label = "JOURNAL.NEXT" }
     let name = try path.parse(mut heap, label)
     mut file = try dir.append(ref folder, ref name)
-    let written = write_group(mut file, end, data)
+    let written = write_group(mut file, end, data, data_only)
     let closed = fs.close(move file)
     try written
     try closed
@@ -60,37 +66,37 @@ impl Writer for Journal {
         if count == 0 { return high as u64 }
         let size = HEADER + count * REQUEST + FOOTER64
         seal_after(CBJ2, mut self.group[0..size], self.base, (high + 1) as u64, count) catch fail Failure.Storage
-        append(ref folder, self.base, self.end, self.group[0..size]) catch fail Failure.Storage
+        append(ref folder, self.base, self.end, self.group[0..size], self.data_only) catch fail Failure.Storage
         self.end += size as u64
         mark_synced(mut self.state) catch fail Failure.Storage
         return self.state.rows as u64
     }
 }
 
-fn reopen(folder: ref host.DirectoryAccess) -> OpenError!Journal {
+fn reopen(folder: ref host.DirectoryAccess, data_only: bool) -> OpenError!Journal {
     mut heap = system_allocator()
     mut latest = try buffer.fill(mut heap, REQUEST * KEYS, 0 as u8)
     mut versions = [KEYS]u64 { repeat 0 }
     let recovered = try restore(ref folder, mut versions, mut latest)
     // Establish the directory entry once. Re-sync before serving retries
     // because a previous writer may have exited after a complete write.
-    try append(ref folder, recovered.base, recovered.end, "")
+    try append(ref folder, recovered.base, recovered.end, "", false)
     try dir.sync(ref folder)
     let state = try from_journal(recovered.rows, recovered.base, versions)
     let group = try buffer.fill(mut heap, HEADER + REQUEST * GROUP + FOOTER64, 0 as u8)
-    return Journal { base: recovered.base, state, latest: move latest, group: move group, end: recovered.end }
+    return Journal { base: recovered.base, state, latest: move latest, group: move group, end: recovered.end, data_only }
 }
 
-fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess) -> OpenError!void {
+fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess, data_only: bool) -> OpenError!void {
     mut heap = system_allocator()
     let lock = try path.parse(mut heap, "VERSIONS.WRITER")
     try file_lock.acquire(ref folder, ref lock)
     defer file_lock.discard(ref folder, ref lock)
-    mut writer = try reopen(ref folder)
+    mut writer = try reopen(ref folder, data_only)
     try run(Journal, CLIENTS, mut writer, mut door, clock, ref folder)
 }
 
-pub fn launch(system: host.Host) -> i32 {
+pub(package) fn launch_with_sync(system: host.Host, data_only: bool) -> i32 {
     mut heap = system_allocator()
     let clock = time.monotonic(system)
     let name = path.parse(mut heap, "store") catch { return 1 }
@@ -99,8 +105,12 @@ pub fn launch(system: host.Host) -> i32 {
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)
     if server.capacity(door) == 0 or server.capacity(door) > CLIENTS or server.capacity(door) > GROUP { return 2 }
-    serve(mut door, clock, ref folder) catch { return 3 }
+    serve(mut door, clock, ref folder, data_only) catch { return 3 }
     return 0
+}
+
+pub fn launch(system: host.Host) -> i32 {
+    return launch_with_sync(move system, false)
 }
 
 fn main(system: host.Host) -> i32 {

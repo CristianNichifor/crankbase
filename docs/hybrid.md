@@ -459,6 +459,32 @@ When a segment ends exactly on an interval boundary, the final file sync
 alone covers the last interval. These counts describe the calls issued by
 the exporter. Physical writeback and latency depend on the host.
 
+### Optional writeback hints
+
+Run [writeback_generation.crk](../engine/hybrid/writeback_generation.crk)
+as a separate paced exporter to request writeback of each completed
+1 MiB payload interval before the final slice. The first request covers
+file offsets [80, 1,048,656). A full 750 MiB export issues 749 requests
+if the host accepts all hints. The final segment sync covers the entire
+file, including the last interval and the header. Index sync, directory
+barriers, readback and publication follow the same path as the other
+exporters.
+
+The Linux host uses `sync_file_range` with `SYNC_FILE_RANGE_WRITE`.
+Submission can block. An accepted hint guarantees neither completion
+nor durability. If the host reports unsupported, the exporter stops
+issuing hints for this segment and continues with the final barriers.
+A writeback error or a failed final sync prevents manifest publication
+and journal reclamation. Retry with the sealed journal still in place.
+
+The [Linux correctness fixture](../benchmarks/test_generations.py)
+uses an eight-row generation with a full padded page. It checks the
+real host call, injected acceptance, interruption, unsupported requests,
+I/O errors and final barrier failure. It compares checkpoint bytes and
+replays acknowledged versions after reopening. The hosted paired latency
+trials still use their original exporter modes. This option has no
+measured latency benefit yet.
+
 ## Sparse update trial
 
 [delta_trial.crk](../engine/hybrid/delta_trial.crk) is a standalone

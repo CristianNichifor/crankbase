@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module tenant_rule
+// Trusted local control files. Epochs identify a budget shared by every
+// peer in this process. A route number or an epoch proves no identity.
+import "core:binary"
+import "core:dir"
+import "core:format_digits"
+import "core:fs"
+import "core:host"
+import "core:path"
+import layout.{hash_from, SEED}
+import store.{StoreError}
+
+pub const OK: u64 = 0
+pub const DENIED: u64 = 1
+pub const EXHAUSTED: u64 = 2
+pub const UNAVAILABLE: u64 = 3
+
+type Rule { epoch: u64, first: u64, limit: u64, budget: u64 }
+impl Equal for Rule from fields
+pub type Quota {
+    private rule: Rule
+    private remaining: u64
+    private blocked: bool
+}
+
+pub fn initial() -> Quota {
+    let rule = Rule { epoch: 0, first: 0, limit: 0, budget: 0 }
+    return Quota { rule, remaining: 0, blocked: true }
+}
+
+fn load(root: ref host.DirectoryAccess, id: usize, width: usize) -> StoreError!Rule {
+    mut name = [10]u8 { 'R', 'O', 'U', 'T', 'E', '.', 0, 0, 0, 0 }
+    let digits = format_digits.decimal_u64(mut name, 6, id as u64) catch fail StoreError.BadRequest
+    mut heap = system_allocator()
+    let target = try path.parse(mut heap, name[0..6 + digits])
+    mut file = try dir.open_read(ref root, ref target)
+    defer fs.discard(move file)
+    mut data = [56]u8 { repeat 0 }
+    if try fs.size(ref file) != data.len as u64 { fail StoreError.BadRequest }
+    try fs.read_exact(mut file, mut data)
+    let order = binary.Endian.Little
+    if try binary.read_u64(data, 0, order) != 0x31525443 or try binary.read_u64(data, 8, order) != id as u64 {
+        fail StoreError.BadRequest
+    }
+    if try binary.read_u64(data, 48, order) != hash_from(SEED, data[0..48]) { fail StoreError.BadRequest }
+    let rule = Rule {
+        epoch: try binary.read_u64(data, 16, order), first: try binary.read_u64(data, 24, order),
+        limit: try binary.read_u64(data, 32, order), budget: try binary.read_u64(data, 40, order),
+    }
+    if rule.epoch == 0 or rule.first > rule.limit or rule.limit > width as u64 { fail StoreError.BadRequest }
+    return rule
+}
+
+// Check the policy again before disclosing a value. A policy change can
+// discard an admitted result. It cannot bill a replacement generation.
+pub fn check(root: ref host.DirectoryAccess, id: usize, width: usize, column: usize, epoch: u64, quota: mut Quota, charge: bool) -> u64 {
+    let rule = load(ref root, id, width) catch {
+        quota.blocked = true
+        return DENIED
+    }
+    if rule.epoch > quota.rule.epoch {
+        quota.rule = rule
+        quota.remaining = rule.budget
+        quota.blocked = false
+    } else if rule != quota.rule {
+        quota.blocked = true
+    }
+    if quota.blocked or rule.epoch != epoch or rule.budget == 0 or column as u64 < rule.first or column as u64 >= rule.limit {
+        return DENIED
+    }
+    if charge {
+        if quota.remaining == 0 { return EXHAUSTED }
+        quota.remaining -= 1
+    }
+    return OK
+}

@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Request writeback every 1 MiB of paced PAX payload. Keep final barriers.
+import "core:host"
+import export_generation.{launch_writeback}
+
+fn main(system: host.Host) -> i32 {
+    return launch_writeback(move system)
+}

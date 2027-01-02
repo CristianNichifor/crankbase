@@ -203,6 +203,39 @@ There is no automatic repair. Loss of an entire final group can leave a
 valid shorter file. The first offline rotation preserves checkpoint ancestry. A separate
 durable high watermark for the active tail remains open.
 
+The optional [journal_data](../engine/hybrid/journal_data.crk) build
+uses Crank's `fs.sync_data` after appending a nonempty group to an
+established journal. On Linux this requests `fdatasync`, covering the
+file contents and metadata needed to retrieve them. A reported lack
+of support falls back to full `fs.sync`. An actual error stops the
+writer before any group reply. Both entry points perform a full file
+and directory sync on open, including after an uncertain append. The
+default writer keeps full file sync on each append. The journal bytes,
+retry rules, rotation and directory barriers are unchanged.
+
+[Linux checks](../benchmarks/test_journal_data.py) trace both writers,
+rebuild the groups observed with 64 clients, and exercise interrupted
+calls, unsupported operations, sync failures and exact retries. This
+experiment establishes call ordering and recovery in those tests.
+The ordinary CBJ2 throughput receipts still use full sync.
+
+The [hosted sync control](../benchmarks/cbj2_rates.py) compares native
+release binaries in full, data, data, full order. Each fresh store
+receives 64 setup inserts and 512 measured updates on one persistent
+connection. Waiting for each ACK before sending the next frame fixes
+commit order and group size. The four journal files must match the
+independently reconstructed SHA-256 before and after the opposite
+writer reopens each file and retries the latest version of every key.
+An offline scan must also recover every group without trailing bytes.
+
+The receipt records both executable hashes, CPU masks, raw round-trip
+times and repeated percentile summaries. Each sample begins immediately
+before sending the frame and ends after reading its ACK. Timing includes
+networking, scheduling and storage. This closed-loop trial measures the
+two release policies at one outstanding request. Use the scheduled
+64-peer trials for queueing and batch size under load. Only the separate
+instrumented tests trace individual barrier calls.
+
 The paired chunk trial uses fresh stores and 4,096 scheduled updates per
 run in CVM1, CBJ2, CBJ2, CVM1 order. Verify all 64 latest retries after
 restart and compare reconstructed file hashes. These short trials exclude
@@ -352,6 +385,66 @@ Replay verifies all responses, pinned occupancy and a constant descriptor
 count. Linux status and smaps_rollup use different accounting methods.
 Report the observations directly. Dividing RSS by tenant count cannot
 establish an incremental cost, especially with a preallocated table.
+
+### Optional CBT2 read admission
+
+The [guarded listener](../engine/hybrid/tenants_guarded.crk) is a
+separate trusted loopback experiment. It shares the single-row fixture,
+manifest pins, eight peer slots and read workspace with the CBT1
+implementation. It also reserves one quota record per possible route.
+The native layout uses 48 bytes per record, 49,152 bytes for 1,024
+routes. CBT1 occupancy measurements apply only to CBT1. Neither listener
+authenticates clients. Anyone who can reach CBT2 can submit any route
+and generation and consume its budget. Do not expose either listener
+to untrusted clients or offer CBT1 as a fallback for guarded stores.
+
+A trusted host publishes a [rule](../engine/hybrid/tenant_rule.crk)
+by atomically replacing ROUTE.1 through ROUTE.1024 beside the tenant
+directories. Each file contains seven little-endian u64 words in order.
+
+| Word | Meaning |
+| --- | --- |
+| 0 | Magic 0x31525443 (CTR1) |
+| 1 | Tenant ID matching the file name |
+| 2 | Nonzero policy generation |
+| 3 and 4 | Allowed columns in the half-open interval [first, limit), with 0 ≤ first ≤ limit ≤ 1,500 |
+| 5 | Maximum admitted store reads in this generation. Zero revokes access |
+| 6 | FNV-1a 64 checksum of the preceding 48 bytes for accidental corruption detection |
+
+Send a 16-byte request containing CBT2, little-endian u16 tenant ID,
+u16 column and u64 expected policy generation. Invalid magic, ID or
+column closes the connection. The five little-endian u64 reply words
+give status, requested ID, column, requested generation and value.
+Only status 0 carries a value. Other responses zero that word and
+keep the connection open. No reply includes global occupancy.
+
+| Status | Meaning | Retry |
+| --- | --- | --- |
+| 0 | Read succeeded | A repeated request spends another permit |
+| 1 | Denied, stale or invalid policy | Obtain the current allowed generation from the host |
+| 2 | Budget exhausted | Wait for a higher policy generation |
+| 3 | Store unavailable or validation failed | Fix the store before retrying |
+
+All peers share one budget per route, including reconnects. A request
+must pass the policy check before opening the tenant directory. Each
+admission spends one permit even if storage fails or the client leaves.
+A blocked or partial socket send resumes the same reply without a second
+charge. After storage validation the listener rechecks the policy before
+pinning a manifest and constructing the reply. A reply already past this
+check can finish after revocation.
+
+Missing or damaged rules, generation rollback and different rules at
+the same generation block the route until the listener sees a valid
+higher generation. Quota renewal cannot replace a pinned manifest.
+Restart clears both budgets and remembered generations. This is a
+process-local I/O guard. It cannot enforce durable billing, prevent
+exhaustion of peer slots or limit policy-file reads.
+
+[Native checks](../benchmarks/test_tenants_guarded.py) exercise
+fragmented requests, shared quotas, malformed rules, swapped stores,
+same-connection retries and independent routes. [Linux test gates](../benchmarks/tenant_gate.c)
+fail on forbidden store opens, pause a checkpoint read during policy
+replacement and force a blocked send followed by a short write.
 
 ## Paired client and server latency
 
