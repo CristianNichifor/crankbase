@@ -354,3 +354,58 @@ Conflicting writes since the snapshot fail at commit. Disjoint write sets
 can commit, so write skew remains possible. The [tests](../benchmarks/test_pg_txn.py)
 include peer reuse and a partial WAL write under a Linux file size limit.
 There is no cross-profile transaction coordinator, authentication or TLS.
+
+## Offline change capture
+
+The [changes reader](../engine/row/changes.crk) exports committed Row
+frames in sequence order. Run it in the directory of one trusted Row
+store after resolving any uncertain publication. Each invocation pins
+one manifest and verifies **all** committed bytes through the same replay
+as a point read. A corrupt later frame blocks even the first page. Bytes
+after the committed end are ignored. The reader never changes the store.
+
+A page contains up to 32 whole batches. Each Row transaction occupies
+one frame, including all its tombstones. Treat the stored batch identifier
+as opaque. Sequence numbers are contiguous even when identifiers skip.
+An exact write retry produces no extra event. Grouping several independent
+batches under one file sync does not turn them into one transaction.
+
+All fields are little-endian u64. Checksums use the Row FNV-1a 64 function.
+
+| Message | Fields in order |
+| --- | --- |
+| Request, 40 bytes then EOF | Magic 0x31444352 (RCD1), last consumed sequence, checksum through that sequence, batch limit 1–32, checksum of the first 32 bytes |
+| Reply, 48 bytes then payload | Same magic, pinned head sequence, last returned sequence, checksum through that sequence, payload length in bytes, checksum of the first 40 bytes followed by the payload |
+| Payload | Original consecutive Row frames strictly after the request cursor, up to 14,080 bytes |
+
+1. Start at sequence zero with the checksum of empty input
+   (0xcbf29ce484222325). Keep a separate cursor for each source store.
+2. Require exit zero, exact framing, matching checksums and contiguous
+   sequences before applying changes. A short write can leave partial
+   output. Discard incomplete replies and retry the previous cursor.
+3. Save the returned sequence and **cumulative** checksum atomically with
+   the applied changes. Consumers without that atomicity must tolerate
+   duplicate delivery. An empty page echoes the cursor. A returned
+   sequence below the pinned head means more frames are available.
+4. Exit 2 with no output indicates a cursor beyond the head or a different
+   prefix. Stop and reconcile against a trusted snapshot. Exit 1 covers
+   malformed requests, invalid stores and I/O errors.
+
+A new invocation can observe a later append. The reader checks prefix
+continuity, with no store UUID, authentication or protection against
+deliberate edits. It inherits the 20,480-byte WAL and 256-version bounds.
+This interface covers the Row WAL only. Hybrid replication, conflict
+resolution, consumer retention and transport remain separate work.
+
+The [fixture](../benchmarks/test_row_changes.py) pauses a reader during
+transaction publication, consumes a full WAL and checks retries, gaps,
+corruption and unpublished bytes.
+
+```bash
+out=$(mktemp -d)
+for entry in transaction changes; do
+  ../crank-column/crank build "engine/row/$entry.crk" --target native --release \
+    --memory-limit 1MiB -o "$out/$entry"
+done
+python3 benchmarks/test_row_changes.py "$out/transaction/program" "$out/changes/program"
+```

@@ -27,6 +27,9 @@ results from separate listeners would conceal their different limits.
    generated scan cannot qualify a persisted concurrent workload.
 
 ## Offline applications
+The [OPFS adapter](browser.md), [authenticated page wrapper](sealed-pages.md),
+[local prefix index](local-search.md) and [Row change reader](row.md#offline-change-capture)
+are independent building blocks. The next gates cover their integration.
 
 - Give the browser host immutable page storage with retry and corruption
   checks. Exercise both Wasm backends, then real browser reopen, quota,

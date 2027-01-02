@@ -163,6 +163,9 @@ jobs:
           clang -std=gnu11 -O1 "$out/transaction/module.c" benchmarks/faults.c \
             -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/transaction-faults"
           python3 benchmarks/test_transactions.py "$out/transaction/program" "$out/transaction-faults"
+          ../crank-lang/crank build engine/row/changes.crk --target native --release \
+            --memory-limit 1MiB -o "$out/changes"
+          python3 benchmarks/test_row_changes.py "$out/transaction/program" "$out/changes/program"
       - name: Row · coalesce pipelined frames and recover interrupted groups
         id: automatic
         run: |
@@ -192,6 +195,13 @@ jobs:
           done
           test "$(nm -g --defined-only "$RUNNER_TEMP/freestanding/module.o" | awk '/ T cb_/ {print $3}' | sort)" = "$(printf 'cb_filtered\ncb_project\ncb_scan')"
           test "$(nm -g --defined-only "$RUNNER_TEMP/pack/module.o" | awk '/ T cb_/ {print $3}')" = cb_transpose
+      - name: Browser · OPFS reload and sealed Wasm page scans
+        run: |
+          node benchmarks/test_sealed.mjs
+          node benchmarks/test_opfs.mjs "$RUNNER_TEMP/freestanding-direct/module.wasm" "$RUNNER_TEMP/freestanding-clang/module.wasm"
+          google-chrome --version
+          node benchmarks/opfs_chrome.mjs "$RUNNER_TEMP/freestanding-direct/module.wasm"
+          echo "Chrome verified an OPFS page after reload and a sealed projection using Direct Wasm. Both Wasm emitters passed the Node storage model." >> "$GITHUB_STEP_SUMMARY"
       - name: Compare native page exports with seeded rows
         id: pages
         run: python3 benchmarks/test_pages.py "$RUNNER_TEMP/freestanding" "$RUNNER_TEMP/pack"
