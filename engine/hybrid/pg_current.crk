@@ -263,14 +263,18 @@ fn pg_step(comptime T: Type, door: mut server.Server, event: server.Event, clien
 }
 
 pub fn pg_serve(comptime T: Type, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess, query: mut T) -> Failure!void where T: Session {
-    if server.capacity(door) == 0 or server.capacity(door) > PG_CLIENTS { fail Failure.Storage }
+    try serve_places(T, PG_CLIENTS, mut door, clock, ref folder, mut query)
+}
+
+pub fn serve_places(comptime T: Type, comptime places: usize, door: mut server.Server, clock: time.Clock, folder: ref host.DirectoryAccess, query: mut T) -> Failure!void where T: Session {
+    if server.capacity(door) == 0 or server.capacity(door) > places { fail Failure.Storage }
     mut heap = system_allocator()
-    mut inputs = try buffer.fill(mut heap, PG_CLIENTS * PG_INPUT, 0 as u8)
-    mut outputs = try buffer.fill(mut heap, PG_CLIENTS * PG_OUTPUT, 0 as u8)
+    mut inputs = try buffer.fill(mut heap, server.capacity(door) * PG_INPUT, 0 as u8)
+    mut outputs = try buffer.fill(mut heap, server.capacity(door) * PG_OUTPUT, 0 as u8)
     let none = server.nobody()
     let idle = blank_pg(none.peer)
-    mut clients = [PG_CLIENTS]PgClient { repeat idle }
-    mut events = [PG_CLIENTS]server.Event { repeat none }
+    mut clients = try buffer.fill(mut heap, server.capacity(door), idle)
+    mut events = try buffer.fill(mut heap, server.capacity(door), none)
     mut stopping = false
     while !stopping or server.count(door) > 0 {
         let turn = try server.wait(mut door, clock, mut events, time.from_seconds(30))
@@ -292,11 +296,11 @@ pub fn pg_serve(comptime T: Type, door: mut server.Server, clock: time.Clock, fo
             stopping = true
             server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
             for client in clients {
-                if client.length == 0 and server.place(client.peer) < PG_CLIENTS { server.drop(mut door, client.peer) }
+                if client.length == 0 and server.place(client.peer) < places { server.drop(mut door, client.peer) }
             }
         }
         if turn.incoming and !stopping {
-            for i in 0..PG_CLIENTS {
+            for i in 0..places {
                 let peer = server.accept(mut door) catch |why| {
                     if why == server.Error.NotReady or why == server.Error.Full or why == server.Error.Stopping { break }
                     fail why
