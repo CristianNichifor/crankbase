@@ -28,6 +28,29 @@ type Live {
     fatal: bool
 }
 
+// Only this listener has a delete-capable journal. Keep the shared
+// INSERT/UPDATE binder closed to DELETE on other write paths.
+fn bind_change(text: []u8, deleting: bool) -> sql.SqlError!sql.Mutation {
+    if !deleting { return try sql.bind_mutation(text) }
+    if text.len > sql.MAX_SQL_BYTES { fail sql.SqlError.TooLong }
+    mut at: usize = 0
+    if !sql.matches(sql.take(text, mut at), "delete") or !sql.matches(sql.take(text, mut at), "from") { fail sql.SqlError.Syntax }
+    if !sql.matches(sql.take(text, mut at), "data") { fail sql.SqlError.UnknownTable }
+    if !sql.matches(sql.take(text, mut at), "where") or !sql.matches(sql.take(text, mut at), "c0") or sql.take(text, mut at) != "=" {
+        fail sql.SqlError.Syntax
+    }
+    let key = try sql.number(sql.take(text, mut at))
+    if !sql.matches(sql.take(text, mut at), "and") or !sql.matches(sql.take(text, mut at), "c1") or sql.take(text, mut at) != "=" {
+        fail sql.SqlError.Syntax
+    }
+    let expected = try sql.number(sql.take(text, mut at))
+    if expected == 0 { fail sql.SqlError.Syntax }
+    mut tail = sql.take(text, mut at)
+    if tail == ";" { tail = sql.take(text, mut at) }
+    if tail.len != 0 { fail sql.SqlError.Unsupported }
+    return sql.Mutation { key, expected, value: 0 }
+}
+
 impl Session for Live {
     fn failed(self: ref Live) -> bool { return self.fatal }
 
@@ -36,12 +59,13 @@ impl Session for Live {
         let text = input[0..input.len - 1]
         for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
         let snapshot = self.snapshot
-        if !starts(text, "insert") and !starts(text, "update") {
+        let deleting = starts(text, "delete")
+        if !deleting and !starts(text, "insert") and !starts(text, "update") {
             let grant = self.grant
             let binding = self.binding
             return try read_runs(mut self.file, ref snapshot, self.delta.high, self.delta.rows[0..self.delta.count], ref grant, binding, text, mut out)
         }
-        let mutation = sql.bind_mutation(text) catch |why| { return try pg_bind_error(mut out, why) }
+        let mutation = bind_change(text, deleting) catch |why| { return try pg_bind_error(mut out, why) }
         let columns = [3]usize { 0, 1, 2 }
         query_context.check_write(ref self.grant, self.binding, mutation.key, columns) catch {
             return try pg_error(mut out, "42501", "access denied")
@@ -56,7 +80,7 @@ impl Session for Live {
                 fail pgwire.WireError.Full
             }
         }
-        let result = commit(ref folder, mut self.file, ref snapshot, mut self.delta, mutation) catch {
+        let result = commit(ref folder, mut self.file, ref snapshot, mut self.delta, mutation, deleting) catch {
             self.fatal = true
             fail pgwire.WireError.Full
         }
@@ -72,6 +96,7 @@ impl Session for Live {
         }
         mut tag: []u8 = "UPDATE 1\x00"
         if mutation.expected == 0 { tag = "INSERT 0 1\x00" }
+        if deleting { tag = "DELETE 1\x00" }
         let end = try pgwire.message(mut out, 0, 'C', tag)
         return try pgwire.ready(mut out, end)
     }

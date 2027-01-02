@@ -95,7 +95,7 @@ copies the full file to a sealed slot, syncs its name, then replaces
 LIVE.WAL with the next window and syncs the directory before replying.
 The old inode remains valid for readers holding its descriptor.
 
-The first window retains the original CLW1 layout. Five little-endian
+Value-only windows retain the original CLW1 and CLW2 layouts. Five little-endian
 u64 fields give the magic, base checksum, highest LSN, live count and
 window row count. Later CLW2 windows add the preceding file's checksum.
 Each window then contains 40-byte winner records in commit order and an
@@ -105,6 +105,35 @@ LIVE.Se must exist. Recovery verifies the links and replays all changes
 in order. A crash before head publication may leave one unreferenced
 copy. The next cutover can replace that copy. Clear LIVE.WRITER only
 after confirming the old process has stopped.
+
+A window containing one or more tombstones uses CLW3 in the first
+slot or CLW4 in a chained slot, with the same field widths and links.
+Recovery requires the tag to match both the slot and the presence of a
+tombstone. Upgrade all readers and tools before issuing DELETE. Older
+readers reject these windows. The CBW1 checkpoint format already
+supports tombstones.
+
+### Conditional deletion
+
+On the trusted writer listener, `DELETE FROM data WHERE c0=7 AND c1=3`
+deletes key 7 only if its visible version is 3. Both equality tests are
+mandatory in that order. The same row range and three-column write grant
+apply as for UPDATE. Missing keys, stale versions and already deleted
+keys return 40001, subject to the retry rule below. The separate
+[reader](live-reader.md) rejects DELETE with 25006.
+
+A successful DELETE returns `DELETE 1` after publication. It consumes one
+tail slot and advances the LSN and key version once. The stored winner
+has state 3 and value zero. It hides every older version in point queries
+and aggregates, including a previously visible NULL. The SQL writer
+does not reuse deleted keys. A fresh INSERT or UPDATE cannot resurrect
+a tombstone, even after checkpoint.
+
+While the operation remains in the tail, retrying its key, expected
+version, operation and value returns the original success without another
+write. An UPDATE to zero and a DELETE are distinct. A matching earlier
+INSERT retry acknowledges that historical insert without restoring the
+row. The checkpoint retry boundary below applies equally to DELETE.
 
 The [SQL tests](../benchmarks/test_pg_live_runs.py) check two cutovers
 over 65,537 base keys, descriptor lifetime, reopen and exact retries
@@ -123,7 +152,7 @@ store is undetectable without an outside anchor.
 
 ## Current aggregates
 
-Both pg_runs and pg_live_runs support COUNT(*) and SUM(c2) with one
+pg_runs, pg_live_runs and pg_live_reader support COUNT(*) and SUM(c2) with one
 optional comparison on c0, c1 or c2, LIMIT and a minimum LSN. For
 example, after setting c2 to 502 at LSN 65,797, a reader can issue
 `SELECT SUM(c2) FROM data WHERE c0=5 AT LEAST LSN 65797`. The LSN
@@ -142,6 +171,40 @@ The scan retains one 5,120-byte verified page per open run, capped at
 most 4,352 entries. This scan runs on the listener thread. A long scan
 can delay other requests. The live SQL oracle checks sums and counts
 before writes, after two cutovers and again after restart.
+
+### Grouped current reads
+
+The same listeners also accept a single group column and a single
+aggregate over c0 (key), c1 (version) or c2 (nullable value).
+
+```sql
+SELECT c1, COUNT(*) FROM data GROUP BY c1;
+SELECT c1, SUM(c2) FROM data GROUP BY c1 AT LEAST LSN 259;
+SELECT c2, AVG(c0) FROM data GROUP BY c2;
+```
+
+The grouped grammar allows an optional minimum LSN. WHERE, LIMIT,
+additional group keys and additional aggregates are unsupported here.
+The scan checks grants for every referenced column before testing the
+LSN floor or traversing WINNERS. The independent reader separately
+validates its pinned overlay before dispatching SQL. The same merge
+selects winners for scalar and grouped queries, so an updated key can
+change groups without leaving a contribution in the previous group.
+
+The listener returns ascending keys with one NULL group last if present.
+COUNT(*) includes NULL rows. SUM and AVG ignore NULL values and return
+NULL for an all-NULL group. AVG returns NUMERIC rounded half up to 16
+decimal places. Splitting each value into quotient and remainder before
+accumulation lets AVG succeed even when a BIGINT sum would overflow.
+A referenced value or key beyond signed BIGINT, or a sum above that bound,
+returns 22003. The 128-group limit includes the NULL group. A 129th group
+returns 54000. Both errors abort the statement before any result rows.
+
+The [grouped oracle](../benchmarks/test_pg_run_groups.py) compares
+pgwire fields, rows and command tags with Python replay and decimal
+arithmetic. The [live writer suite](../benchmarks/test_pg_live_runs.py)
+also checks groups across 65,537 initial keys, two tail cutovers and
+restart. These fixtures still serialize statements inside each process.
 
 ## Offline live checkpoint
 

@@ -8,7 +8,8 @@ import "col:sql"
 import index_fence.{parse}
 import pg_current.{pg_error, pg_bind_error, pg_row}
 import pg_groups.{number, complete}
-import run_aggregate.{scan, ScanError}
+import index_groups.{finish_groups}
+import run_aggregate.{scan, scan_groups, ScanError}
 import run_overlay.{resolve_rows}
 import transport.{WIDTH}
 import winner.{Row, NULL_VALUE, live}
@@ -72,19 +73,31 @@ fn triple_row(out: mut []u8, row: Row, found: bool) -> pgwire.WireError!usize {
     return try complete(mut out, end, 1)
 }
 
+fn scan_error(out: mut []u8, why: ScanError) -> pgwire.WireError!usize {
+    if why == ScanError.Denied { return try pg_error(mut out, "42501", "access denied") }
+    if why == ScanError.Future { return try pg_error(mut out, "40001", "requested LSN not yet published") }
+    if why == ScanError.TooManyGroups { return try pg_error(mut out, "54000", "too many groups") }
+    if why == ScanError.Invalid { return try pg_error(mut out, "0A000", "unsupported aggregate") }
+    if why == ScanError.Overflow { return try pg_error(mut out, "22003", "out of BIGINT range") }
+    return try pg_error(mut out, "58030", "snapshot scan failed")
+}
+
 // The caller passes a validated simple-query frame without its NUL.
 pub fn read_runs(file: mut host.FileAccess, snapshot: ref Snapshot, high: u64, changes: []Row, grant: ref query_context.QueryContext, binding: query_context.Binding, text: []u8, out: mut []u8) -> pgwire.WireError!usize {
     let fence = parse(text) catch |why| { return try pg_bind_error(mut out, why) }
     if fence.watermark { return try scalar(mut out, "crank_lsn", true, high, false) }
-    let projection = bind_point(text[0..fence.length]) catch |why| { return try pg_bind_error(mut out, why) }
+    let statement = text[0..fence.length]
+    let projection = bind_point(statement) catch |why| {
+        let group = sql.parse_indexed_grouped(statement) catch { return try pg_bind_error(mut out, why) }
+        let result = scan_groups(mut file, ref snapshot, changes, group, ref grant, binding, high >= fence.high) catch |failure| {
+            return try scan_error(mut out, failure)
+        }
+        return try finish_groups(ref result, group, mut out)
+    }
     let plan = projection.plan
     if plan.kind == sql.Kind.Count or plan.kind == sql.Kind.Sum {
         let result = scan(mut file, ref snapshot, changes, plan, ref grant, binding, high >= fence.high) catch |why| {
-            if why == ScanError.Denied { return try pg_error(mut out, "42501", "access denied") }
-            if why == ScanError.Future { return try pg_error(mut out, "40001", "requested LSN not yet published") }
-            if why == ScanError.Invalid { return try pg_error(mut out, "0A000", "expected COUNT(*) or SUM(c2)") }
-            if why == ScanError.Overflow { return try pg_error(mut out, "22003", "out of BIGINT range") }
-            return try pg_error(mut out, "58030", "snapshot scan failed")
+            return try scan_error(mut out, why)
         }
         if plan.kind == sql.Kind.Count { return try scalar(mut out, "count", plan.limit > 0, result.value, false) }
         return try scalar(mut out, "sum", plan.limit > 0, result.value, result.missing)

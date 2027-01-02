@@ -98,6 +98,23 @@ class PgLiveReader(unittest.TestCase):
                         "c2", ["9"], "SELECT 1")
         self.assertFalse((self.store / "LIVE.WRITER").exists())
 
+    def test_delete_visibility_across_processes(self):
+        statement = "DELETE FROM data WHERE c0=1 AND c1=1"
+        with serve(compiler, reader, self.root) as (peer, _):
+            startup(peer)
+            self.error(peer, statement, "25006")
+            one(peer, "SELECT SUM(c2) FROM data", "sum", ["10"], "SELECT 1")
+            with serve(compiler, writer, self.root) as (primary, _):
+                startup(primary)
+                one(primary, statement, None, None, "DELETE 1")
+                one(peer, "SELECT COUNT(*) FROM data AT LEAST LSN 3", "count", ["1"], "SELECT 1")
+                one(peer, "SELECT SUM(c2) FROM data AT LEAST LSN 3", "sum", [None], "SELECT 1")
+                self.assertEqual(rows(query(peer, "SELECT c2 FROM data WHERE c0=1"))[1:], ([], ["SELECT 0"]))
+            self.error(peer, "SELECT COUNT(*) FROM data AT LEAST LSN 4", "40001")
+        with serve(compiler, reader, self.root) as (peer, _):
+            startup(peer)
+            one(peer, "SELECT COUNT(*) FROM data WHERE c0=1", "count", ["0"], "SELECT 1")
+
     def test_pinned_old_head_and_visible_unacknowledged_new_head(self):
         # Construct 256 consecutive updates to key 1, ending at LSN 258.
         base, = WORD.unpack((self.store / "LIVE.BASE").read_bytes()[-8:])
@@ -207,6 +224,27 @@ class PgLiveReader(unittest.TestCase):
                 winners.write(b"BAD")
             for peer in (left, right):
                 self.error(peer, "SELECT crank_lsn()", "58030")
+
+    def test_cached_delete_prefix_rechecks_dependency_and_rejects_resurrection(self):
+        with serve(compiler, reader, self.root) as (peer, _), serve(compiler, writer, self.root) as (primary, _):
+            startup(peer)
+            startup(primary)
+            one(primary, "DELETE FROM data WHERE c0=1 AND c1=1", None, None, "DELETE 1")
+            one(peer, "SELECT COUNT(*) FROM data", "count", ["1"], "SELECT 1")
+            one(primary, "DELETE FROM data WHERE c0=2 AND c1=1", None, None, "DELETE 1")
+            one(peer, "SELECT COUNT(*) FROM data", "count", ["0"], "SELECT 1")
+            current = self.head.read_bytes()
+            # Even a resealed, version-contiguous update cannot revive a deleted key.
+            suffix = current[:16] + struct.pack("<3Q", 5, 1, 3) + current[40:-8]
+            body = suffix + ROW.pack(1, 5, 3, 42, 1)
+            self.head.write_bytes(body + WORD.pack(fnv64(body)))
+            self.error(peer, "SELECT crank_lsn()", "58030")
+            self.head.write_bytes(current)
+            one(peer, "SELECT crank_lsn()", "crank_lsn", ["4"], "SELECT 1")
+            # Tombstones in the cache still depend on the original live rows.
+            with (self.store / "WINNERS").open("r+b", buffering=0) as winners:
+                winners.write(b"BAD")
+            self.error(peer, "SELECT crank_lsn()", "58030")
 
     def test_negative_lookup_and_last_page_are_both_rechecked(self):
         replay = Replay()

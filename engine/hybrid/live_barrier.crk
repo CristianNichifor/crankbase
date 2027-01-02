@@ -8,7 +8,7 @@ import "core:fs"
 import "core:host"
 import "core:path"
 import layout.{hash_from, SEED}
-import live_runs.{Delta, LiveError, pin}
+import live_runs.{Delta, LiveError, count_after, pin}
 import winner_runs.{Snapshot, WIDTH, encode_row, words}
 
 const MAGIC: u64 = 0x31444c43
@@ -23,8 +23,7 @@ fn stamp(snapshot: ref Snapshot, delta: ref Delta, count: usize) -> LiveError![S
         let row = delta.rows[i]
         try encode_row(row, mut data)
         digest = hash_from(digest, data)
-        // The live SQL tail permits only inserts and conditional updates.
-        if row.version == 1 { live += 1 }
+        live = try count_after(live, row)
     }
     let high = snapshot.lsn + count as u64
     if count == delta.count and (delta.live_keys != live or delta.high != high) { fail LiveError.BadStore }

@@ -38,9 +38,12 @@ LSN on a reader.
 SELECT crank_lsn();
 SELECT COUNT(*) FROM data WHERE c1>1 AT LEAST LSN 259;
 SELECT SUM(c2) FROM data AT LEAST LSN 259;
+SELECT c1, AVG(c2) FROM data GROUP BY c1 AT LEAST LSN 259;
 SELECT c0,c1,c2 FROM data WHERE c0=1 AT LEAST LSN 259;
 ```
 
+See [grouped current reads](winner-runs.md#grouped-current-reads) for
+NULL semantics, fixed group capacity and numeric results.
 A future minimum returns 40001. Older minima may see newer updates.
 Statements on a connection can see different prefixes.
 
@@ -56,7 +59,9 @@ The default reader replays the full tail at startup. For each statement
 it checks the base binding and rereads the active and sealed WAL bytes.
 It checks each seal, link, header, extent, LSN and live count. Every
 previously accepted row must still match in all five fields. Only a
-version-one insert increases the live count under these mutation rules.
+version-one insert increases the live count. Each conditional DELETE
+reduces it by one. A cached tombstone still depends on the verified
+page containing the previous live row. SQL cannot reuse a deleted key.
 New rows go through the full key and version checks. A failed refresh
 leaves the previous pin intact.
 
@@ -167,7 +172,9 @@ the new row, running and newly opened durable readers still see the
 previous LSN. The [Linux gate](../benchmarks/durable_gate.c) also
 injects directory sync failures, a marker rename failure and process
 kills before and after the marker becomes visible. Recovery checks
-include exact retries, superseded changes and foreign store bindings.
+cover UPDATE and DELETE failures, exact retries, superseded changes
+and foreign store bindings. A durable reader keeps seeing the prior
+row until the marker includes its tombstone.
 
 The hosted overlap receipt runs shared, full replay, incremental and
 durable-watermark listeners in forward and reverse order on fresh stores.

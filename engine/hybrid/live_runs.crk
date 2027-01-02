@@ -12,14 +12,19 @@ import "core:path"
 import "col:sql"
 import layout.{SEED, hash_from}
 import run_overlay.{BUDGET, OverlayError, resolve_rows, resolve_tracked}
-import winner.{Row, VALUE, live, empty, validate}
-import winner_runs.{Snapshot, MAX_RUNS, recheck_pages, WIDTH, words, encode_row, decode_row, open_file, open_snapshot}
+import winner.{Row, VALUE, DELETED, live, empty, validate}
+import winner_runs.{Snapshot, MAX_RUNS, recheck_pages, WIDTH, words, update_live, encode_row, decode_row, open_file, open_snapshot}
 
 pub const MAX_BIGINT: u64 = 9223372036854775807
 const BASE: u64 = 0x31424c43
 const WAL: u64 = 0x31574c43
 const HEADER: usize = 40
 const CHAIN: u64 = 0x32574c43
+// A delete-capable window has an explicit tag. Value-only CLW1/CLW2
+// histories retain their original bytes and cannot acquire a tombstone
+// by changing an individual row and recomputing its checksum.
+const WAL_DELETE: u64 = 0x33574c43
+const CHAIN_DELETE: u64 = 0x34574c43
 const WINDOWS: usize = 16
 const CAPACITY: usize = BUDGET * WINDOWS
 const LIMIT: usize = HEADER + 8 + BUDGET * WIDTH + 8
@@ -30,7 +35,7 @@ impl Equal for Outcome from fields
 
 // Keep every committed operation for retries, even when later updates
 // overwrite it. The identity of a conditional request is the key, expected
-// version (stored version minus one), and requested c2 value.
+// version (stored version minus one), operation and requested c2 value.
 pub type Delta {
     base: u64
     high: u64
@@ -74,14 +79,25 @@ fn sealed_name(slot: usize) -> [7]u8 {
     return [7]u8 { 'L', 'I', 'V', 'E', '.', 'S', symbols[slot] }
 }
 
+fn window_magic(slot: usize, rows: []Row) -> u64 {
+    for row in rows {
+        if row.state == DELETED {
+            if slot == 0 { return WAL_DELETE }
+            return CHAIN_DELETE
+        }
+    }
+    if slot == 0 { return WAL }
+    return CHAIN
+}
+
 fn encode(delta: ref Delta, data: mut []u8) -> LiveError!usize {
     let slot = window(delta.count)
     let count = delta.count - slot * BUDGET
-    let fields = [5]u64 { WAL, delta.base, delta.high, delta.live_keys, count as u64 }
+    let magic = window_magic(slot, delta.rows[slot * BUDGET..delta.count])
+    let fields = [5]u64 { magic, delta.base, delta.high, delta.live_keys, count as u64 }
     try words(fields, mut data)
     mut start = HEADER
     if slot > 0 {
-        bytes.write_le(u64, mut data, 0, CHAIN)
         bytes.write_le(u64, mut data, HEADER, delta.seals[slot - 1])
         start += 8
     }
@@ -149,13 +165,13 @@ fn check_base(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snaps
 
 fn apply(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, row: Row) -> LiveError!void {
     try validate(row)
-    if row.state != VALUE or row.lsn > MAX_BIGINT or row.version > MAX_BIGINT or row.key > MAX_BIGINT or row.value > MAX_BIGINT {
+    if (row.state != VALUE and row.state != DELETED) or row.lsn > MAX_BIGINT or row.version > MAX_BIGINT or row.key > MAX_BIGINT or row.value > MAX_BIGINT {
         fail LiveError.BadStore
     }
     let prior = try resolve_tracked(mut file, ref snapshot, delta.rows[0..delta.count], row.key, mut delta.dependencies)
-    if prior.state != 0 and !live(prior) { fail LiveError.BadStore }
+    if !live(prior) and (prior.state != 0 or row.state == DELETED) { fail LiveError.BadStore }
     if row.lsn != delta.high + 1 or row.version != prior.version + 1 { fail LiveError.BadStore }
-    if !live(prior) { delta.live_keys += 1 }
+    delta.live_keys = update_live(delta.live_keys, prior, row)
     delta.rows[delta.count] = row
     delta.count += 1
     delta.high = row.lsn
@@ -168,27 +184,34 @@ fn verified_digest(data: []u8) -> LiveError!u64 {
     return digest
 }
 
+// For previously validated live tail rows only. A key can be inserted
+// once and a tombstone permanently closes that key in this SQL profile.
+pub(package) fn count_after(count: u64, row: Row) -> LiveError!u64 {
+    if row.state == DELETED {
+        if count == 0 or row.version == 1 { fail LiveError.BadStore }
+        return count - 1
+    }
+    if row.version == 1 { return count + 1 }
+    return count
+}
+
 // Replay oldest first. Each link must be a complete window with the
 // expected base, previous checksum, live count and consecutive versions.
 fn restore(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, data: []u8, slot: usize, count: usize, prefix: []Row) -> LiveError!u64 {
     let digest = try verified_digest(data)
     if bytes.read_le(u64, data, 8) != delta.base or bytes.read_le(u64, data, 32) != count as u64 { fail LiveError.BadStore }
     mut start = HEADER
-    if slot == 0 {
-        if bytes.read_le(u64, data, 0) != WAL { fail LiveError.BadStore }
-    } else {
-        if bytes.read_le(u64, data, 0) != CHAIN or bytes.read_le(u64, data, HEADER) != delta.seals[slot - 1] { fail LiveError.BadStore }
+    if slot > 0 {
+        if bytes.read_le(u64, data, HEADER) != delta.seals[slot - 1] { fail LiveError.BadStore }
         start += 8
     }
     if data.len != start + count * WIDTH + 8 { fail LiveError.BadStore }
     for i in 0..count {
         let row = try decode_row(data[start + i * WIDTH..])
         if delta.count < prefix.len {
-            // Complete row equality includes state, LSN and version. The
-            // verified history admits only live inserts and updates, so
-            // exactly version 1 contributes a new key to the window count.
+            // Complete row equality includes state, LSN and version.
             if row != prefix[delta.count] { fail LiveError.BadStore }
-            if row.version == 1 { delta.live_keys += 1 }
+            delta.live_keys = try count_after(delta.live_keys, row)
             delta.rows[delta.count] = row
             delta.count += 1
             delta.high = row.lsn
@@ -196,6 +219,7 @@ fn restore(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, 
             try apply(mut file, ref snapshot, mut delta, row)
         }
     }
+    if bytes.read_le(u64, data, 0) != window_magic(slot, delta.rows[slot * BUDGET..delta.count]) { fail LiveError.BadStore }
     if bytes.read_le(u64, data, 16) != delta.high or bytes.read_le(u64, data, 24) != delta.live_keys { fail LiveError.BadStore }
     return digest
 }
@@ -269,21 +293,26 @@ fn verify_current(folder: ref host.DirectoryAccess, snapshot: ref Snapshot, delt
 
 // The caller checks authority before any lookup. On publication error stop
 // serving immediately. Recovery decides which complete log became visible.
-pub fn commit(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, mutation: sql.Mutation) -> LiveError!Outcome {
+pub fn commit(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, mutation: sql.Mutation, deleting: bool) -> LiveError!Outcome {
+    mut state = VALUE
+    if deleting {
+        if mutation.expected == 0 or mutation.value != 0 { return Outcome.Conflict }
+        state = DELETED
+    }
     mut heap = system_allocator()
     mut data = try buffer.fill(mut heap, LIMIT, 0 as u8)
     let size = try verify_current(ref folder, ref snapshot, ref delta, mut data)
     for i in 0..delta.count {
         let prior = delta.rows[i]
         if prior.key == mutation.key and prior.version - 1 == mutation.expected {
-            if prior.value == mutation.value { return Outcome.Written }
+            if prior.state == state and prior.value == mutation.value { return Outcome.Written }
             return Outcome.Conflict
         }
     }
     let current = try resolve_rows(mut file, ref snapshot, delta.rows[0..delta.count], mutation.key)
     if current.version != mutation.expected or (current.state != 0 and !live(current)) { return Outcome.Conflict }
     if delta.count == CAPACITY or delta.high == MAX_BIGINT { return Outcome.Full }
-    let row = Row { key: mutation.key, lsn: delta.high + 1, version: mutation.expected + 1, value: mutation.value, state: VALUE }
+    let row = Row { key: mutation.key, lsn: delta.high + 1, version: mutation.expected + 1, value: mutation.value, state }
     let rows = [1]Row { row }
     try publish(ref folder, mut file, ref snapshot, mut delta, rows, mut data, size)
     return Outcome.Written

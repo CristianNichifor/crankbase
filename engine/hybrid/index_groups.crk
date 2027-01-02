@@ -14,11 +14,15 @@ const LIMIT: usize = 128
 const SCALE: usize = 16
 type Bucket { key: u64, count: u64, total: u64, low: u64 }
 
-// For AVG accumulate sum(value / SLOTS) and sum(value % SLOTS) separately.
-// At most SLOTS terms fit in the snapshot, so even all-u64-max inputs
-// fit. Divide before recombining to avoid materializing a wider numerator.
+// Split the numerator into sums of quotients and remainders. With at
+// most BASE values the first fits u64 and the second is below BASE².
+// The final division combines two terms below BASE². This covers all
+// 256 * 4096 immutable entries plus 4096 live changes.
+const BASE: u64 = 4194304
+const NULL_KEY: u64 = 0xffffffffffffffff
+
 fn average(body: mut []u8, at: usize, item: Bucket) -> pgwire.WireError!usize {
-    let base = SLOTS as u64
+    let base = BASE
     let tail = item.total % item.count * base + item.low
     let whole = item.total / item.count * base + tail / item.count
     mut rest = tail % item.count
@@ -31,7 +35,7 @@ fn average(body: mut []u8, at: usize, item: Bucket) -> pgwire.WireError!usize {
         body[dot + 1 + i] = '0' + (rest / item.count) as u8
         rest %= item.count
     }
-    // A nonzero fraction is at least 1/4096 away from the next
+    // A nonzero fraction is at least 1/BASE away from the next
     // integer, so rounding to 16 places can only carry within the fraction.
     if rest * 2 >= item.count {
         mut i = dot + SCALE
@@ -86,8 +90,7 @@ pub fn respond(latest: []u8, high: u64, plan: sql.GroupedPlan, out: mut []u8) ->
     return try finish_groups(ref result, plan, mut out)
 }
 
-// Shared by the dense indexed store and the live PAX page. Each caller
-// authorizes every expression and supplies at most SLOTS visible winners.
+// Each caller authorizes every expression before visiting winners.
 pub(package) type Aggregate { groups: [LIMIT]Bucket, used: usize }
 pub(package) error AggregateError { Overflow, Full }
 pub(package) fn begin_groups() -> Aggregate {
@@ -96,7 +99,18 @@ pub(package) fn begin_groups() -> Aggregate {
 }
 
 pub(package) fn accumulate(result: mut Aggregate, kind: sql.Kind, key: u64, value: u64) -> AggregateError!void {
-    if key > 9223372036854775807 { fail AggregateError.Overflow }
+    try accumulate_nullable(mut result, kind, key, false, value, false)
+}
+
+// NULL sorts after every valid BIGINT. A group exists even if every
+// aggregate input is NULL. COUNT(*) ignores the input value entirely.
+pub(package) fn accumulate_nullable(result: mut Aggregate, kind: sql.Kind, group: u64, null_group: bool, value: u64, null_value: bool) -> AggregateError!void {
+    mut key = group
+    if null_group {
+        key = NULL_KEY
+    } else if key > 9223372036854775807 {
+        fail AggregateError.Overflow
+    }
     mut pos: usize = 0
     while pos < result.used and result.groups[pos].key < key { pos += 1 }
     if pos == result.used or result.groups[pos].key != key {
@@ -110,11 +124,13 @@ pub(package) fn accumulate(result: mut Aggregate, kind: sql.Kind, key: u64, valu
         result.groups[pos].key = key
         result.used += 1
     }
+    if kind != sql.Kind.Count and null_value { return }
+    if result.groups[pos].count == BASE { fail AggregateError.Overflow }
     result.groups[pos].count += 1
     if kind == sql.Kind.Count { return }
     if kind == sql.Kind.Avg {
-        result.groups[pos].total += value / (SLOTS as u64)
-        result.groups[pos].low += value % (SLOTS as u64)
+        result.groups[pos].total += value / BASE
+        result.groups[pos].low += value % BASE
     } else {
         if value > 9223372036854775807 - result.groups[pos].total {
             fail AggregateError.Overflow
@@ -134,8 +150,14 @@ pub(package) fn finish_groups(result: ref Aggregate, plan: sql.GroupedPlan, out:
         let item = result.groups[i]
         mut body = [68]u8 { repeat 0 }
         mut at = try pgwire.put16(mut body, 0, 2)
-        at = try number(mut body, at, item.key)
-        if plan.kind == sql.Kind.Avg {
+        if item.key == NULL_KEY {
+            at = try pgwire.put32(mut body, at, int.max_value(u32))
+        } else {
+            at = try number(mut body, at, item.key)
+        }
+        if item.count == 0 {
+            at = try pgwire.put32(mut body, at, int.max_value(u32))
+        } else if plan.kind == sql.Kind.Avg {
             at = try average(mut body, at, item)
         } else if plan.kind == sql.Kind.Count {
             at = try number(mut body, at, item.count)

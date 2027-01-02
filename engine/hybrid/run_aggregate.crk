@@ -7,10 +7,11 @@ import "core:sort"
 import "col:query_context"
 import "col:sql"
 import current_sql.{matches}
+import index_groups.{Aggregate, AggregateError, accumulate_nullable, begin_groups}
 import winner.{Row, NULL_VALUE, live}
 import winner_runs.{Snapshot, RunError, PAGE_BYTES, PAGE, WIDTH, read_page, decode_row}
 
-pub error ScanError { include RunError, include priority_queue.Error, include mem.PopError, Overflow, Future }
+pub error ScanError { include RunError, include priority_queue.Error, include mem.PopError, Overflow, Future, TooManyGroups }
 pub type Result { value: u64, missing: bool }
 const MAX_BIGINT: u64 = 9223372036854775807
 
@@ -71,6 +72,60 @@ pub fn scan(file: mut host.FileAccess, snapshot: ref Snapshot, changes: []Row, p
     if !ready { fail ScanError.Future }
     mut result = Result { value: 0, missing: plan.kind == sql.Kind.Sum }
     if plan.limit == 0 { return result }
+    mut sink = Scalar { plan, result }
+    try merge(Scalar, mut file, ref snapshot, changes, ref grant, binding, mut sink)
+    return sink.result
+}
+
+trait Sink {
+    fn accept(self: mut Self, row: Row) -> ScanError!void
+}
+
+type Scalar { plan: sql.Plan, result: Result }
+impl Sink for Scalar {
+    fn accept(self: mut Scalar, row: Row) -> ScanError!void {
+        try add(self.plan, row, mut self.result)
+    }
+}
+
+fn cell(row: Row, column: usize) -> u64 {
+    if column == 0 { return row.key }
+    if column == 1 { return row.version }
+    return row.value
+}
+
+type Grouped { plan: sql.GroupedPlan, result: Aggregate }
+impl Sink for Grouped {
+    fn accept(self: mut Grouped, row: Row) -> ScanError!void {
+        let plan = self.plan
+        let key = cell(row, plan.group_column)
+        let null_key = plan.group_column == 2 and row.state == NULL_VALUE
+        let missing = plan.value_column == 2 and row.state == NULL_VALUE
+        mut value: u64 = 0
+        if plan.kind != sql.Kind.Count {
+            value = cell(row, plan.value_column)
+            if value > MAX_BIGINT { fail ScanError.Overflow }
+        }
+        accumulate_nullable(mut self.result, plan.kind, key, null_key, value, missing) catch |why| {
+            if why == AggregateError.Full { fail ScanError.TooManyGroups }
+            fail ScanError.Overflow
+        }
+    }
+}
+
+pub(package) fn scan_groups(file: mut host.FileAccess, snapshot: ref Snapshot, changes: []Row, plan: sql.GroupedPlan, grant: ref query_context.QueryContext, binding: query_context.Binding, ready: bool) -> ScanError!Aggregate {
+    let columns = [2]usize { plan.group_column, plan.value_column }
+    mut count: usize = 2
+    if plan.kind == sql.Kind.Count { count = 1 }
+    try query_context.check_read(ref grant, binding, columns[0..count])
+    if plan.kind == sql.Kind.Project or plan.group_column > 2 or plan.value_column > 2 { fail ScanError.Invalid }
+    if !ready { fail ScanError.Future }
+    mut sink = Grouped { plan, result: begin_groups() }
+    try merge(Grouped, mut file, ref snapshot, changes, ref grant, binding, mut sink)
+    return sink.result
+}
+
+fn merge(comptime T: Type, file: mut host.FileAccess, snapshot: ref Snapshot, changes: []Row, grant: ref query_context.QueryContext, binding: query_context.Binding, sink: mut T) -> ScanError!void where T: Sink {
     mut allocator = system_allocator()
     mut pages = try buffer.fill(mut allocator, snapshot.count * PAGE_BYTES, 0 as u8)
     mut queue = try priority_queue.new(Entry, mut allocator, snapshot.count + changes.len)
@@ -92,7 +147,7 @@ pub fn scan(file: mut host.FileAccess, snapshot: ref Snapshot, changes: []Row, p
             seen = true
             previous = row.key
             if live(row) and query_context.visible(ref grant, binding, row.key) {
-                try add(plan, row, mut result)
+                try Sink.accept(mut sink, row)
             }
         }
         if entry.run < snapshot.count and entry.offset + 1 < snapshot.runs[entry.run].count {
@@ -100,5 +155,4 @@ pub fn scan(file: mut host.FileAccess, snapshot: ref Snapshot, changes: []Row, p
             try priority_queue.push(mut queue, next)
         }
     }
-    return result
 }

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from test_pg_current import cycle, decode_error, one, query, rows, startup
 from test_pg_live_reader import await_stop, send
-from test_winner_runs import NULL, Replay, WORD, ROW, fnv64
+from test_winner_runs import DELETED, NULL, Replay, WORD, ROW, fnv64
 
 
 @unittest.skipUnless(__name__ == "__main__", "needs native durable SQL listeners and barrier gate")
@@ -35,7 +35,8 @@ class PgDurable(unittest.TestCase):
 
     def expected(self):
         high = len(self.replay.events) // ROW.size
-        data = struct.pack("<6Q", 0x31444c43, self.base, high, len(self.replay.latest),
+        live = sum(row[4] != DELETED for row in self.replay.latest.values())
+        data = struct.pack("<6Q", 0x31444c43, self.base, high, live,
                            high - 2, fnv64(self.replay.events))
         return data + WORD.pack(fnv64(data))
 
@@ -90,6 +91,51 @@ class PgDurable(unittest.TestCase):
                 self.assertEqual(self.mark.read_bytes(), self.expected())
                 one(safe, "SELECT SUM(c2) FROM data AT LEAST LSN 259", "sum", ["257"], "SELECT 1")
 
+    def failed_write(self, statement, fault):
+        children = []
+        status = -9 if fault in ("K", "A") else 3
+        with patch.dict(os.environ, CB_DURABLE_FAULT=fault):
+            with self.assertRaisesRegex(RuntimeError, f"^server exited with {status}$"):
+                with serve(compiler, gate, self.root, on_start=children.append) as (peer, _):
+                    startup(peer)
+                    with self.assertRaises(EOFError):
+                        query(peer, statement)
+                    self.assertEqual(children[0].wait(timeout=10), status)
+            if status == -9:
+                (self.store / "LIVE.WRITER").unlink()
+
+    def test_delete_marker_failure_retry_and_restart(self):
+        with serve(compiler, writer, self.root) as (primary, _):
+            startup(primary)
+            for key in range(3, 6):
+                one(primary, f"INSERT INTO data (c0,c1,c2) VALUES ({key},1,0)", None, None, "INSERT 0 1")
+                self.replay.add(key, 0)
+        with serve(compiler, reader, self.root) as (safe, _):
+            startup(safe)
+            for key, fault in enumerate(("K", "S", "E", "M", "A"), 1):
+                statement = f"DELETE FROM data WHERE c0={key} AND c1=1"
+                with self.subTest(fault=fault):
+                    self.error(safe, statement, "25006")
+                    old = self.expected()
+                    self.failed_write(statement, fault)
+                    self.replay.add(key, state=DELETED)
+                    published = fault == "A"
+                    self.assertEqual(self.mark.read_bytes(), self.expected() if published else old)
+                    one(safe, "SELECT COUNT(*) FROM data", "count", [str(6 - key - published)], "SELECT 1")
+                    with serve(compiler, writer, self.root) as (primary, _):
+                        startup(primary)
+                        self.assertEqual(self.mark.read_bytes(), self.expected())
+                        one(primary, statement, None, None, "DELETE 1")
+                        self.error(primary, f"UPDATE data SET c2=0 WHERE c0={key} AND c1=1", "40001")
+                        self.error(primary, f"UPDATE data SET c2=0 WHERE c0={key} AND c1=2", "40001")
+                        one(safe, "SELECT crank_lsn()", "crank_lsn", [str(5 + key)], "SELECT 1")
+                        one(safe, "SELECT COUNT(*) FROM data", "count", [str(5 - key)], "SELECT 1")
+                        self.assertEqual(self.mark.read_bytes(), self.expected())
+        with serve(compiler, reader, self.root) as (safe, _):
+            startup(safe)
+            one(safe, "SELECT COUNT(*) FROM data AT LEAST LSN 10", "count", ["0"], "SELECT 1")
+            one(safe, "SELECT SUM(c2) FROM data", "sum", [None], "SELECT 1")
+
     def test_failed_barriers_do_not_ack_and_restart_adopts_complete_prefix(self):
         with serve(compiler, writer, self.root) as (peer, _):
             startup(peer)
@@ -98,17 +144,8 @@ class PgDurable(unittest.TestCase):
             for i, fault in enumerate(("K", "S", "E", "M", "A"), 1):
                 statement = f"UPDATE data SET c2={i} WHERE c0=1 AND c1={i}"
                 old = self.expected()
-                children = []
-                status = -9 if fault in ("K", "A") else 3
-                with self.subTest(fault=fault), patch.dict(os.environ, CB_DURABLE_FAULT=fault):
-                    with self.assertRaisesRegex(RuntimeError, f"^server exited with {status}$"):
-                        with serve(compiler, gate, self.root, on_start=children.append) as (peer, _):
-                            startup(peer)
-                            with self.assertRaises(EOFError):
-                                query(peer, statement)
-                            self.assertEqual(children[0].wait(timeout=10), status)
-                    if status == -9:
-                        (self.store / "LIVE.WRITER").unlink()
+                with self.subTest(fault=fault):
+                    self.failed_write(statement, fault)
                     self.replay.add(1, i)
                     published = fault == "A"
                     self.assertEqual(self.mark.read_bytes(), self.expected() if published else old)
@@ -155,8 +192,9 @@ class PgDurable(unittest.TestCase):
 
     def test_missing_marker_blocks_cached_ack_and_corruption_blocks_recovery(self):
         update = "UPDATE data SET c2=11 WHERE c0=1 AND c1=1"
+        children = []
         with self.assertRaisesRegex(RuntimeError, "^server exited with 3$"):
-            with serve(compiler, writer, self.root) as (primary, _):
+            with serve(compiler, writer, self.root, on_start=children.append) as (primary, _):
                 startup(primary)
                 one(primary, update, None, None, "UPDATE 1")
                 head = self.head.read_bytes()
@@ -164,6 +202,8 @@ class PgDurable(unittest.TestCase):
                 self.mark.unlink()
                 with self.assertRaises(EOFError):
                     query(primary, update)
+                # EOF can precede process exit. Do not let teardown send SIGTERM.
+                self.assertEqual(children[0].wait(timeout=10), 3)
         self.assertEqual(self.head.read_bytes(), head)
         self.rejected(reader)
         # A self-checksummed but foreign store binding must not be repaired.

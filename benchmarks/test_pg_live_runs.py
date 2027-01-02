@@ -13,6 +13,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
+from test_pg_run_groups import check_group
 from test_pg_current import (decode_error, one, query, rows, startup)
 from test_winner_runs import DELETED, NULL, Replay, WORD, ROW, fnv64
 
@@ -75,6 +76,8 @@ class PgLiveRuns(unittest.TestCase):
         self.assertEqual(rows(messages), ([], [], [command]), statement)
 
     def aggregates(self, peer, replay):
+        for function in ("sum", "count", "avg"):
+            check_group(self, peer, replay, 1, function)
         high = len(replay.events) // ROW.size
         current = [row for key, row in replay.latest.items()
                    if row[4] != DELETED and key <= BIGINT_MAX]
@@ -89,6 +92,112 @@ class PgLiveRuns(unittest.TestCase):
             suffix = f" FROM data{where} AT LEAST LSN {high}"
             one(peer, "SELECT COUNT(*)" + suffix, "count", [str(len(filtered))], "SELECT 1")
             one(peer, "SELECT SUM(c2)" + suffix, "sum", [str(sum(values)) if values else None], "SELECT 1")
+
+    def test_conditional_delete_restart_retries_and_compaction(self):
+        replay = Replay()
+        replay.add(1, 123)
+        replay.add(2, state=NULL)
+        replay.add(3, state=DELETED)
+        self.publish(replay)
+        self.initialize()
+        delete = " dElEtE FrOm DATA WHERE c0=1 AND c1=2;"
+        zero = "UPDATE data SET c2=0 WHERE c0=1 AND c1=1"
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            wal = self.store / "LIVE.WAL"
+            empty = wal.read_bytes()
+            for statement, code in (
+                ("DELETE FROM data", "42601"),
+                ("DELETE FROM data WHERE c0=1", "42601"),
+                ("DELETE FROM data WHERE c0=1 AND c1=0", "42601"),
+                ("DELETE FROM other WHERE c0=1 AND c1=1", "42P01"),
+                ("DELETE FROM data WHERE c0=1 AND c1=1; SELECT c2 FROM data", "0A000"),
+                (f"DELETE FROM data WHERE c0=1 AND c1={BIGINT_MAX}", "22003"),
+                (f"DELETE FROM data WHERE c0={BIGINT_MAX + 1} AND c1=1", "42501"),
+                ("DELETE FROM data WHERE c0=3 AND c1=1", "40001"),
+                ("DELETE FROM data WHERE c0=4 AND c1=1", "40001"),
+                (delete, "40001"),
+            ):
+                self.error(peer, statement, code)
+            self.assertEqual(wal.read_bytes(), empty)
+            self.write(peer, zero, "UPDATE 1")
+            replay.add(1, 0)
+            self.error(peer, "DELETE FROM data WHERE c0=1 AND c1=1", "40001")
+            self.write(peer, delete, "DELETE 1")
+            replay.add(1, state=DELETED)
+            self.write(peer, "DELETE FROM data WHERE c0=2 AND c1=1", "DELETE 1")
+            replay.add(2, state=DELETED)
+            self.aggregates(peer, replay)
+            committed = wal.read_bytes()
+            self.assertEqual(committed[:4], b"CLW3")
+            self.assertEqual(committed[40:-8], replay.events[3 * ROW.size:])
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            self.write(peer, delete, "DELETE 1")
+            self.write(peer, zero, "UPDATE 1")  # Superseded operation, never reapplied.
+            self.error(peer, "UPDATE data SET c2=0 WHERE c0=1 AND c1=2", "40001")
+            self.error(peer, "UPDATE data SET c2=42 WHERE c0=1 AND c1=3", "40001")
+            self.error(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,1)", "40001")
+            self.assertEqual(wal.read_bytes(), committed)
+            for key in (1, 2):
+                self.point(peer, replay, key)
+            self.aggregates(peer, replay)
+        rebased = self.compact(self.root)
+        self.assertEqual((rebased / "store" / "WINNERS").read_bytes(), replay.snapshot())
+        with serve(compiler, service, rebased) as (peer, _):
+            startup(peer)
+            self.error(peer, delete, "40001")  # Retry identity expired at checkpoint.
+            self.error(peer, "DELETE FROM data WHERE c0=1 AND c1=3", "40001")
+            self.error(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,1)", "40001")
+            self.error(peer, "UPDATE data SET c2=9 WHERE c0=2 AND c1=2", "40001")
+            self.point(peer, replay, 1)
+            self.write(peer, "INSERT INTO data (c0,c1,c2) VALUES (4,1,1)", "INSERT 0 1")
+            replay.add(4, 1)
+            one(peer, "SELECT crank_lsn()", "crank_lsn", ["7"], "SELECT 1")
+            self.aggregates(peer, replay)
+
+    def test_delete_legacy_cutover_and_prepared_catchup(self):
+        legacy = self.image(1)
+        self.tool(prepare)
+        statement = "DELETE FROM data WHERE c0=1 AND c1=1"
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            self.write(peer, statement, "DELETE 1")
+            self.assertEqual((self.store / "LIVE.S0").read_bytes(), legacy)
+            self.assertEqual((self.store / "LIVE.WAL").read_bytes()[:4], b"CLW4")
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            self.write(peer, statement, "DELETE 1")
+            one(peer, "SELECT COUNT(*) FROM data", "count", ["255"], "SELECT 1")
+        self.tool(finalize)
+        with serve(compiler, service, self.root / "online") as (peer, _):
+            startup(peer)
+            self.write(peer, statement, "DELETE 1")
+            one(peer, "SELECT crank_lsn()", "crank_lsn", ["257"], "SELECT 1")
+            one(peer, "SELECT COUNT(*) FROM data WHERE c0=1", "count", ["0"], "SELECT 1")
+            self.error(peer, "UPDATE data SET c2=0 WHERE c0=1 AND c1=1", "40001")
+
+    def test_reject_unsupported_or_inconsistent_delete_histories(self):
+        replay = Replay()
+        replay.add(1, 7)
+        self.publish(replay)
+        self.initialize()
+        base, = WORD.unpack((self.store / "LIVE.BASE").read_bytes()[-8:])
+        tombstone = ROW.pack(1, 2, 2, 0, DELETED)
+        for magic, live, payload in (
+            (b"CLW1", 0, tombstone),
+            (b"CLW4", 0, tombstone),
+            (b"CLW3", 1, tombstone),
+            (b"CLW3", 1, ROW.pack(1, 2, 2, 0, 1)),
+            (b"CLW3", 0, ROW.pack(1, 2, 2, 7, DELETED)),
+            (b"CLW3", 1, ROW.pack(2, 2, 1, 0, DELETED)),
+            (b"CLW3", 0, tombstone + ROW.pack(1, 3, 3, 0, DELETED)),
+            (b"CLW3", 1, tombstone + ROW.pack(1, 3, 3, 7, 1)),
+        ):
+            count = len(payload) // ROW.size
+            body = struct.pack("<8s4Q", magic, base, 1 + count, live, count) + payload
+            (self.store / "LIVE.WAL").write_bytes(body + WORD.pack(fnv64(body)))
+            self.fail_service()
 
     def test_empty_aggregate_and_zero(self):
         replay = Replay()
@@ -252,6 +361,7 @@ class PgLiveRuns(unittest.TestCase):
         with serve(compiler, service, self.root) as (peer, _):
             startup(peer)
             self.error(peer, "UPDATE data SET c2=8 WHERE c0=1 AND c1=1", "53300")
+            self.error(peer, "DELETE FROM data WHERE c0=1 AND c1=1", "53300")
             self.write(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,7)", "INSERT 0 1")
             one(peer, "SELECT crank_lsn()", "crank_lsn", ["4096"], "SELECT 1")
             one(peer, "SELECT COUNT(*) FROM data", "count", ["4096"], "SELECT 1")
@@ -271,22 +381,30 @@ class PgLiveRuns(unittest.TestCase):
         seal.write_bytes(original)
 
         # A retry cannot use its cached ACK after losing a predecessor.
+        children = []
         with self.assertRaisesRegex(RuntimeError, "^server exited with 3$"):
-            with serve(compiler, service, self.root) as (peer, _):
+            with serve(compiler, service, self.root, on_start=children.append) as (peer, _):
                 startup(peer)
                 seal.unlink()
                 with self.assertRaises(EOFError):
                     query(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,7)")
+                self.assertEqual(children[0].wait(timeout=10), 3)
         (self.store / "LIVE.BASE").unlink()
         (self.store / "LIVE.WAL").unlink()
         result = subprocess.run([initializer], cwd=self.root, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 3)
 
     def test_cutover_crashes_and_rename_failures(self):
+        self.cutover_faults("UPDATE data SET c2=8 WHERE c0=1 AND c1=1", "UPDATE 1", [["8"]])
+
+    def test_delete_cutover_crashes_and_rename_failures(self):
+        self.cutover_faults("DELETE FROM data WHERE c0=1 AND c1=1", "DELETE 1", [])
+
+    def cutover_faults(self, statement, command, expected):
         head = self.image(1)
         active = self.store / "LIVE.WAL"
         sealed = self.store / "LIVE.S0"
-        update = "UPDATE data SET c2=8 WHERE c0=1 AND c1=1"
+        lookup = "SELECT c2 FROM data WHERE c0=1"
         for fault in ("VB", "VE", "VA", "LB", "LE", "LA"):
             with self.subTest(fault=fault):
                 active.write_bytes(head)
@@ -299,7 +417,7 @@ class PgLiveRuns(unittest.TestCase):
                                    stderr=subprocess.PIPE) as (peer, _):
                             startup(peer)
                             with self.assertRaises(EOFError):
-                                query(peer, update)
+                                query(peer, statement)
                             self.assertEqual(children[0].wait(timeout=10), status)
                 with children[0].stderr as stream:
                     self.assertEqual(stream.read(), fault.encode())
@@ -312,11 +430,11 @@ class PgLiveRuns(unittest.TestCase):
                 with serve(compiler, service, self.root) as (peer, _):
                     startup(peer)
                     one(peer, "SELECT crank_lsn()", "crank_lsn", [str(256 + published)], "SELECT 1")
-                    one(peer, "SELECT c2 FROM data WHERE c0=1", "c2", ["8" if published else "7"], "SELECT 1")
-                    self.write(peer, update, "UPDATE 1")
+                    self.assertEqual(rows(query(peer, lookup))[1], expected if published else [["7"]])
+                    self.write(peer, statement, command)
                     self.write(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,7)", "INSERT 0 1")
                     one(peer, "SELECT crank_lsn()", "crank_lsn", ["257"], "SELECT 1")
-                    one(peer, "SELECT c2 FROM data WHERE c0=1", "c2", ["8"], "SELECT 1")
+                    self.assertEqual(rows(query(peer, lookup))[1:], (expected, [f"SELECT {len(expected)}"]))
                 self.assertEqual(sealed.read_bytes(), head)
 
     def compact(self, root, code=0, fault=None):
