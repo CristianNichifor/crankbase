@@ -169,3 +169,13 @@ manifest replacement. The 1,024-page bound includes partial pages.
 Every operation validates the published prefix. Appending takes time
 proportional to the stored data and projections require a second pass.
 This fixture does not yet serve SQL.
+
+## Filtered totals
+
+The typed store accepts `sum` followed by a newline and four little-endian
+u64 fields giving the predicate column ID, inclusive low and high bounds
+and measure column ID. The reply contains four u64 words giving matched
+rows, non-null measures, sum low and sum high. Zero non-null measures
+means the SQL-style sum is NULL. The [checks](../benchmarks/test_typed_aggregate.py)
+cover nulls and carry across pages. This command is a local storage
+interface. It does not expose a SQL server.

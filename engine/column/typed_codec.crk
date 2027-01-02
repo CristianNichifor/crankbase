@@ -5,6 +5,7 @@ import catalog.{Catalog, MAX_COLUMNS, empty_catalog, ColumnType}
 import catalog_values.{MAX_VALUE_BYTES}
 import density_filter.{select_range}
 import numeric.{select_numeric_range}
+import packed_words.{unpack_value, width_mask}
 import layout.{SEED, mix}
 import typed_text.{text_encode, text_decode, text_encoded_size, text_decoded_size, equal_mask, plain_equal_mask}
 import typed_block.{encode, decode, encoded_size, decoded_size, encode_version, decode_version, encoded_size_version, decoded_size_version}
@@ -229,6 +230,85 @@ pub fn verify_adaptive(schema: ref Catalog, schema_hash: u64, page: []u8) -> Pag
     let plan = try inspect_page(ref schema, schema_hash, page, NO_RANGE, 0, "")
     if !plan.adaptive { fail PageError.BadHeader }
     return plan.rows
+}
+
+pub type Aggregate { matched: u64, present: u64, low: u64, high: u64 }
+
+fn accumulate(total: mut Aggregate, value: u64) {
+    total.present += 1
+    total.low = int.wrapping_add(total.low, value)
+    if total.low < value { total.high += 1 }
+}
+
+// Only called after inspect_page has checked each numeric block through
+// select_numeric_range. Extents, mode, run lengths, prefix sums, padding,
+// null placeholders and the canonical density/delta choice are proven.
+fn sum_selected(block: []u8, rows: usize, selection: Selection, total: mut Aggregate) -> PageError!void {
+    if selection.count == 0 { return }
+    let common = 32 + (rows + 7) / 8
+    let nulls = block[32..common]
+    let delta = block[common] == 1
+    let encoded = block[common + 1..]
+    let tag = (try read(encoded, 0) & 255) as usize
+    let count = encoded.len / 8 - 2
+    mut payload = [256]u64 { repeat 0 }
+    for i in 0..count { payload[i] = try read(encoded, 8 + i * 8) }
+    mut value: u64 = 0
+    mut run_end: usize = 0
+    mut run: usize = 0
+    for row in 0..rows {
+        // Delta values depend on all preceding rows, including misses.
+        if delta {
+            if row == 0 {
+                value = payload[0]
+            } else if tag != 0 {
+                value += unpack_value(payload[1..count], row - 1, tag, width_mask(tag))
+            }
+        }
+        if selection.mask[row / 64] & ((1 as u64) << ((row % 64) as u64)) == 0 { continue }
+        if nulls[row / 8] & ((1 as u8) << ((row % 8) as u8)) != 0 { continue }
+        if !delta {
+            if tag == 64 {
+                value = payload[row]
+            } else if tag == 65 {
+                value = payload[0]
+            } else if tag == 66 {
+                while row >= run_end {
+                    run_end += payload[run] as usize
+                    value = payload[run + 1]
+                    run += 2
+                }
+            } else if tag > 66 {
+                let width = tag - 66
+                value = payload[0] + unpack_value(payload[1..count], row, width, width_mask(width))
+            } else if tag != 0 {
+                value = unpack_value(payload[0..count], row, tag, width_mask(tag))
+            }
+        }
+        accumulate(mut total, value)
+    }
+}
+
+// COUNT(*), COUNT(measure), and an exact two-word SUM over one page.
+// Both IDs must name unsigned columns, including for an empty selection.
+pub fn aggregate_adaptive(schema: ref Catalog, schema_hash: u64, page: []u8, predicate: Range, measure: u64, total: mut Aggregate) -> PageError!u64 {
+    if predicate.id == 0 or measure == 0 { fail PageError.BadColumn }
+    let plan = try inspect_page(ref schema, schema_hash, page, predicate, 0, "")
+    if !plan.adaptive { fail PageError.BadHeader }
+    mut at = HEADER
+    for i in 0..schema.column_count {
+        let length = try read(page, at)
+        at += 8
+        let end = at + length as usize
+        if schema.columns[i].id == measure {
+            if schema.columns[i].kind != ColumnType.U64 { fail PageError.BadColumn }
+            try sum_selected(page[at..end], plan.rows as usize, plan.selection, mut total)
+            total.matched += plan.selection.count as u64
+            return plan.rows
+        }
+        at = end
+    }
+    fail PageError.BadColumn
 }
 
 pub fn project_adaptive(schema: ref Catalog, schema_hash: u64, page: []u8, id: u64, dest: mut []u8) -> PageError!usize {
