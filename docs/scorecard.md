@@ -120,3 +120,70 @@ session read 3,072,688 bytes and produced identical files. Automatic Row
 grouping committed 128 pipelined requests in nine groups. Group boundaries
 can vary with pipe reads. The first 1,500-column Hybrid row used 12,020
 WAL bytes and a 64-byte manifest. File lengths exclude filesystem overhead.
+
+## January qualification
+
+These hosted Linux trials use Crank revision `6057e131`. Each link
+identifies a separate run. The profiles exercise different endpoints.
+The [Row transaction listener](row.md) has its own recovery tests.
+None of the performance numbers below measures a Row transaction.
+
+### Visibility under concurrent SQL
+
+In the [three-engine trial](https://github.com/CristianNichifor/crankbase/actions/runs/53251104024),
+two writers each issued 128 updates against 4,096 keys. A separate
+connection checked the verifier's acknowledged changes, and another
+ran 64 grouped sums. All three engines passed 128 visibility checks
+each. Times below include waiting from the scheduled arrival.
+
+| Engine | Write p99 ms | Grouped sum p99 ms | Client overlap ms |
+| --- | ---: | ---: | ---: |
+| CrankBase | 2.162 | 3.360 | 42.556 |
+| PostgreSQL | 8.791 | 13.286 | 74.649 |
+| ClickHouse | 61,981.453 | 34.398 | 357.743 |
+
+The ClickHouse adapter serialized synchronous ALTER mutations including
+precheck and postcheck. Its write p99 from adapter entry was 1,135.555 ms.
+The scheduled result includes accumulated backlog. An earlier
+[concurrent submission](https://github.com/CristianNichifor/crankbase/actions/runs/53250795981)
+returned version 62 when 63 was required. The cause remains unresolved.
+See [workload differences](htap.md) before comparing. CrankBase uses
+implicit zeros for 1,497 columns. Storage, protocols, durability and
+process accounting differ. Each engine ran once.
+
+### Where latency targets failed
+
+* [Indexed SQL](https://github.com/CristianNichifor/crankbase/actions/runs/53244588404)
+  at 32 writers delivered 3,914.5 writes/s alone and 2,157.2 writes/s
+  with 64 total sessions. Scheduled write p99 rose from 539.438 to
+  1,457.818 ms. Mixed p99 from adapter entry was 29.068 ms. The Python
+  driver shared one logical CPU across clients. There was no export.
+  Repeat at lower offered rates and with multiple driver cores before
+  attributing the backlog to storage. Preserve both clocks and count
+  rejected writes separately.
+* [Wide CBJ2](https://github.com/CristianNichifor/crankbase/actions/runs/53247607757)
+  used four keys and 1,500 columns. With export, scheduled write p99
+  rose from 2.193 to 15.965 ms and analytical p99 from 2.233 to
+  11.188 ms. This missed the 15% interference goal. Each mode had
+  96 writes, so write p99 was the maximum. Both streams intersected
+  the PAX write through manifest sync interval on five of twelve
+  eight-row exports. Repeat at full generation size.
+
+### Compression and next integration gates
+
+The [business fixture](https://github.com/CristianNichifor/crankbase/actions/runs/53213505243)
+encoded 16,574,082 logical bytes into 2,227,386 bytes including modeled
+block lengths. This gives 7.441× at 1.902 MiB peak RSS with a 1 MiB
+heap limit. Query results matched. Decode plus filter and aggregate
+achieved 0.278× plain speed on business data and 0.223× on noisy
+data. Measure the newer packed predicates on reopened pages with
+identical validation and result checks before claiming speed parity.
+
+The next correctness gate is a single SQL endpoint that can update
+65,537 live keys, checkpoint, reopen and reproduce point and aggregate
+results at the acknowledged LSN. The [winner runs](winner-runs.md)
+currently handle point reads with a bounded 256-change durable tail.
+Exercise the next change at capacity, pin an older reader, force
+cutover and retry across restart. Keep [restore](anchored-restore.md)
+restricted to single-record histories until batch boundaries survive
+replay. A 100-million-row concurrent SQL trial is still outstanding.

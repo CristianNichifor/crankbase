@@ -338,3 +338,19 @@ clang -std=gnu11 -O1 "$out/transaction/module.c" benchmarks/faults.c \
   -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/transaction-faults"
 python3 benchmarks/test_transactions.py "$out/transaction/program" "$out/transaction-faults"
 ```
+
+## Explicit SQL transactions on the Row engine
+
+The [pg_txn](../engine/transactions/pg_txn.crk) loopback fixture uses
+the Row writer lock and durable batch publication. Use a dedicated store
+and Simple Query. Each peer can BEGIN a snapshot, stage up to 16 changes
+to distinct keys, read its staged values, COMMIT or ROLLBACK. Writes
+require BEGIN. The fixed grant covers keys 0 through 127 and columns
+c0, c1 and c2. A statement error aborts the transaction and disconnect
+discards uncommitted changes. A successful statement inside BEGIN does
+not acknowledge durability. Wait for successful COMMIT.
+
+Conflicting writes since the snapshot fail at commit. Disjoint write sets
+can commit, so write skew remains possible. The [tests](../benchmarks/test_pg_txn.py)
+include peer reuse and a partial WAL write under a Linux file size limit.
+There is no cross-profile transaction coordinator, authentication or TLS.

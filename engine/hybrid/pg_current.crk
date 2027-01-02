@@ -190,6 +190,11 @@ fn pg_mutation(query: mut QueryOnline, folder: ref host.DirectoryAccess, input: 
 // Keep protocol framing, peer lifecycle and output buffering identical
 // for both services. Each owns its statement and publication semantics.
 pub trait Session {
+    // Stateless services need no per-peer context. Transactional services
+    // use these hooks to bind a request, set ReadyForQuery and drop state.
+    fn select_peer(self: mut Self, slot: usize) {}
+    fn finish_reply(self: mut Self, reply: mut []u8) {}
+    fn discard_peer(self: mut Self, slot: usize) {}
     fn failed(self: ref Self) -> bool
     fn execute_sql(self: mut Self, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize
 }
@@ -214,8 +219,15 @@ fn pg_dispatch(comptime T: Type, client: mut PgClient, request: []u8, out: mut [
         return n
     }
     if request[0] == 'X' { fail pgwire.WireError.BadFrame }
-    if request[0] != 'Q' or request.len < 6 { return try pg_error(mut out, "08P01", "unsupported protocol message") }
-    return try Session.execute_sql(mut query, ref folder, request[5..], mut out)
+    Session.select_peer(mut query, server.place(client.peer))
+    mut end: usize = 0
+    if request[0] != 'Q' or request.len < 6 {
+        end = try pg_error(mut out, "08P01", "unsupported protocol message")
+    } else {
+        end = try Session.execute_sql(mut query, ref folder, request[5..], mut out)
+    }
+    Session.finish_reply(mut query, mut out[0..end])
+    return end
 }
 
 fn pg_step(comptime T: Type, door: mut server.Server, event: server.Event, client: mut PgClient, input: mut []u8, out: mut []u8, clock: time.Clock, query: mut T, folder: ref host.DirectoryAccess) -> server.Error!void where T: Session {
@@ -284,11 +296,13 @@ pub fn serve_places(comptime T: Type, comptime places: usize, door: mut server.S
                 if why == server.Error.NotReady { continue }
                 if Session.failed(ref query) { fail why }
                 server.drop(mut door, event.peer)
+                Session.discard_peer(mut query, at)
                 clients[at] = idle
                 continue
             }
             if stopping and clients[at].length == 0 {
                 server.drop(mut door, event.peer)
+                Session.discard_peer(mut query, at)
                 clients[at] = idle
             }
         }
@@ -296,7 +310,10 @@ pub fn serve_places(comptime T: Type, comptime places: usize, door: mut server.S
             stopping = true
             server.end_all_by(mut door, time.now(clock) + time.from_seconds(2))
             for client in clients {
-                if client.length == 0 and server.place(client.peer) < places { server.drop(mut door, client.peer) }
+                if client.length == 0 and server.place(client.peer) < places {
+                    Session.discard_peer(mut query, server.place(client.peer))
+                    server.drop(mut door, client.peer)
+                }
             }
         }
         if turn.incoming and !stopping {

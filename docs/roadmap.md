@@ -1,5 +1,6 @@
 # CrankBase implementation roadmap
 
+[January qualification results and remaining gates](scorecard.md#january-qualification)
 [Product roadmap · next 24 work items, competitive evidence and v1 gates](product-roadmap.md)
 
 **First MVP — CrankBase-Col on one Linux machine.** A user can load a

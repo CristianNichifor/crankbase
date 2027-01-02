@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:dir"
+import "core:file_lock"
+import "core:host"
+import "core:path"
+import "core:server"
+import "col:pgwire"
+import "col:query_context"
+import "col:sql"
+import "hybrid:pg_current"
+import "row:frame"
+import "row:index"
+import "row:manifest"
+import "row:publication"
+import "row:store"
+import "row:transaction"
+
+// Trusted loopback only. The writer holds ROW.WRITER throughout recovery
+// and serving. No statement other than COMMIT changes the published state.
+const BATCH: usize = 16
+type Tx {
+    active: bool
+    aborted: bool
+    snapshot: u64
+    count: usize
+    changes: [BATCH]index.Change
+}
+
+fn idle() -> Tx {
+    let blank = index.Change { key: 0, value: 0, deleted: false }
+    return Tx { active: false, aborted: false, snapshot: 0, count: 0, changes: [BATCH]index.Change { repeat blank } }
+}
+
+type Engine {
+    state: index.State
+    head: manifest.Head
+    fatal: bool
+    peer: usize
+    sessions: [pg_current.PG_CLIENTS]Tx
+}
+
+fn opened(folder: ref host.DirectoryAccess) -> publication.WriteError!Engine {
+    try dir.sync(ref folder)
+    mut head = manifest.Head { sequence: 0, log_hash: 0, end: 0 }
+    head = store.read_head(ref folder) catch |why| {
+        if why != store.StoreError.NotFound { fail why }
+        return try load(ref folder, try publication.initialize(ref folder))
+    }
+    return try load(ref folder, head)
+}
+
+fn load(folder: ref host.DirectoryAccess, head: manifest.Head) -> publication.WriteError!Engine {
+    mut state = index.empty()
+    mut heap = system_allocator()
+    mut bytes = try buffer.fill(mut heap, store.LOG_BYTES, 0 as u8)
+    let prior = try store.recover(ref folder, head, mut bytes, mut state, "")
+    if prior.last != head.sequence { fail publication.WriteError.BadFrameOrder }
+    let blank = idle()
+    return Engine { state, head, fatal: false, peer: 0, sessions: [pg_current.PG_CLIENTS]Tx { repeat blank } }
+}
+
+fn done(out: mut []u8, tag: []u8) -> pgwire.WireError!usize {
+    let end = try pgwire.message(mut out, 0, 'C', tag)
+    return try pgwire.ready(mut out, end)
+}
+
+fn commit(engine: mut Engine, folder: ref host.DirectoryAccess, batch: Tx, out: mut []u8) -> pgwire.WireError!usize {
+    if batch.count == 0 { return try done(mut out, "COMMIT\x00") }
+    // Validate the entire write set against the BEGIN snapshot. A concurrent
+    // disjoint commit can advance the head without invalidating these keys.
+    let changes = batch.changes[0..batch.count]
+    mut next = engine.state
+    transaction.stage(mut next, batch.snapshot, false, changes) catch |why| {
+        if why == transaction.TxError.Conflict {
+            return try pg_current.pg_error(mut out, "40001", "write conflict")
+        }
+        return try pg_current.pg_error(mut out, "54000", "transaction capacity exceeded")
+    }
+    mut frame_bytes = [440]u8 { repeat 0 }
+    let size = frame.encode(next.sequence, next.sequence, changes, mut frame_bytes) catch fail pgwire.WireError.BadFrame
+    let published = publication.append_group(ref folder, engine.head, frame_bytes[0..size], next.sequence) catch {
+        // Publication can fail after rename. No subsequent request may use
+        // either in-memory copy until restart reconciles the durable head.
+        engine.fatal = true
+        fail pgwire.WireError.BadFrame
+    }
+    engine.state = next
+    engine.head = published
+    return try done(mut out, "COMMIT\x00")
+}
+
+fn mutate(state: ref index.State, tx: mut Tx, grant: ref query_context.QueryContext, bound: query_context.Binding, text: []u8, out: mut []u8) -> pgwire.WireError!usize {
+    let change = sql.bind_mutation(text) catch |why| { return try pg_current.pg_bind_error(mut out, why) }
+    if !tx.active { return try pg_current.pg_error(mut out, "25000", "BEGIN required") }
+    let columns = [3]usize { 0, 1, 2 }
+    query_context.check_write(ref grant, bound, change.key, columns) catch {
+        return try pg_current.pg_error(mut out, "42501", "access denied")
+    }
+    if change.value > 9223372036854775807 { return try pg_current.pg_error(mut out, "22003", "out of BIGINT range") }
+    let version = index.version_at(ref state, change.key, tx.snapshot) catch fail pgwire.WireError.BadFrame
+    if version != change.expected { return try pg_current.pg_error(mut out, "40001", "row version conflict") }
+    for i in 0..tx.count {
+        if tx.changes[i].key == change.key { return try pg_current.pg_error(mut out, "40001", "duplicate write") }
+    }
+    if tx.count == BATCH { return try pg_current.pg_error(mut out, "54000", "transaction capacity exceeded") }
+    tx.changes[tx.count] = index.Change { key: change.key, value: change.value, deleted: false }
+    tx.count += 1
+    if change.expected == 0 { return try done(mut out, "INSERT 0 1\x00") }
+    return try done(mut out, "UPDATE 1\x00")
+}
+
+fn point(state: ref index.State, tx: ref Tx, grant: ref query_context.QueryContext, bound: query_context.Binding, text: []u8, out: mut []u8) -> pgwire.WireError!usize {
+    let plan = sql.bind(text, bound.width) catch |why| { return try pg_current.pg_bind_error(mut out, why) }
+    if plan.kind != sql.Kind.Project or plan.filter != 0 or plan.op != sql.Op.Eq {
+        return try pg_current.pg_error(mut out, "0A000", "expected a primary key lookup")
+    }
+    let cols = [2]usize { 0, plan.column }
+    query_context.check_read(ref grant, bound, cols) catch {
+        return try pg_current.pg_error(mut out, "42501", "access denied")
+    }
+    if !query_context.visible(ref grant, bound, plan.value) { return try pg_current.pg_error(mut out, "42501", "access denied") }
+    mut version = index.version_at(ref state, plan.value, tx.snapshot) catch fail pgwire.WireError.BadFrame
+    let prior = index.get(ref state, plan.value, tx.snapshot) catch fail pgwire.WireError.BadFrame
+    mut value = prior.value
+    for i in 0..tx.count {
+        if tx.changes[i].key == plan.value {
+            value = tx.changes[i].value
+            version += 1
+        }
+    }
+    if plan.column == 0 { value = plan.value }
+    if plan.column == 1 { value = version }
+    if value > 9223372036854775807 { return try pg_current.pg_error(mut out, "22003", "out of BIGINT range") }
+    let name = [2]u8 { 'c', '0' + plan.column as u8 }
+    mut end = try pgwire.describe(mut out, 0, name, 20, 0)
+    if version > 0 and plan.limit > 0 {
+        end = try pg_current.pg_row(mut out, end, value, false)
+        end = try pgwire.message(mut out, end, 'C', "SELECT 1\x00")
+    } else {
+        end = try pgwire.message(mut out, end, 'C', "SELECT 0\x00")
+    }
+    return try pgwire.ready(mut out, end)
+}
+
+fn boundary(text: []u8, keyword: []u8) -> bool {
+    mut at: usize = 0
+    if !sql.matches(sql.take(text, mut at), keyword) { return false }
+    let tail = sql.take(text, mut at)
+    return tail.len == 0 or (tail == ";" and sql.take(text, mut at).len == 0)
+}
+
+impl pg_current.Session for Engine {
+    fn failed(self: ref Engine) -> bool { return self.fatal }
+    fn select_peer(self: mut Engine, slot: usize) { self.peer = slot }
+    fn discard_peer(self: mut Engine, slot: usize) { self.sessions[slot] = idle() }
+
+    fn finish_reply(self: mut Engine, reply: mut []u8) {
+        let slot = self.peer
+        if !self.sessions[slot].active { return }
+        if reply[0] == 'E' { self.sessions[slot].aborted = true }
+        reply[reply.len - 1] = 'T'
+        if self.sessions[slot].aborted { reply[reply.len - 1] = 'E' }
+    }
+
+    fn execute_sql(self: mut Engine, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+        if input.len == 0 or input[input.len - 1] != 0 { return try pg_current.pg_error(mut out, "08P01", "invalid query frame") }
+        let text = input[0..input.len - 1]
+        for c in text { if c == 0 { return try pg_current.pg_error(mut out, "08P01", "invalid query frame") } }
+        let slot = self.peer
+        mut tx = self.sessions[slot]
+        if boundary(text, "rollback") or boundary(text, "commit") {
+            self.sessions[slot] = idle()
+            if !tx.active { return try pg_current.pg_error(mut out, "25000", "no active transaction") }
+            if tx.aborted or boundary(text, "rollback") { return try done(mut out, "ROLLBACK\x00") }
+            return try commit(mut self, ref folder, tx, mut out)
+        }
+        if tx.aborted { return try pg_current.pg_error(mut out, "25P02", "transaction aborted") }
+        if !tx.active { tx.snapshot = self.state.sequence }
+        if boundary(text, "begin") {
+            if tx.active { return try pg_current.pg_error(mut out, "25001", "transaction already active") }
+            tx.active = true
+            self.sessions[slot] = tx
+            return try done(mut out, "BEGIN\x00")
+        }
+        let bound = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: tx.snapshot + 1, width: 1500 }
+        let cols = [3]usize { 0, 1, 2 }
+        let grant = query_context.issue(bound, cols, cols, 0, 128) catch fail pgwire.WireError.BadFrame
+        if pg_current.starts(text, "insert") or pg_current.starts(text, "update") {
+            let end = try mutate(ref self.state, mut tx, ref grant, bound, text, mut out)
+            self.sessions[slot] = tx
+            return end
+        }
+        return try point(ref self.state, ref tx, ref grant, bound, text, mut out)
+    }
+}
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "ROW.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    mut query = opened(ref folder) catch { return 3 }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    if server.capacity(door) == 0 or server.capacity(door) > pg_current.PG_CLIENTS { return 2 }
+    pg_current.pg_serve(Engine, mut door, clock, ref folder, mut query) catch { return 3 }
+    return 0
+}
