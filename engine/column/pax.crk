@@ -163,3 +163,25 @@ test "sum, weight and weighted addition overflow are recoverable" {
     data[256] = int.max_value(u64) / 2
     assert(overflows(data))
 }
+
+// A partition shares the page's key column and keeps physical weights.
+// Its selected count applies to all rows, independent of the column range.
+pub fn scan_range(page: []u64, rows: usize, first: usize, end: usize) -> ScanError!PageStats {
+    let width = try page_width(page.len, rows)
+    if first >= end or end > width { fail ScanError.BadColumn }
+    return try reduce_columns(page, rows, first, end)
+}
+
+fn range_rejected(page: []u64, rows: usize, first: usize, end: usize, expected: ScanError) -> bool {
+    let stats = scan_range(page, rows, first, end) catch |why| { return why == expected }
+    return false
+}
+
+test "column partitions reject malformed pages and out of bounds ranges" {
+    let page = [512]u64 { repeat 1 }
+    assert(range_rejected(page[1..], 1, 0, 1, ScanError.BadPage))
+    assert(range_rejected(page, 257, 0, 1, ScanError.BadPage))
+    assert(range_rejected(page, 1, 1, 1, ScanError.BadColumn))
+    assert(range_rejected(page, 1, 2, 1, ScanError.BadColumn))
+    assert(range_rejected(page, 1, 1, int.max_value(usize), ScanError.BadColumn))
+}
