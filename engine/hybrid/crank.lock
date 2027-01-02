@@ -5,12 +5,14 @@ compiler = "crank sha256:39a5bebb36e8750bb7882eb98026b68ca36e36168d81ff80dc05888
 [[root]]
 name = "col"
 path = "../column"
-tree = "sha256:b8a9c2c86e2c6243ea9f4166be5014a111186c7f612bda4dc62eb8fff0d9e75c"
+tree = "sha256:fb2d103c70b6f525a43715a8a35915e516f29706191c5f860803407328bc661d"
 files = [
   ["bitpack.crk", "sha256:6a14c449b57e36b238d01a01dcf6eb4cadfa6416c3ba47ae9a450de3a7d02c8b"],
   ["business_data.crk", "sha256:acee47bd6a0a262dc53defa5b4a0d5922943f4ce1d79d590b1b1778dedafe411"],
   ["business_numeric.crk", "sha256:d35c24a9f430955aaef6f84cc8e029e99b196588597858de6658e33b1c27e5ae"],
-  ["business_strings.crk", "sha256:cb88d601a2378d42c7801bd65309f10d40d24ca6bcc99582c4da1c4964c9b6bb"],
+  ["business_predicate.crk", "sha256:3a9aff9cc0f40007c4715a4be55f3167afec5fe06904118473e9580290af32da"],
+  ["business_predicate_tool.crk", "sha256:c086496466b4700767ec2229a203a16270e35afdb410859663d9abfd5f14cfa2"],
+  ["business_strings.crk", "sha256:c545ff26df92bf669501feeb9dd4ddceeee51a7d7e0e2ab0bae93366d4f8a040"],
   ["byte_shuffle.crk", "sha256:815e7d896c7310133223398fd67e76eb1ffb6f4affd14d8ee39abed9ba64ceeb"],
   ["byte_shuffle_tool.crk", "sha256:2821c7da9aacb619fc80713907261921a5450a5c64bb4fe12d025dfb2cb9fcd2"],
   ["catalog.crk", "sha256:4f5a2cfa5ee08c40261d0c3048f60c312ff630baf295f4982a7484a3012e9586"],

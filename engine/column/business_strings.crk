@@ -75,25 +75,30 @@ pub fn encode_strings(offsets: []u64, data: []u8, nulls: []u8, dest: mut []u8) -
     return copy(mut dest, at, indices[0..bytes])
 }
 
-fn code(indices: []u8, i: usize) -> usize {
+pub fn code(indices: []u8, i: usize) -> usize {
     return ((indices[i / 2] >> (4 * (i % 2) as u8)) & 15) as usize
 }
 
-pub fn decode_strings(encoded: []u8, nulls: mut []u8, offsets: mut []u64, data: mut []u8) -> FrontError!usize {
-    if encoded.len == 0 { fail FrontError.BadBlock }
-    if encoded[0] & 128 == 0 { return try decode_front(encoded, mut nulls, mut offsets, mut data) }
-    if offsets.len < 2 or offsets.len > PAGE_ROWS + 1 { fail FrontError.BadShape }
-    let rows = offsets.len - 1
-    if nulls.len != (rows + 7) / 8 { fail FrontError.BadShape }
+// A validated view of a dictionary. Entry offsets refer to the original
+// encoded block. No expanded row data is required for ID predicates.
+pub type Dictionary {
+    bitmap: [32]u8, count: usize, starts: [LIMIT]usize, ends: [LIMIT]usize,
+    indices: []u8, expanded: usize,
+}
+
+pub fn parse_dictionary(encoded: []u8, rows: usize) -> FrontError!Dictionary {
+    if rows == 0 or rows > PAGE_ROWS { fail FrontError.BadShape }
+    if encoded.len == 0 or encoded[0] & 128 == 0 { fail FrontError.BadBlock }
+    let bytes = (rows + 7) / 8
     mut bitmap = [32]u8 { repeat 0 }
     mut mode = [33]u8 { repeat 0 }
     mode[0] = encoded[0] & 127
     mut head: usize = 1
     if mode[0] == 2 {
-        if encoded.len < 1 + nulls.len { fail FrontError.BadBlock }
-        head = copy(mut mode, 1, encoded[1..1 + nulls.len])
+        if encoded.len < 1 + bytes { fail FrontError.BadBlock }
+        head = copy(mut mode, 1, encoded[1..1 + bytes])
     }
-    decode_mode(mode[0..head], rows, mut bitmap[0..nulls.len]) catch fail FrontError.BadBlock
+    decode_mode(mode[0..head], rows, mut bitmap[0..bytes]) catch fail FrontError.BadBlock
     if encoded.len <= head { fail FrontError.BadBlock }
     let count = encoded[head] as usize
     if count == 0 or count > LIMIT { fail FrontError.BadBlock }
@@ -129,15 +134,25 @@ pub fn decode_strings(encoded: []u8, nulls: mut []u8, offsets: mut []u64, data: 
         expanded += ends[index] - starts[index]
     }
     if used != count or encoded.len >= head + present + expanded { fail FrontError.BadBlock }
-    if data.len < expanded { fail FrontError.ShortOutput }
-    copy(mut nulls, 0, bitmap[0..(rows + 7) / 8])
+    return Dictionary { bitmap, count, starts, ends, indices, expanded }
+}
+
+pub fn decode_strings(encoded: []u8, nulls: mut []u8, offsets: mut []u64, data: mut []u8) -> FrontError!usize {
+    if encoded.len == 0 { fail FrontError.BadBlock }
+    if encoded[0] & 128 == 0 { return try decode_front(encoded, mut nulls, mut offsets, mut data) }
+    if offsets.len < 2 or offsets.len > PAGE_ROWS + 1 { fail FrontError.BadShape }
+    let rows = offsets.len - 1
+    if nulls.len != (rows + 7) / 8 { fail FrontError.BadShape }
+    let dict = try parse_dictionary(encoded, rows)
+    if data.len < dict.expanded { fail FrontError.ShortOutput }
+    copy(mut nulls, 0, dict.bitmap[0..(rows + 7) / 8])
     offsets[0] = 0
     mut i: usize = 0
     mut pos: usize = 0
     for row in 0..rows {
-        if !missing(bitmap, row) {
-            let index = code(indices, i)
-            pos = copy(mut data, pos, encoded[starts[index]..ends[index]])
+        if !missing(dict.bitmap, row) {
+            let index = code(dict.indices, i)
+            pos = copy(mut data, pos, encoded[dict.starts[index]..dict.ends[index]])
             i += 1
         }
         offsets[row + 1] = pos as u64

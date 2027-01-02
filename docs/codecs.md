@@ -214,3 +214,15 @@ a symbol and end inside another one. The reader still checks the
 remaining codes and canonical token boundaries before returning
 success. Semantics are binary substring containment. SQL pattern
 matching, dictionary training and FSST interchange remain open.
+
+## Predicates on business blocks
+
+[Business predicates](../engine/column/business_predicate.crk) evaluate
+string comparisons once per dictionary entry and test packed four-bit
+IDs in row order. A null has no ID. Even a negative comparison excludes
+it. Front-coded values use caller scratch and a validated decode.
+Scaled decimals support an exact lower bound on the represented numeric
+values. Other numeric modes signal the caller to decode. The
+[mask tests](../benchmarks/test_business_predicate.py) compare individual
+rows including nulls, boundary values and malformed streams. These are
+codec-level checks. SQL and end-to-end speed require separate evidence.
