@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import subprocess
 import tempfile
+from threading import Lock
 import time
 
 from oracle import COLUMNS
@@ -27,7 +28,7 @@ def metadata(engine):
         version = subprocess.check_output(["clickhouse", "server", "--version"], text=True).strip()
         return dict(version=version, driver="persistent HTTP over loopback",
                     schema="1500 UInt64 columns, c3..1499 default 0, MergeTree ORDER BY c0",
-                    updates="single writer per key, precheck, ALTER UPDATE mutations_sync=1, postcheck",
+                    updates="serialized adapter writes, single writer per key, precheck, ALTER UPDATE mutations_sync=1, postcheck",
                     durability="local mutation completion, default MergeTree buffering, no forced fsync")
     raise ValueError(engine)
 
@@ -59,8 +60,9 @@ class Postgres(Session):
 
 
 class ClickHouse(Session):
-    def __init__(self, conn):
+    def __init__(self, conn, mutation_lock=None):
         self.conn = conn
+        self.mutation_lock = mutation_lock or Lock()
 
     def query(self, sql):
         self.conn.request("POST", "/?wait_end_of_query=1", sql)
@@ -71,13 +73,21 @@ class ClickHouse(Session):
         return [tuple(map(int, row.split(b"\t"))) for row in body.splitlines()]
 
     def update(self, key, version, group):
+        with self.mutation_lock:
+            self.mutate(key, version, group)
+
+    def mutate(self, key, version, group):
         # ALTER has no affected-row count. Check both sides in the single-writer workload.
-        if self.query(f"SELECT c1 FROM data WHERE c0={key}") != [(version,)]:
-            raise ValueError("unexpected version before mutation")
+        observed = self.query(f"SELECT c1 FROM data WHERE c0={key}")
+        expected = [(version,)]
+        if observed != expected:
+            raise ValueError(f"ClickHouse before mutation key={key} expected={expected} observed={observed}")
         self.query(f"ALTER TABLE data UPDATE c1=c1+1,c2={group} "
                    f"WHERE c0={key} AND c1={version} SETTINGS mutations_sync=1")
-        if self.query(f"SELECT c1,c2 FROM data WHERE c0={key}") != [(version + 1, group)]:
-            raise ValueError("unexpected row after mutation")
+        observed = self.query(f"SELECT c1,c2 FROM data WHERE c0={key}")
+        expected = [(version + 1, group)]
+        if observed != expected:
+            raise ValueError(f"ClickHouse after mutation key={key} expected={expected} observed={observed}")
 
 
 @contextmanager
@@ -97,17 +107,19 @@ def postgres(work, port):
     subprocess.run([*ctl, "-l", work / "postgres.log", "-o", options, "start"],
                    check=True, stdout=subprocess.DEVNULL)
     try:
-        yield connect
+        yield connect, int((work / "postmaster.pid").read_text().splitlines()[0])
     finally:
         subprocess.run([*ctl, "-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
 
 
 @contextmanager
 def clickhouse(work, port):
+    mutation_lock = Lock()
+
     @contextmanager
     def connect():
         with closing(HTTPConnection(HOST, port, timeout=60)) as conn:
-            yield ClickHouse(conn)
+            yield ClickHouse(conn, mutation_lock)
 
     (work / "config.xml").write_text(f"""<clickhouse>
         <logger><level>warning</level><console>1</console></logger>
@@ -136,7 +148,7 @@ def clickhouse(work, port):
                     time.sleep(.1)
             else:
                 raise RuntimeError("ClickHouse failed to start")
-            yield connect
+            yield connect, server.pid
         finally:
             server.terminate()
             try:
@@ -156,16 +168,23 @@ def schema(engine):
 
 
 @contextmanager
-def serve(engine, rows):
+def serve(engine, rows, footprint=None):
     launch = {"postgres": postgres, "clickhouse": clickhouse}[engine]
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
-    with tempfile.TemporaryDirectory() as work, launch(Path(work), port) as connect:
+    with tempfile.TemporaryDirectory() as work, launch(Path(work), port) as (connect, pid):
+        if footprint:
+            footprint.empty(Path(work), pid)
         with connect() as db:
             db.query(schema(engine))
             values = ",".join(f"({k},{v},{g})" for k, v, g in rows)
             db.query(f"INSERT INTO data (c0,c1,c2) VALUES {values}")
             if db.query("SELECT count(*) FROM data") != [(len(rows),)]:
                 raise ValueError("incomplete peer seed")
+            if footprint:
+                footprint.snapshot("before", db)
         yield connect
+        if footprint:
+            with connect() as db:
+                footprint.snapshot("after", db)

@@ -30,7 +30,11 @@ delay. The report shows both scheduled and dispatch latency.
   three BIGINT columns and 1,497 zero-valued INTEGER columns to fit its
   heap tuple size. The conditional UPDATE returns the changed fields.
 * ClickHouse uses HTTP and MergeTree with 1,500 UInt64 columns. One
-  writer owns each mutated key. Precheck, synchronous local ALTER UPDATE
+  writer owns each mutated key. The adapter serializes both writers,
+  including queue time in each sample. Reads remain concurrent.
+  [An earlier trial](https://github.com/CristianNichifor/crankbase/actions/runs/53250795981)
+  returned version 62 when 63 was required after simultaneous mutation
+  submission. The cause remains open. Precheck, synchronous local ALTER UPDATE
   and postcheck are included in each write. Completion does not imply
   the same durability as a synced WAL.
 

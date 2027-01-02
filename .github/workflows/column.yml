@@ -489,7 +489,7 @@ jobs:
           done
       - name: Validate overlap and visibility across all receipts
         run: |
-          python3 benchmarks/htap_report.py "$RUNNER_TEMP/htap-proof" --revision "$ENGINE_REV" --compiler-sha "$COMPILER_REV" >> "$GITHUB_STEP_SUMMARY"
+          python3 benchmarks/htap_report.py "$RUNNER_TEMP/htap-proof" --require-resources --revision "$ENGINE_REV" --compiler-sha "$COMPILER_REV" >> "$GITHUB_STEP_SUMMARY"
       - name: Archive the htap control receipt
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
