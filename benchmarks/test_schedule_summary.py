@@ -23,7 +23,7 @@ class ScheduleSummary(unittest.TestCase):
             path.write_text("attachment presence fixture")
         scan = summary.load_json(ARCHIVE / "evidence.json")
         self.env = dict(summary.LEGACY_SCHEDULE, ENGINE_REV=scan["builds"]["engine"]["commit"],
-                        COMPILER_REV=scan["compiler"]["commit"])
+                        COMPILER_REV=scan["compiler"]["commit"], RUNNER_TEMP=str(self.root))
 
     def test_only_exact_scheduled_invocation_uses_the_archived_contract(self):
         report = summary.cli_report(self.root, True, self.env)
@@ -36,6 +36,19 @@ class ScheduleSummary(unittest.TestCase):
                 summary.cli_report(self.root, True, dict(self.env, **{key: "changed"}))
         with self.assertRaisesRegex(ValueError, "missing row-store/session"):
             summary.render_directory(ARCHIVE, ci=True)
+
+    def test_archived_replays_inherit_schedule_without_using_legacy_inventory(self):
+        for root in (self.root, ARCHIVE):
+            with self.subTest(root=root):
+                report = summary.cli_report(root / "full", True, self.env)
+                self.assertIn("100,000,000 rows", report)
+                self.assertNotIn("Partial compatibility", report)
+        for temp in (None, "", str(self.root.parent), str(self.root / "other")):
+            env = dict(self.env, RUNNER_TEMP=temp)
+            if temp is None:
+                del env["RUNNER_TEMP"]
+            with self.subTest(temp=temp), self.assertRaisesRegex(ValueError, "missing row-store/session"):
+                summary.cli_report(self.root, True, env)
 
     def test_all_legacy_inputs_remain_mandatory(self):
         root = self.root
