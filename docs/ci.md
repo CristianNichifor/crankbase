@@ -148,6 +148,13 @@ failed and no Linux archive was uploaded.
 
 The CLI recognizes only that exact scheduled workflow revision, repository,
 workflow ref and chunk profile using [GitHub runner variables](https://docs.github.com/en/actions/reference/workflows-and-actions/variables).
+[Run 53292002863](https://github.com/CristianNichifor/crankbase/actions/runs/53292002863)
+showed that archived CLI replays inherit the same workflow variables
+during unittest discovery. The 100-million-row full scan failed because
+the chunk report required a Row latency file. Only a CLI invocation
+targeting the absolute `RUNNER_TEMP` directory itself now selects the
+legacy report. Archived and nested paths retain their own profile checks.
+
 The partial report validates the scan and peer builds, fresh Row sample,
 snapshot, append smoke receipt and both recovery traces. It checks the
 other 12 attachments for presence and nonzero size. The legacy job cannot

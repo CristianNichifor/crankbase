@@ -558,7 +558,10 @@ bitpack/sizes.json codecs.csv tail/lengths.json tail/conversions.csv""".split()
 
 
 def cli_report(directory, ci, env):
-    if not ci or not all(env.get(key) == value for key, value in LEGACY_SCHEDULE.items()):
+    # Discovery runs archived CLI replays with the same workflow environment.
+    # Only the final summary step passes the runner's output root itself.
+    if (not ci or not all(env.get(key) == value for key, value in LEGACY_SCHEDULE.items())
+            or not directory.is_absolute() or str(directory) != env.get("RUNNER_TEMP")):
         return render_directory(directory, ci)
 
     if __package__:
