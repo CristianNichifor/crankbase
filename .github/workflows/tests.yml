@@ -176,6 +176,15 @@ jobs:
           ../crank-lang/crank build engine/row/changes.crk --target native --release \
             --memory-limit 1MiB -o "$out/changes"
           python3 benchmarks/test_row_changes.py "$out/transaction/program" "$out/changes/program"
+      - name: Row · verify stream identity, bootstrap and bounded continuation
+        run: |
+          out="$RUNNER_TEMP/row-store"
+          ../crank-lang/crank build engine/row/stream.crk --target native --release \
+            --memory-limit 1MiB -o "$out/stream"
+          clang -std=gnu11 -O1 "$out/stream/module.c" benchmarks/faults.c \
+            -Wl,--wrap=write,--wrap=fsync,--wrap=renameat -lm -o "$out/stream-faults"
+          python3 benchmarks/test_row_stream.py "$out"
+          echo "Row CDC verified pinned snapshot handoff, stream and cursor continuity, full WAL replay and 20 enrollment fault cases." >> "$GITHUB_STEP_SUMMARY"
       - name: Row · coalesce pipelined frames and recover interrupted groups
         id: automatic
         run: |
@@ -513,12 +522,16 @@ jobs:
             -Wl,--wrap=setsockopt,--wrap=recv -lm -o "$out/pg_txn/options"
           python3 benchmarks/check_pg_sockets.py ../crank-lang "$out/pg_txn/options"
           python3 benchmarks/test_pg_txn.py ../crank-lang "$out"
+          echo "Row SQL verified savepoint rollback and release, failed-session reuse, snapshot conflicts and exact WAL recovery." >> "$GITHUB_STEP_SUMMARY"
           python3 benchmarks/test_pg_indexed.py ../crank-lang "$out"
           python3 benchmarks/test_pg_anchored.py ../crank-lang "$out"
           for entry in backup_anchored restore_anchored; do
             ../crank-lang/crank build engine/hybrid/${entry}.crk --target native --release --memory-limit 8MiB -o "$out/$entry"
             clang -std=gnu11 -O1 "$out/$entry/module.c" benchmarks/indexed_backup_gate.c -Wl,--wrap=renameat -Wl,--wrap=fsync -lm -o "$out/$entry/gate"
           done
+          ../crank-lang/crank build engine/hybrid/backup_online.crk --target native --release --memory-limit 8MiB -o "$out/backup_online"
+          clang -std=gnu11 -O1 "$out/backup_online/module.c" benchmarks/indexed_backup_gate.c benchmarks/online_backup_gate.c \
+            -Wl,--wrap=openat -Wl,--wrap=renameat -Wl,--wrap=fsync -lm -o "$out/backup_online/gate"
           python3 benchmarks/test_indexed_backup.py ../crank-lang "$out"
           python3 benchmarks/test_pg_grouped.py ../crank-lang "$out"
           python3 benchmarks/test_wide_sql.py ../crank-lang "$out/pg_wide/program"

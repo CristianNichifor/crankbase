@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "base:mem"
+import "core:binary"
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import frame.{hash_bytes, hash_from}
+import index.{Change, State, copy_visible, empty}
+import manifest.{Head}
+import store.{LOG_BYTES, StoreError, read_head, recover}
+
+const MAGIC: u64 = 0x32444352
+const ID_MAGIC: u64 = 0x32495352
+const ENROLL: u64 = 0
+const SNAPSHOT: u64 = 1
+const RESUME: u64 = 2
+
+error StreamError {
+    include StoreError,
+    include mem.Error,
+    include io.ExactReadError,
+    InvalidRequest,
+    InvalidIdentity,
+    CursorGap,
+}
+
+fn word(bytes: []u8, offset: usize) -> StreamError!u64 {
+    return try binary.read_u64(bytes, offset, binary.Endian.Little)
+}
+
+fn put(bytes: mut []u8, offset: usize, value: u64) -> StreamError!void {
+    let written = try binary.write_u64(mut bytes, offset, value, binary.Endian.Little)
+}
+
+// The caller has already replayed the entire pinned WAL with store.recover.
+// Never use untrusted cursor values as byte offsets.
+fn position(log: []u8, count: u64, head: Head) -> StreamError!usize {
+    if count > head.sequence { fail StreamError.CursorGap }
+    mut at: usize = 0
+    for i in 0..count as usize {
+        at += (try word(log, at + 16)) as usize
+    }
+    return at
+}
+
+fn verify(log: []u8, sequence: u64, checksum: u64, head: Head) -> StreamError!usize {
+    let end = try position(log, sequence, head)
+    if hash_bytes(log[0..end]) != checksum { fail StreamError.CursorGap }
+    return end
+}
+
+// Enrollment holds ROW.WRITER. Only an absent name permits creation.
+// Never replace a malformed identity or bind a different ID on retry.
+fn identity(folder: ref host.DirectoryAccess, request: []u8, log: []u8, head: Head) -> StreamError!u64 {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "ROW.STREAM")
+    mut record = [48]u8 { repeat 0 }
+    mut file = dir.open_read(ref folder, ref name) catch |why| {
+        if why != fs.Error.NotFound or try word(request, 8) != ENROLL { fail why }
+        try put(mut record, 0, ID_MAGIC)
+        try put(mut record, 8, try word(request, 16))
+        try put(mut record, 16, try word(request, 24))
+        try put(mut record, 24, head.sequence)
+        try put(mut record, 32, head.log_hash)
+        let checksum = hash_bytes(record[0..40])
+        try put(mut record, 40, checksum)
+        try dir.replace_file(ref folder, ref name, record)
+        try dir.sync(ref folder)
+        return head.sequence
+    }
+    defer fs.discard(move file)
+    if try fs.size(ref file) != record.len as u64 { fail StreamError.InvalidIdentity }
+    try fs.read_exact(mut file, mut record)
+    if try word(record, 0) != ID_MAGIC or try word(record, 40) != hash_bytes(record[0..40]) {
+        fail StreamError.InvalidIdentity
+    }
+    if record[8..24] != request[16..32] { fail StreamError.CursorGap }
+    let anchor = try word(record, 24)
+    let end = try verify(log, anchor, try word(record, 32), head)
+    return anchor
+}
+
+fn send(output: ref host.Stream, request: []u8, head: Head, sequence: u64, checksum: u64, payload: []u8) -> StreamError!void {
+    mut reply = [120]u8 { repeat 0 }
+    for i in 0..72 { reply[i] = request[i] }
+    try put(mut reply, 72, head.sequence)
+    try put(mut reply, 80, head.log_hash)
+    try put(mut reply, 88, sequence)
+    try put(mut reply, 96, checksum)
+    try put(mut reply, 104, payload.len as u64)
+    let check = hash_from(hash_bytes(reply[0..112]), payload)
+    try put(mut reply, 112, check)
+    try io.write_stream(ref output, reply)
+    if payload.len > 0 { try io.write_stream(ref output, payload) }
+}
+
+fn snapshot(output: ref host.Stream, request: []u8, head: Head, state: ref State) -> StreamError!void {
+    let blank = Change { key: 0, value: 0, deleted: false }
+    mut rows = [128]Change { repeat blank }
+    let count = try copy_visible(ref state, mut rows)
+    mut data = [2048]u8 { repeat 0 }
+    for i in 0..count {
+        try put(mut data, i * 16, rows[i].key)
+        try put(mut data, i * 16 + 8, rows[i].value)
+    }
+    try send(ref output, request, head, head.sequence, head.log_hash, data[0..count * 16])
+}
+
+fn export_page(folder: ref host.DirectoryAccess, request: []u8, output: ref host.Stream) -> StreamError!void {
+    let head = try read_head(ref folder)
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, LOG_BYTES, 0 as u8)
+    mut state = empty()
+    let prior = try recover(ref folder, head, mut data, mut state, "")
+    let log = data[0..head.end]
+    let anchor = try identity(ref folder, request, log, head)
+    if try word(request, 8) != RESUME {
+        return try snapshot(ref output, request, head, ref state)
+    }
+
+    let after = try word(request, 32)
+    let observed = try word(request, 48)
+    if after < anchor or after > observed { fail StreamError.CursorGap }
+    let start = try verify(log, after, try word(request, 40), head)
+    let high = try verify(log, observed, try word(request, 56), head)
+    let limit = try word(request, 64)
+    mut next = after + limit
+    if next > head.sequence { next = head.sequence }
+    let end = try position(log, next, head)
+    try send(ref output, request, head, next, hash_bytes(log[0..end]), log[start..end])
+}
+
+fn run(folder: ref host.DirectoryAccess, input: ref host.Stream, output: ref host.Stream) -> StreamError!void {
+    mut request = [80]u8 { repeat 0 }
+    mut received: usize = 0
+    try io.read_exact(ref input, mut request, mut received)
+    mut extra = [1]u8 { 0 }
+    if try io.read(ref input, mut extra) != 0 { fail StreamError.InvalidRequest }
+    if try word(request, 0) != MAGIC or try word(request, 72) != hash_bytes(request[0..72]) {
+        fail StreamError.InvalidRequest
+    }
+    if try word(request, 16) == 0 and try word(request, 24) == 0 { fail StreamError.InvalidRequest }
+    let mode = try word(request, 8)
+    if mode == RESUME {
+        let limit = try word(request, 64)
+        if limit == 0 or limit > 32 { fail StreamError.InvalidRequest }
+    } else {
+        if mode != ENROLL and mode != SNAPSHOT { fail StreamError.InvalidRequest }
+        for i in 32..72 { if request[i] != 0 { fail StreamError.InvalidRequest } }
+    }
+    if mode == ENROLL {
+        mut heap = system_allocator()
+        let lock = try path.parse(mut heap, "ROW.WRITER")
+        try file_lock.acquire(ref folder, ref lock)
+        defer file_lock.discard(ref folder, ref lock)
+        try dir.sync(ref folder)
+        return try export_page(ref folder, request, ref output)
+    }
+    try export_page(ref folder, request, ref output)
+}
+
+fn main(system: host.Host) -> i32 {
+    run(ref system.files, ref system.stdin, ref system.stdout) catch |why| {
+        if why == StreamError.CursorGap { return 2 }
+        return 1
+    }
+    return 0
+}

@@ -292,3 +292,18 @@ test "per-key SQL versions count identical writes at a snapshot and reset on del
     assert_equal(try version_at(ref state, 3, 3), 0)
     assert_equal(try version_at(ref state, 3, 4), 1)
 }
+
+// A fully recovered State holds one sorted head per key. A snapshot fits
+// in the same fixed bound as the index, including after delete/reinsert.
+pub fn copy_visible(state: ref State, rows: mut []Change) -> RowError!usize {
+    if rows.len < state.key_count { fail RowError.KeyLimit }
+    mut count: usize = 0
+    for i in 0..state.key_count {
+        let current = state.versions[state.heads[i]]
+        if !current.deleted {
+            rows[count] = Change { key: state.keys[i], value: current.value, deleted: false }
+            count += 1
+        }
+    }
+    return count
+}

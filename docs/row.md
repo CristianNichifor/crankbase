@@ -346,9 +346,42 @@ the Row writer lock and durable batch publication. Use a dedicated store
 and Simple Query. Each peer can BEGIN a snapshot, stage up to 16 changes
 to distinct keys, read its staged values, COMMIT or ROLLBACK. Writes
 require BEGIN. The fixed grant covers keys 0 through 127 and columns
-c0, c1 and c2. A statement error aborts the transaction and disconnect
-discards uncommitted changes. A successful statement inside BEGIN does
-not acknowledge durability. Wait for successful COMMIT.
+c0, c1 and c2. A statement error puts the transaction in failed state.
+Disconnect discards all staged changes and savepoints. Only a successful
+COMMIT acknowledges durability.
+
+### Row savepoints
+
+A transaction can keep up to 16 named savepoints per peer. Each stores the
+length of the append-only write set and a copy of the name in fixed
+session storage. Names are case-insensitive ASCII identifiers matching
+`[A-Za-z_][A-Za-z_0-9]{0,62}`. Longer names fail with `42622`. Quoted
+names and multi-statement queries are unsupported. Send each line as
+a separate Simple Query message.
+
+```sql
+BEGIN
+INSERT INTO data (c0,c1,c2) VALUES (10,1,7)
+SAVEPOINT before_extra
+INSERT INTO data (c0,c1,c2) VALUES (11,1,8)
+ROLLBACK TO before_extra
+RELEASE SAVEPOINT before_extra
+COMMIT
+```
+
+On an empty store this publishes only key 10. SAVEPOINT, RELEASE and
+ROLLBACK TO never write the journal. Both RELEASE and ROLLBACK TO accept
+an optional SAVEPOINT keyword before the name. The newest matching name
+wins. Releasing it removes that mark and all younger marks, keeping their
+writes. This exposes any older mark with the same name. Rolling back to a
+mark discards later writes and younger marks, retains the target and
+keeps the original BEGIN snapshot. Staged keys removed by rollback can
+be written again.
+
+The seventeenth mark fails with `54000`. An unknown mark fails with
+`3B001`. In failed state, ROLLBACK TO a valid mark resumes the transaction
+and returns ReadyForQuery status `T`. Full ROLLBACK or COMMIT in failed
+state discards the entire transaction and returns a ROLLBACK tag.
 
 Conflicting writes since the snapshot fail at commit. Disjoint write sets
 can commit, so write skew remains possible. The [tests](../benchmarks/test_pg_txn.py)
@@ -409,3 +442,94 @@ for entry in transaction changes; do
 done
 python3 benchmarks/test_row_changes.py "$out/transaction/program" "$out/changes/program"
 ```
+
+## Identity-bound Row change capture
+
+The opt-in [stream CLI](../engine/row/stream.crk) adds RCD2 alongside
+the unchanged RCD1 reader. It publishes one immutable `ROW.STREAM`
+identity and can return a sorted snapshot and its resume cursor from one
+pinned manifest. The same 20,480-byte WAL, 256 versions and 128 distinct
+keys apply. Every request replays the entire committed prefix. There is
+no history truncation, network transport or automatic conflict resolution.
+
+1. Choose a unique nonzero 16-byte ID per independent store and keep it
+   separately from the store. Run enrollment against an initialized Row
+   store. The writer marker excludes other writers. The CLI syncs the
+   directory, verifies the committed WAL, replaces the identity file
+   and syncs the directory again. If interrupted, establish that the
+   writer is dead before clearing its marker. Retry enrollment with the
+   same ID until success before admitting consumers.
+2. Enrollment and snapshot reads return all live key/value pairs in
+   ascending key order. Both return a cursor at the pinned head. A retry
+   can see a later head. Install a replacement snapshot and its cursor
+   atomically. Use a fresh bootstrap only after an explicit decision to
+   replace local state.
+3. Resume from that cursor. Each page contains up to 32 complete
+   transactions, including deletes. Validate the entire reply against
+   the **current** cursor before applying it. Persist the returned cursor
+   with the changes. An empty page means the consumer caught up through
+   the observed head. Previous valid requests remain replayable.
+4. Every request checks the ID and the enrollment prefix. Resume also
+   checks both the consumed prefix and the greatest observed head, even
+   if a page ended earlier. A changed or shortened previously observed
+   WAL requires reconciliation. Never silently enroll a missing identity
+   on a snapshot or resume failure.
+
+Use the [Python codec](../clients/row_stream.py) with a trusted binary and
+store directory. This example starts a consumer against an enrolled store.
+The caller supplies `program`, `folder` and the trusted `stream_id`.
+
+```python
+import subprocess
+from clients import row_stream
+
+def read(cursor=None):
+    data = row_stream.request(stream_id, cursor)
+    run = subprocess.run([program], cwd=folder, input=data, capture_output=True,
+                         check=True, timeout=10)
+    return row_stream.accept(stream_id, run.stdout, cursor)
+
+cursor, rows = read()
+# Install rows and cursor together before continuing.
+next_cursor, transactions = read(cursor)
+```
+
+For enrollment pass `enroll=True` to both codec functions with no cursor.
+A change is a triple of key, value and delete flag. On delete the value is
+zero. A live zero value remains distinct. No partial reply can be used.
+The codec checks framing, the echoed request, checksums, order and batch
+boundaries before returning. It does not implement a durable consumer.
+
+### Experimental RCD2 layout
+
+All numeric fields are little-endian u64. The ID is opaque. Each checksum
+uses the Row FNV-1a 64 function. A prefix checksum covers original WAL
+bytes through a whole transaction, starting from the empty-input seed.
+
+| Record | Fields in order |
+| --- | --- |
+| ROW.STREAM, 48 bytes | Magic 0x32495352, ID, enrollment sequence, enrollment prefix checksum, checksum of the first 40 bytes |
+| Request, 80 bytes then EOF | Magic 0x32444352, mode, ID, consumed sequence and prefix checksum, observed sequence and prefix checksum, batch limit, checksum of the first 72 bytes |
+| Response, 120 bytes then payload | First 72 request bytes, current head sequence and prefix checksum, returned sequence and prefix checksum, payload byte length, checksum of the first 112 bytes followed by payload |
+
+Modes 0 (enroll and snapshot) and 1 (snapshot) require all five fields
+between the ID and checksum to be zero. Their payload is at most 2,048
+bytes of key/value pairs. Mode 2 (resume) requires a limit of 1–32.
+Its payload contains original Row frames strictly after the consumed
+sequence. On every successful reply the returned sequence becomes the
+next consumed sequence and the pinned head becomes the next observed
+sequence. Save both checksums with those sequences and the ID.
+
+Exit 2 signals an identity mismatch, cursor gap or changed prefix. Exit 1
+covers malformed requests, invalid stores, busy enrollment and I/O errors.
+These are continuity checks for trusted local files. Checksums and IDs
+provide no authentication. Copies that share the same identity and
+history are indistinguishable. Give an independent fork a new identity
+before serving it. Track committed backups together with their stream
+identity. A valid older cursor can be replayed if a consumer loses its
+own state.
+
+The [native fixture](../benchmarks/test_row_stream.py) checks enrollment
+under 20 injected scheduling, short-write and I/O faults, snapshot handoff
+across a real commit, retry, the full WAL and malformed or reordered
+requests and responses. CI builds the native CLI with a 1 MiB heap limit.
