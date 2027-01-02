@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Drive the 128-generation online limit with staggered readers and a late crash."""
+"""Cross the legacy 128-generation limit with staggered readers and a late crash."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -16,7 +16,7 @@ from unittest.mock import patch
 from test_generations import LIVE, SPAN, latest, rows
 
 
-LIMIT = 128
+LIMIT = 130
 
 
 @unittest.skipUnless(__name__ == "__main__", "needs native eight-row online generation binaries")
@@ -29,8 +29,8 @@ class GenerationChurn(unittest.TestCase):
         self.store.mkdir()
         self.history = list(rows(LIMIT * SPAN + 1))
 
-    def writer(self, program="program", **options):
-        return serve(compiler, build / "online" / program, self.root,
+    def writer(self, program="program", *, entry="online", **options):
+        return serve(compiler, build / entry / program, self.root,
                      stdout=subprocess.DEVNULL, **options)
 
     def journal(self, gen):
@@ -85,7 +85,10 @@ class GenerationChurn(unittest.TestCase):
                 self.assertEqual(reader.stdout.readline(), f"{high}\n".encode())
                 marker, = set(self.store.glob("PIN.*")) - before
                 mask = (1 << sealed) - (1 << published)
-                body = struct.pack("<Q", 0x314E5043) + mask.to_bytes(16, "little")
+                if sealed <= 128:
+                    body = struct.pack("<Q", 0x314E5043) + mask.to_bytes(16, "little")
+                else:
+                    body = struct.pack("<3Q", 0x324E5043, sealed, mask >> (sealed - 64))
                 self.assertEqual(marker.read_bytes(), body + word(checksum(body)))
                 yield marker
                 if crash:
@@ -171,6 +174,71 @@ class GenerationChurn(unittest.TestCase):
         self.assertEqual(self.journal(128).read_bytes(), b"")
         (self.store / "VERSIONS.WRITER").unlink()  # The process was reaped above.
 
+    def check_boundary(self, active):
+        # Reconstruct the exact ACTIVE bytes from independent CBJ2 records
+        # and the immutable published prefix, not from the native parser.
+        retired = active - 16
+        manifests = b"".join((self.store / f"m{g:016x}").read_bytes()
+                             for g in range(1, retired + 1))
+        sizes, seals = [0] * 16, [0] * 16
+        sizes[(active - 1) % 16] = retired
+        seals[(active - 1) % 16] = checksum(manifests)
+        for g in range(retired + 1, active):
+            batch = self.history[(g - 1) * SPAN:g * SPAN]
+            groups = [group(seq, [packet(k, v, seq)]) for k, v, seq in batch]
+            sizes[(g - 1) % 16] = sum(map(len, groups))
+            seals[(g - 1) % 16] = checksum(b"".join(x[:24] + x[-20:] for x in groups))
+        body = struct.pack("<36Q", 0x31474243, 2, SPAN, active, *sizes, *seals)
+        self.assertEqual((self.store / "ACTIVE").read_bytes(), body + word(checksum(body)))
+        self.assertEqual(self.journal(active).read_bytes(), b"")
+
+    def refuse(self, entry):
+        with self.assertRaisesRegex(RuntimeError, "server exited with 3$"):
+            with self.writer(entry=entry, on_start=lambda child: child.wait(timeout=30)):
+                pass
+
+    def cross_boundary(self):
+        with self.writer(entry="retained_online") as (peer, _):
+            self.verify_live(peer, 128)
+            self.check_boundary(129)
+        self.refuse("online")
+        # A self-consistent substitution for the newest retired manifest
+        # must still fail ACTIVE's independently committed prefix hash.
+        marker = self.store / f"m{113:016x}"
+        original = marker.read_bytes()
+        body = bytearray(original[:-8])
+        body[40] ^= 1
+        damaged = body + word(checksum(body))
+        marker.write_bytes(damaged)
+        self.refuse("retained_online")
+        self.assertEqual(marker.read_bytes(), damaged)
+        self.check_journal(128)
+        marker.write_bytes(original)
+
+        # A CPN1 reader predates the new journal. A CPN2 reader straddles
+        # the boundary. Neither replacement may race the reader it serves.
+        with self.pinned(128, 127):
+            with self.writer(entry="retained_online") as (peer, _):
+                self.verify_live(peer, 128)
+                self.write(peer, 129)
+                self.verify_live(peer, 129)
+                self.check_boundary(130)
+            with self.pinned(129, 127):
+                self.export(128)
+                self.export(129)
+                self.check_journal(128)
+                self.check_journal(129)
+            self.export(0)
+            self.check_journal(128)
+            self.assertFalse(self.journal(129).exists())
+        self.export(0)
+        self.assertEqual(list(self.store.glob("j*")), [self.journal(130)])
+        with self.writer(entry="retained_online") as (peer, _):
+            self.verify_live(peer, 129)
+            self.write(peer, 130)
+            self.verify_live(peer, 130)
+            self.check_boundary(131)
+
     def test_rollover_with_stale_reader_and_crash_before_terminal_switch(self):
         with self.writer() as (peer, _):
             self.stagger_readers(peer)
@@ -195,6 +263,7 @@ class GenerationChurn(unittest.TestCase):
         with self.pinned(127, 127), self.writer() as (peer, _):
             self.verify_live(peer, 128, full=True)
             self.check_journal(128)
+        self.cross_boundary()
         self.assertFalse(list(self.store.glob("PIN.*")))
 
 

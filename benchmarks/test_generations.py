@@ -53,7 +53,7 @@ def build(compiler, out):
                                 "-Wl,--wrap=renameat", "-Wl,--wrap=fsync", "-Wl,--wrap=send",
                                 "-lm", "-o", target / "gate"],
                                timeout=120, check=True)
-            elif entry not in ("paced_generation", "indexed_query_server", "init_anchored"):
+            elif entry not in ("paced_generation", "indexed_query_server", "init_anchored", "retained_online"):
                 subprocess.run(["clang", "-std=gnu11", "-O1", target / "module.c",
                                 Path(__file__).with_name("generation_gate.c"), "-Wl,--wrap=write",
                                 "-Wl,--wrap=renameat", "-Wl,--wrap=unlinkat", "-Wl,--wrap=fsync",
@@ -62,7 +62,7 @@ def build(compiler, out):
                                timeout=120, check=True)
 
         modes = [f"sync{n}_generation" for n in SYNC_MODES]
-        for entry in ("online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", "pg_current", "pg_indexed", "pg_wide",
+        for entry in ("online", "retained_online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", "pg_current", "pg_indexed", "pg_wide",
                       "init_anchored", "pg_anchored", "query_server", "indexed_current", "indexed_query_server", *modes):
             compile_entry(entry)
         # The 1 and 2 MiB modes already reach intermediate barriers on
