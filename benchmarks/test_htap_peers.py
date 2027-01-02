@@ -45,6 +45,15 @@ class PeerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             db.read(13)
 
+    def test_clickhouse_shared_mutation_gate(self):
+        from threading import Lock
+        gate = Lock()
+        for db in (ClickHouse(Mock(), gate), ClickHouse(Mock(), gate)):
+            db.mutate = Mock(side_effect=lambda *args: self.assertTrue(gate.locked()))
+            db.update(10, 1, 8)
+            db.mutate.assert_called_once_with(10, 1, 8)
+            self.assertFalse(gate.locked())
+
     def test_clickhouse_mutation(self):
         self.assertEqual(schema("clickhouse").count("UInt64"), 1500)
         db = ClickHouse(Mock())

@@ -63,6 +63,7 @@ def report(directory, revision, compiler, run, attempt, *, require_resources=Fal
     rows, evidence = [], []
     resources = {}
     schedule = None
+    serialized = False
     for engine in ENGINES:
         raw = (directory / f"{engine}.json").read_bytes()
         record = json.loads(raw, object_pairs_hook=unique)
@@ -71,6 +72,8 @@ def report(directory, revision, compiler, run, attempt, *, require_resources=Fal
             if record[key] != value:
                 raise ValueError(f"{engine} has wrong {key}")
         summary = htap.replay(record)
+        if engine == "clickhouse":
+            serialized = "serialized adapter writes" in record.get("metadata", {}).get("updates", "")
         if "resources" in record:
             resources[engine] = record["resources"]
         workload = record["workload"]
@@ -105,7 +108,10 @@ def report(directory, revision, compiler, run, attempt, *, require_resources=Fal
         "|---|---|---:|---:|---:|---:|---:|---:|", *rows, "",
         *[line + "\n" for line in evidence],
         "CrankBase uses an experimental sparse journal with implicit zeros. PostgreSQL uses a "
-        "mixed integer schema and synchronous commits. ClickHouse waits for local mutations "
+        "mixed integer schema and synchronous commits. "
+        + ("The ClickHouse adapter serializes writes including queue time. "
+           if serialized else "")
+        + "ClickHouse waits for local mutations "
         "over HTTP with different durability settings. Protocols, storage and update costs differ. "
         "These measurements cannot establish equivalent durability or full-scale HTAP performance."
     ])
