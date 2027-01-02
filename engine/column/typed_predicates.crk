@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Hosted comparison only. Reopen one persisted CBTP0003 page before the
+// clock starts. Revalidate every block on every query in both paths.
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import catalog.{Catalog, ColumnType, MAX_CATALOG_BYTES, empty_catalog}
+import catalog_store.{read}
+import layout.{SEED}
+import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, PageError, Range, Selection, filter_page, match_page, unpack, hash_from}
+
+const CYCLES: usize = 128
+const LE: binary.Endian = binary.Endian.Little
+
+fn page_bytes(folder: ref host.DirectoryAccess, dest: mut []u8) -> usize {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "PAGE") catch { return 0 }
+    mut file = dir.open_read(ref folder, ref name) catch { return 0 }
+    defer fs.discard(move file)
+    let size = fs.size(ref file) catch { return 0 }
+    if size < 56 or size > dest.len as u64 { return 0 }
+    fs.read_exact(mut file, mut dest[0..size as usize]) catch { return 0 }
+    return size as usize
+}
+
+// Read the validated, fully materialized logical representation.
+fn decoded(raw: []u8, predicate: Range, text: bool, needle: []u8) -> PageError!Selection {
+    mut at: usize = 0
+    while at < raw.len {
+        let size = try binary.read_u64(raw, at, LE)
+        at += 8
+        let block = raw[at..at + size as usize]
+        at += size as usize
+        if try binary.read_u64(block, 16, LE) != predicate.id { continue }
+        let rows = try binary.read_u64(block, 24, LE) as usize
+        let start = 32 + (rows + 7) / 8
+        mut result = Selection { count: 0, mask: [4]u64 { repeat 0 } }
+        for row in 0..rows {
+            if block[32 + row / 8] & ((1 as u8) << ((row % 8) as u8)) != 0 { continue }
+            let value = try binary.read_u64(block, start + row * 8, LE)
+            if text {
+                let end = try binary.read_u64(block, start + (row + 1) * 8, LE)
+                let bytes = start + (rows + 1) * 8
+                if block[bytes + value as usize..bytes + end as usize] != needle { continue }
+            } else if value < predicate.lower or value > predicate.upper {
+                continue
+            }
+            result.count += 1
+            result.mask[row / 64] |= (1 as u64) << ((row % 64) as u64)
+        }
+        return result
+    }
+    fail PageError.BadColumn
+}
+
+fn evaluate(schema: ref Catalog, digest: u64, page: []u8, raw: mut []u8, direct: bool, field: u8, slot: usize) -> PageError!Selection {
+    let lows = [4]u64 { 0, 7, 63, 512 }
+    let highs = [4]u64 { 0, 31, 127, 1023 }
+    mut predicate = Range { id: field as u64, lower: lows[slot], upper: highs[slot] }
+    if field == 1 {
+        predicate.lower += 1000000000
+        predicate.upper += 1000000000
+    }
+    let text = field == 2
+    let literals = view("eastwestabsent")
+    let offsets = [5]usize { 0, 0, 4, 8, 14 }
+    let needle = literals[offsets[slot]..offsets[slot + 1]]
+    if direct {
+        if text { return try match_page(ref schema, digest, page, predicate.id, needle) }
+        return try filter_page(ref schema, digest, page, predicate)
+    }
+    let size = try unpack(ref schema, digest, page, mut raw)
+    return try decoded(raw[0..size], predicate, text, needle)
+}
+
+fn main(system: host.Host) -> i32 {
+    // P/D for direct/full decode, column ID, 0 for correctness or 1 for timing.
+    mut request = [4]u8 { repeat 0 }
+    mut used: usize = 0
+    while used < request.len {
+        let n = io.read(ref system.stdin, mut request[used..]) catch { return 1 }
+        if n == 0 { break }
+        used += n
+    }
+    if used != 3 or (request[0] != 'P' and request[0] != 'D') or request[2] > 1 { return 1 }
+    let field = request[1]
+    if field != 1 and field != 2 and field != 4 { return 1 }
+    mut schema = empty_catalog()
+    mut stored = [MAX_CATALOG_BYTES]u8 { repeat 0 }
+    let n = read(ref system.files, mut stored, mut schema) catch { return 1 }
+    if n == 0 or schema.column_count != 4 { return 1 }
+    let kinds = [4]ColumnType { ColumnType.U64, ColumnType.Utf8, ColumnType.Bytes, ColumnType.U64 }
+    for i in 0..4 {
+        if schema.columns[i].id != (i + 1) as u64 or schema.columns[i].kind != kinds[i] { return 1 }
+    }
+    let digest = hash_from(SEED, stored[0..n])
+    mut heap = system_allocator()
+    mut page = buffer.fill(mut heap, MAX_PAGE_BYTES, 0 as u8) catch { return 1 }
+    let length = page_bytes(ref system.files, mut page)
+    if length == 0 or page[0..8] != "CBTP0003" { return 1 }
+    mut raw = buffer.fill(mut heap, MAX_RAW_BYTES, 0 as u8) catch { return 1 }
+    mut cycles: usize = 1
+    if request[2] == 1 { cycles = CYCLES }
+    mut output = buffer.fill(mut heap, 8 + cycles * 4 * 40, 0 as u8) catch { return 1 }
+    let clock = time.monotonic(system)
+    let start = time.now(clock)
+    for i in 0..cycles * 4 {
+        let answer = evaluate(ref schema, digest, page[0..length], mut raw, request[0] == 'P', field, i % 4) catch { return 1 }
+        let at = 8 + 40 * i
+        binary.write_u64(mut output, at, answer.count as u64, LE) catch { return 1 }
+        for j in 0..4 { binary.write_u64(mut output, at + 8 + j * 8, answer.mask[j], LE) catch { return 1 } }
+    }
+    let elapsed = time.as_nanos(time.now(clock) - start) as u64
+    if request[2] == 1 { binary.write_u64(mut output, 0, elapsed, LE) catch { return 1 } }
+    io.write_stream(ref system.stdout, output) catch { return 1 }
+    return 0
+}

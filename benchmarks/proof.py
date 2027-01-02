@@ -17,7 +17,7 @@ from summary import load_json, require
 
 PEERS = "4c2ab07d8df92d5a29aba873db8167ba6960bb0c"
 CANDIDATE = "ebcd2340f1e16b7bc75ac06e21d9d0bd2b0a8a47"
-TEST_FILES = """live-runs-overlap.json row-store/tcp.txt hybrid/checkpoint-recovery.txt hybrid/rotation.txt native.jsonl units.json checks.json mvp.json loader/column-session.txt row-store/automatic.txt
+TEST_FILES = """typed-predicates.json cbj2-rates.json live-runs-overlap.json row-store/tcp.txt hybrid/checkpoint-recovery.txt hybrid/rotation.txt native.jsonl units.json checks.json mvp.json loader/column-session.txt row-store/automatic.txt
 hybrid/recovery.txt query/stages.csv indexer/recovery.txt loader/recovery.txt
 loader/ingest-recovery.txt row-store/recovery.txt row-store/schedule.json
 row-store/session-recovery.txt vector/host.txt vector/disassembly.txt vector/samples.csv
@@ -111,14 +111,18 @@ def replay(root, meta):
         recomputed = check_summary.inspect_checks(root, report["checks"], engine, compiler)
         require(recomputed["passed"] and report == recomputed, "check outcomes or traces disagree")
         summary.render_snapshot(receipt("mvp.json"), scan)
+        import cbj2_rates
+        import typed_predicates
         import density
         import live_runs_overlap
         overlap = live_runs_overlap.render(receipt("live-runs-overlap.json"))
+        rates = cbj2_rates.render(receipt("cbj2-rates.json"))
+        predicates = typed_predicates.render(receipt("typed-predicates.json"))
         blocks = density.render(load_json(root / "density/trial.json"))
         counts = units["counts"]
         return (f"### Python coverage after native builds\n\n"
                 f"{counts['passed']} passed in discovery and {native} deferred methods passed with native binaries. "
-                f"All {counts['discovered']} method IDs accounted for. Fault injections are counted separately.\n\n" + blocks + "\n\n" + overlap)
+                f"All {counts['discovered']} method IDs accounted for. Fault injections are counted separately.\n\n" + blocks + "\n\n" + overlap + "\n" + rates + "\n" + predicates)
     if chunk:
         for name in (*summary.CHUNK_FILES, "resident.json"):
             receipt(name)

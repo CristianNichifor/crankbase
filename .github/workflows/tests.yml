@@ -243,6 +243,8 @@ jobs:
           ../crank-lang/crank build engine/column/decimal_tool.crk --target native --release --memory-limit 1MiB -o "$out/decimal_tool"
           python3 benchmarks/test_decimal_float.py ../crank-lang "$out"
           python3 benchmarks/test_typed_delta.py ../crank-lang "$out"
+          ../crank-lang/crank build engine/column/typed_predicates.crk --target native --release --memory-limit 16MiB -o "$out/typed_predicates"
+          python3 benchmarks/typed_predicates.py ../crank-lang "$out" "$RUNNER_TEMP/typed-predicates.json"
           ../crank-lang/crank build engine/column/shared_dictionary_tool.crk --target native --release --memory-limit 1MiB -o "$out/shared_dictionary_tool"
           python3 benchmarks/test_shared_dictionary.py ../crank-lang "$out"
           ../crank-lang/crank build engine/column/symbol_table_tool.crk --target native --release --memory-limit 1MiB -o "$out/symbol_table_tool"
@@ -490,7 +492,7 @@ jobs:
           python3 benchmarks/test_indexed_current.py ../crank-lang "$out"
           python3 benchmarks/test_indexed_server.py ../crank-lang "$out"
           python3 benchmarks/test_snapshot_publication.py ../crank-lang "$out"
-      - name: Hybrid · verify journal recovery, interrupted commits and sparse delta retries
+      - name: Hybrid · verify journal recovery, sparse retries and CBJ2 write rates
         id: journal
         run: |
           out="$RUNNER_TEMP/hybrid"
@@ -510,6 +512,7 @@ jobs:
           done
           python3 benchmarks/test_journal_gate.py "$out/journal_trial/gate" "$out/recover/program" \
             "$out/journal64_trial/gate" "$out/recover64/program"
+          timeout 3m python3 benchmarks/cbj2_rates.py ../crank-lang "$out" "$RUNNER_TEMP/cbj2-rates.json"
       - name: Hybrid · verify export pacing, sliced loads and exact archive bytes
         id: paced
         run: |
@@ -616,6 +619,8 @@ jobs:
             ${{ runner.temp }}/units.json
             ${{ runner.temp }}/checks.json
             ${{ runner.temp }}/live-runs-overlap.json
+            ${{ runner.temp }}/cbj2-rates.json
+            ${{ runner.temp }}/typed-predicates.json
             ${{ runner.temp }}/proof.json
             ${{ runner.temp }}/tail/conversions.csv
             ${{ runner.temp }}/loader/column-session.txt
