@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Offline, copy-only checkpoint. Hold the source writer lock until the
+// checked replacement store has its own durable name in a fresh root.
+import "core:bytes"
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "core:random"
+import layout.{hash_from, SEED}
+import live_runs.{LiveError, Delta, recover, initialize}
+import winner.{empty}
+import winner_build.{locate, flush}
+import winner_runs.{Snapshot, BUDGET, MAX_RUNS, WIDTH, encode_row, decode_row, open_file, open_snapshot, write_directory}
+
+// Continue the original CBW1 ingestion order. Only the final run may
+// accept more keys. Earlier runs remain byte-for-byte identical. The
+// verified tail supplies every later change including superseded values.
+fn fold(source: mut host.FileAccess, dest: mut host.FileAccess, snapshot: mut Snapshot, delta: ref Delta) -> LiveError!void {
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, BUDGET * WIDTH, 0 as u8)
+    mut rows = try buffer.fill(mut heap, BUDGET, empty(0))
+    mut used: usize = 0
+    mut high = snapshot.lsn
+    for i in 0..snapshot.count {
+        let run = snapshot.runs[i]
+        let size = run.count * WIDTH
+        try fs.read_exact_at(mut source, mut data[0..size], run.offset)
+        if hash_from(SEED, data[0..size]) != run.checksum { fail LiveError.BadStore }
+        if i + 1 < snapshot.count {
+            try fs.write(mut dest, data[0..size])
+        } else {
+            used = run.count
+            for j in 0..used { rows[j] = try decode_row(data[j * WIDTH..]) }
+            snapshot.count -= 1
+            snapshot.lsn = run.low - 1
+        }
+    }
+    mut record = [WIDTH]u8 { repeat 0 }
+    for i in 0..delta.count {
+        let row = delta.rows[i]
+        mut at = locate(rows[0..used], row.key)
+        if at == used or rows[at].key != row.key {
+            if used == BUDGET {
+                if snapshot.count + 1 == MAX_RUNS { fail LiveError.BadStore }
+                try flush(mut dest, mut snapshot, rows, high, mut data)
+                used = 0
+                at = 0
+            }
+            mut shift = used
+            while shift > at {
+                rows[shift] = rows[shift - 1]
+                shift -= 1
+            }
+            used += 1
+        }
+        try encode_row(row, mut record)
+        snapshot.digest = hash_from(snapshot.digest, record)
+        rows[at] = row
+        high = row.lsn
+    }
+    if used > 0 { try flush(mut dest, mut snapshot, rows[0..used], high, mut data) }
+    if snapshot.lsn != delta.high { fail LiveError.BadStore }
+    snapshot.live = delta.live_keys
+    try write_directory(mut dest, ref snapshot)
+}
+
+fn verify(folder: ref host.DirectoryAccess, expected: ref Snapshot) -> LiveError!void {
+    mut file = try open_file(ref folder)
+    defer fs.discard(move file)
+    let actual = try open_snapshot(mut file)
+    if actual.lsn != expected.lsn or actual.digest != expected.digest or actual.live != expected.live or actual.count != expected.count {
+        fail LiveError.BadStore
+    }
+    for i in 0..actual.count {
+        if actual.runs[i] != expected.runs[i] { fail LiveError.BadStore }
+    }
+    let fresh = try recover(ref folder, mut file, ref actual)
+    if fresh.count != 0 { fail LiveError.BadStore }
+}
+
+fn stage(folder: ref host.DirectoryAccess, source: mut host.FileAccess, snapshot: mut Snapshot, delta: ref Delta, id: []u8) -> LiveError!void {
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "WINNERS")
+    mut dest = try dir.create_new(ref folder, ref name)
+    fold(mut source, mut dest, mut snapshot, ref delta) catch |why| {
+        fs.discard(move dest)
+        fail why
+    }
+    fs.sync(mut dest) catch |why| {
+        fs.discard(move dest)
+        fail why
+    }
+    try fs.close(move dest)
+    try dir.sync(ref folder)
+    try initialize(ref folder, bytes.read_le(u64, id, 0), bytes.read_le(u64, id, 8))
+    try verify(ref folder, ref snapshot)
+}
+
+fn checkpoint(root: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, id: []u8) -> LiveError!void {
+    mut source = try open_file(ref folder)
+    defer fs.discard(move source)
+    mut snapshot = try open_snapshot(mut source)
+    let delta = try recover(ref folder, mut source, ref snapshot)
+    mut heap = system_allocator()
+    let output = try path.parse(mut heap, "rebased")
+    try dir.create_dir(ref root, ref output)
+    try dir.sync(ref root)
+    let parent = try dir.open_dir(ref root, ref output)
+    defer dir.discard(move parent)
+    let pending = try path.parse(mut heap, "pending")
+    let target = try path.parse(mut heap, "store")
+    try dir.create_dir(ref parent, ref pending)
+    let staging = try dir.open_dir(ref parent, ref pending)
+    defer dir.discard(move staging)
+    try stage(ref staging, mut source, mut snapshot, ref delta, id)
+    try dir.rename(ref parent, ref pending, ref target)
+    try dir.sync(ref parent)
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "LIVE.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    let source = random.access(ref system)
+    mut id = [16]u8 { repeat 0 }
+    random.fill(ref source, mut id) catch { return 3 }
+    checkpoint(ref system.files, ref folder, id) catch { return 3 }
+    return 0
+}

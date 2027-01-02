@@ -317,6 +317,106 @@ class PgLiveRuns(unittest.TestCase):
                     one(peer, "SELECT c2 FROM data WHERE c0=1", "c2", ["8"], "SELECT 1")
                 self.assertEqual(sealed.read_bytes(), head)
 
+    def compact(self, root, code=0, fault=None):
+        directory = root / "store"
+        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        env = os.environ.copy()
+        program = compactor
+        if fault:
+            env["CB_GENERATION_FAULT"] = fault
+            program = compactor.with_name("gate")
+        result = subprocess.run([program], cwd=root, env=env, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, code, result.stderr[:240])
+        if fault:
+            self.assertEqual(result.stderr, fault.encode())
+        if code == -9:
+            # The subprocess was reaped above, so its stale marker can be cleared.
+            (directory / "LIVE.WRITER").unlink()
+        self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, before)
+        return root / "rebased"
+
+    def test_compact_full_capacity_advance_restart_and_retry_boundary(self):
+        self.image(16)
+        replay = Replay()
+        for key in range(1, 4097):
+            replay.add(key, 7)
+        update = "UPDATE data SET c2=8 WHERE c0=1 AND c1=1"
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            self.error(peer, update, "53300")
+            self.compact(self.root, 2)
+        root = self.compact(self.root)
+        store = root / "store"
+        self.assertEqual((store / "WINNERS").read_bytes(), replay.snapshot())
+        self.assertEqual(len((store / "LIVE.WAL").read_bytes()), 48)
+        self.assertEqual(sorted(p.name for p in store.iterdir()), ["LIVE.BASE", "LIVE.WAL", "WINNERS"])
+        with serve(compiler, service, root) as (peer, _):
+            startup(peer)
+            self.aggregates(peer, replay)
+            self.error(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,7)", "40001")
+            self.write(peer, update, "UPDATE 1")
+            replay.add(1, 8)
+            self.write(peer, "INSERT INTO data (c0,c1,c2) VALUES (4097,1,7)", "INSERT 0 1")
+            replay.add(4097, 7)
+        # Re-running from the old root cannot clobber a newer store.
+        self.compact(self.root, 3)
+        with serve(compiler, service, root) as (peer, _):
+            startup(peer)
+            self.write(peer, update, "UPDATE 1")
+            one(peer, "SELECT crank_lsn()", "crank_lsn", ["4098"], "SELECT 1")
+            self.aggregates(peer, replay)
+        latest = self.compact(root)
+        self.assertEqual((latest / "store" / "WINNERS").read_bytes(), replay.snapshot())
+        with serve(compiler, service, latest) as (peer, _):
+            startup(peer)
+            self.error(peer, update, "40001")
+            self.aggregates(peer, replay)
+
+    def test_compact_preserves_tombstones_nulls_and_history_checksum(self):
+        replay = Replay()
+        for key in range(8190):
+            replay.add(key, key)
+        replay.add(0, state=DELETED)
+        replay.add(1, state=NULL)
+        self.publish(replay)
+        self.initialize()
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            for key, value in ((4097, 31), (2, 32), (2, 33), (4097, 34)):
+                version = replay.latest[key][2]
+                self.write(peer, f"UPDATE data SET c2={value} WHERE c0={key} AND c1={version}", "UPDATE 1")
+                replay.add(key, value)
+        root = self.compact(self.root)
+        self.assertEqual((root / "store" / "WINNERS").read_bytes(), replay.snapshot())
+        with serve(compiler, service, root) as (peer, _):
+            startup(peer)
+            self.aggregates(peer, replay)
+            for key in (0, 1, 2, 4097):
+                self.point(peer, replay, key)
+            self.error(peer, "INSERT INTO data (c0,c1,c2) VALUES (0,1,1)", "40001")
+            self.error(peer, "UPDATE data SET c2=32 WHERE c0=2 AND c1=1", "40001")
+
+    def test_compact_rejects_bad_prefix_and_interrupted_publication(self):
+        self.image(2)
+        path = self.store / "LIVE.S0"
+        original = path.read_bytes()
+        path.write_bytes(original[:-1])
+        self.assertFalse(self.compact(self.root, 3).exists())
+        path.write_bytes(original)
+        for fault in ("LE", "DB", "DE", "DA"):
+            with self.subTest(fault=fault):
+                root = self.compact(self.root, 3 if fault.endswith("E") else -9, fault)
+                self.assertEqual((root / "store").exists(), fault == "DA")
+                if fault == "DA":
+                    with serve(compiler, service, root) as (peer, _):
+                        startup(peer)
+                        one(peer, "SELECT crank_lsn()", "crank_lsn", ["512"], "SELECT 1")
+                        one(peer, "SELECT COUNT(*) FROM data", "count", ["512"], "SELECT 1")
+                root.rename(self.root / f"interrupted-{fault}")
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            one(peer, "SELECT crank_lsn()", "crank_lsn", ["512"], "SELECT 1")
+
     def test_binding_and_corrupt_state_fail_closed(self):
         replay = Replay()
         replay.add(10, 7)
@@ -364,5 +464,6 @@ if __name__ == "__main__":
     builder = out / "winner_index" / "program"
     initializer = out / "live_runs_init" / "program"
     service = out / "pg_live_runs" / "program"
+    compactor = out / "live_runs_compact" / "program"
     gate = service.with_name("gate")
     native_main(argv=[__file__])

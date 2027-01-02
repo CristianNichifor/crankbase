@@ -12,7 +12,7 @@ import layout.{hash_from, SEED}
 import winner.{Row, validate, empty}
 import winner_runs.{BUDGET, WIDTH, MAX_RUNS, Run, Snapshot, RunError, Stats, stats, encode_row, decode_row, initial, lookup, add_run, update_live, write_directory}
 
-fn locate(rows: []Row, key: u64) -> usize {
+pub(package) fn locate(rows: []Row, key: u64) -> usize {
     mut low: usize = 0
     mut high = rows.len
     while low < high {
@@ -22,7 +22,7 @@ fn locate(rows: []Row, key: u64) -> usize {
     return low
 }
 
-fn flush(file: mut host.FileAccess, snapshot: mut Snapshot, rows: []Row, high: u64, data: mut []u8) -> RunError!void {
+pub(package) fn flush(file: mut host.FileAccess, snapshot: mut Snapshot, rows: []Row, high: u64, data: mut []u8) -> RunError!void {
     for i in 0..rows.len { try encode_row(rows[i], mut data[i * WIDTH..]) }
     let bytes = rows.len * WIDTH
     let run = Run {

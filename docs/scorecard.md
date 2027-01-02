@@ -1,5 +1,29 @@
 # CrankBase benchmark scorecard
 
+## Storage and browser baseline
+
+At dev `6f9b01d` with Crank `6057e13`, the [test receipt](https://github.com/CristianNichifor/crankbase/actions/runs/53287988850)
+accounts for 284 discovery passes and 477 native passes. Its separate
+fault counter covers 612 cases. The Chrome step checks OPFS reload and
+a sealed projection. These Python counts exclude the browser and Crank tests.
+
+The [Linux chunk receipt](https://github.com/CristianNichifor/crankbase/actions/runs/53287989113)
+ran on a shared EPYC 9V74 host. Each row measures a separate path.
+
+| Workload | Result |
+| --- | --- |
+| Generate and scan 65,537 × 1,500 u64 cells | 83.953 ms, 9.368 GB/s, 4.46 MiB process peak RSS |
+| Instrumented scan of freshly generated pages | 44.059 ms, 17.850 GB/s |
+| Fresh persisted scan after retry with full verification | 416.379 ms |
+| Sustained bounded CBJ2 writer, 64 peers, 65,536 writes | 6,281/s, scheduled p50 11.314 ms and p99 213.038 ms |
+| Offline CBJ2 rotation | 6.549 s, 751.35 MiB of journal reclaimed, resumed at LSN 65,537 |
+
+At 6,400 offered writes/s there were five reply gaps above 100 ms and
+1,600 outstanding requests at peak. Both latency targets were missed.
+The receipt does not isolate a cause. Repeat with a rate sweep and
+separate driver CPUs. The CBJ2 figures do not measure the WINNERS
+checkpoint or SQL aggregates.
+
 ## Export interference on shared Linux runners
 
 These [matched trials](service.md#export-barrier-progress) offered

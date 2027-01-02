@@ -47,6 +47,8 @@ pub type Run {
     checksum: u64
 }
 
+impl Equal for Run from fields
+
 pub type Stats { lsn: u64, live: u64, sealed: u64, hot: u64 }
 
 // Pair this metadata with the original open descriptor for its lifetime.

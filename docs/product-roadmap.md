@@ -11,10 +11,11 @@ attached to a milestone.
 ## One engine and one visibility rule
 
 Keep the default runtime in Crank with zero third-party dependencies.
-Apply the [adapter policy](adapters.md) to optional libraries. Column,
-Row and Hybrid share a catalog, types, transaction identity, authorization,
-recovery, budgets and replication contract. Select storage per table.
-All local profiles should eventually participate in one transaction.
+Apply the [adapter policy](adapters.md) to optional libraries. The design
+calls for Column, Row and Hybrid to share a catalog, types, transaction
+identity, authorization, recovery, budgets and replication contract. Today
+the fixtures have separate logs, limits and grants. Storage selection per
+table and a transaction spanning profiles remain goals.
 
 At snapshot S, choose the newest committed version at or before S per key
 across sealed files and active state. Remove visible tombstones before
@@ -28,50 +29,49 @@ separately. Bound every queue and define its overload behavior.
 
 ## Concurrent SQL qualification
 
-[Three-stream workload and limitations](htap.md)
+The [three-stream trial](htap.md) checked a bounded SQL workload. Its
+[hosted results](scorecard.md#january-qualification) distinguish visibility
+from throughput and latency. Each row below names the tested path.
 
-| Step | Evidence gate |
+| Step | Evidence through [PR #116](https://github.com/CristianNichifor/crankbase/pull/116) |
 | --- | --- |
-| P0.1 | Route Simple Query reads and writes through the bounded hot index and recover all 4,096 keys |
-| P0.2 | Reject reads ahead of the published LSN and verify acknowledged values from a second connection |
-| P0.3 | Check grouped SUM, COUNT and exact rounded AVG with overflow and capacity cases |
-| P0.4 | Verify conditional c2 deltas, retries, sync errors and restart in the isolated log |
-| P0.5 | Verify overlapping writes, grouped queries and independent post-acknowledgement reads |
-| P0.6 | Replay the same schedule against PostgreSQL and ClickHouse with explicit storage differences |
+| P0.1 | [Indexed SQL tests](../benchmarks/test_pg_indexed.py) fill and recover 4,096 keys. Only three of the 1,500 fields occupy the sparse log. |
+| P0.2 | [LSN checks](hybrid-sql.md#indexed-current-sql) reject a future minimum. The [verifier](../benchmarks/htap.py) checks acknowledged changes from a separate connection. A later commit may already be visible. |
+| P0.3 | [Grouped indexed queries](hybrid-sql.md#indexed-current-sql) support SUM, COUNT and AVG rounded to 16 fractional places. The limit is 128 groups. |
+| P0.4 | [Conditional c2 updates](../benchmarks/test_pg_indexed.py) cover retries, sync failures and process death. This writer uses its own log. |
+| P0.5 | [Concurrent clients](scorecard.md#visibility-under-concurrent-sql) ran two update streams and grouped reads. All 128 visibility checks passed on CrankBase. Client overlap alone cannot establish parallel server execution. |
+| P0.6 | [PostgreSQL and ClickHouse](htap.md#limits-of-the-comparison) passed the same visibility checks. ClickHouse mutations were serialized in the adapter. Protocols, physical layouts and durability differ. |
 
-The bounded gates precede full qualification. Repeat on the integrated
-CBJ2 and PAX path at 100 million rows, with 32 to 64 writers, background
-export and independent correctness checks before claiming full scale.
+**Next qualification.** Bring full-width values, scalable winner selection
+and export onto one SQL listener. Compare writer-only and mixed runs on
+the same keys, pin old readers across cutovers, restart and verify every
+acknowledged version against an independent history. Record scheduled and
+dispatch latency, rejects, observed export overlap and memory. Repeat at
+32 to 64 writers before attempting 100 million persisted rows. The
+[64-session and four-key trials](scorecard.md#where-latency-targets-failed)
+missed their latency goals on separate paths.
 
 ## Implementation queue
 
-Each row is a cohesive PR candidate. The numbers identify the 24 work
-items in the initial queue. Land dependencies first, keep experiments
-isolated and require a runnable vertical slice with independent evidence.
-Parallel workers prepare later batches locally. Integrate one signed PR
-at a time on current dev and verify the exact head before merging.
+The 24 original item numbers below track product scope. Each row separates
+what can be reproduced today from the next test needed for integration.
+Use the [platform roadmap](platform.md) for storage, browser and hosted
+deployment details. Prepare independent changes in parallel and verify
+one signed PR at a time against the latest dev commit.
 
-| Batch | Work items | Acceptance evidence |
+| Batch and items | Current evidence | Next acceptance test |
 | --- | --- | --- |
-| A · Current state | 01 unify active and sealed version selection, 02 build a visibility oracle, 03 execute SQL against current Hybrid data | Compare point and SQL answers during publication, export, reclamation, restart and retry. A predicate matching only an old version must return no current row. Separate current-state reads from physical history. |
-| B · Catalog | 04 persist schema identities and revisions, 05 nullable and variable-width columns | Reopen typed schemas, distinguish NULL from empty, reject malformed offsets and recover interrupted schema changes. Track catalog support separately from physical value support. |
-| C · Access | 06 integrate the bounded hot index, 07 add a persistent primary index | Compare cold and warm lookup, eviction, rebuild and crash recovery to a map. Demonstrate datasets larger than the hot budget. |
-| D · Mutations | 08 SQL INSERT, 09 UPDATE and DELETE, 10 BEGIN, COMMIT and ROLLBACK | Exercise real drivers, visibility, rollback, disconnect and duplicate retry. Failed transactions expose no partial effects. |
-| E · Relational integrity | 11 multi-table atomic commit, 12 unique and foreign keys | Check concurrent histories, constraint races, orphan prevention and cross-profile recovery. |
-| F · Storage lifecycle | 13 integrate sparse mutations, 14 schedule checkpoints automatically, 15 retire generations continuously | Measure write amplification and backlog through repeated full-size rotations, slow readers and storage failures. Remove dependence on a fixed lifetime generation count. |
-| G · Density | 16 persist adaptive encoding, 17 filter compressed data directly | Match scalar results on clustered, random, skewed and incompressible inputs. Include metadata, WAL, scratch and decode costs. |
-| H · Access control | 18 authenticate sessions, 19 enforce tenant and policy boundaries | Test revocation during prepared execution, cache reuse, scans, writes, subscriptions and export. Require authenticated encrypted transport before public network use. |
-| I · Recoverability | 20 online backup and restore, 21 point-in-time recovery | Restore an independent machine to a selected commit, verify transaction and catalog state and measure recovery time. |
-| J · Live applications | 22 ordered changefeed, 23 reactive SELECT subscriptions | Match an initial snapshot plus deltas to fresh reads after reconnect, compaction, overlapping subscriptions and policy changes. |
-| K · Comparison | 24 cross-database benchmark suite | Publish repeatable matched controls with verified results, failures, tail distributions and resource costs. |
-
-The [current Hybrid fixture](hybrid-sql.md#conditional-mutations-on-the-current-query-server)
-covers a subset of 08 and 09 through native single-row INSERT and
-version-conditional UPDATE. Driver interoperability, DELETE and explicit
-transactions remain open. The [checkpoint index](hybrid.md#checkpoint-index-and-journal-replay)
-adds a bounded base and verified suffix to the opt-in live server.
-Scaling past 64 live keys and avoiding full prefix verification at open
-remain work for batch C.
+| A · Current state · 01–03 | [Current Hybrid queries](hybrid-sql.md#current-state-queries) and [persistent run aggregates](winner-runs.md#current-aggregates) use different stores. The [merge scan](../engine/hybrid/run_aggregate.crk) selects the newest version before filtering. | Compare point reads, filtered counts, grouped totals and SQL against the same history through compaction and restart. Include tombstones, NULLs and predicates matching only superseded rows. |
+| B · Catalog · 04–05 | [Typed storage](catalog.md#multiple-immutable-pages) publishes up to 1,024 immutable pages under a pinned catalog revision. Publication blocks later catalog changes. [CBPE](page-envelope.md) is a separate dense page experiment. | Reopen mixed schema revisions under SQL, preserve column identity and distinguish NULL from empty bytes. Exercise interrupted DDL, migration and rollback before freezing a format. |
+| C · Access · 06–07 | [Live runs](winner-runs.md#mutable-sql-overlay) passed [two cutovers over 65,537 base keys](../benchmarks/test_pg_live_runs.py). A separate constructed 16-window history checks capacity and corruption. The overlay holds 4,096 changes. | Exercise the [offline checkpoint](winner-runs.md#offline-live-checkpoint) with all 16 windows populated by live writes. Move publication online while preserving retries. Reopen after each publication failure and preserve retries and pinned readers. Measure recovery and lookup costs. |
+| D · Mutations · 08–10 | [Wide SQL](pg-wide.md) supports INSERT and conditional UPDATE on four keys. [Row transactions](row.md#explicit-sql-transactions-on-the-row-engine) handle BEGIN, COMMIT and ROLLBACK for up to 16 distinct keys. [Tests](../benchmarks/test_pg_txn.py) cover conflicts and disconnect. | Add SQL DELETE, exercise explicit transactions on the same Hybrid path as wide mutations and repeat rollback, retry and partial-write tests with real drivers. |
+| E · Relational integrity · 11–12 | [Row commit](../engine/transactions/pg_txn.crk) validates one write set against a snapshot. Disjoint writes can exhibit write skew. Multi-table commit and declarative constraints remain open. | Race unique inserts, parent deletion and child creation across transactions. Verify all participating tables and indexes after failed publication and recovery. |
+| F · Storage lifecycle · 13–15 | [Online CBJ2](hybrid.md#opting-into-generation-129) has an opt-in ceiling of 256 generations. [Wide SQL](pg-wide.md) still journals a full row for a sparse assignment. | Persist sparse mutations, schedule checkpoints under load and retire generations beyond that ceiling. Track pinned bytes, physical write amplification, backlog and foreground p99 through full-size exports. |
+| G · Density · 16–17 | [Typed pages](catalog.md#optional-numeric-zone-maps) support numeric pruning and filtered totals. Skipped files require a separate scrub. [Parallel PAX](parallel-scan.md) checks four partitions against a scalar oracle. | Compare packed and plain predicates over reopened pages with equal validation. Measure skipped bytes, worker overlap, stacks and RSS. Defer variable-value reads until after filtering and verify late projection against full scans. |
+| H · Access control · 18–19 | [Query grants](query-context.md), [read-only tenant routing](service.md#tenant-routing-and-idle-memory) and [browser page protection](sealed-pages.md) cover separate boundaries. Network fixtures still require trusted hosts. | Authenticate sessions, encrypt transport, enforce tenant budgets and revoke access across prepared queries, caches, exports and subscriptions. Test key rotation and rollback detection before remote sync. |
+| I · Recoverability · 20–21 | [Offline restore](anchored-restore.md) accepts ordinary commits and marked grouped ends. Legacy grouped histories are rejected. The [local object adapter](../tools/anchored_objects.py) verifies a trusted manifest digest and stages native recovery. | Capture an online backup of catalog, immutable segments and WAL at one commit. Restore independently under concurrent writes and fault injection. Measure recovery time and prove that retention protects every referenced object. |
+| J · Live applications · 22–23 | [Row change capture](row.md#offline-change-capture) exports up to 32 whole batches per reply with a resumable cursor. [OPFS](browser.md) and [local prefix search](local-search.md) are independent page and document tools. | Bind cursors to durable store identity. Match an authorized snapshot plus deltas to fresh SELECT results through disconnect, duplicate delivery, retention gaps and revocation. Test offline conflict convergence separately. |
+| K · Comparison · 24 | [Persisted CLI scans](database-comparison.md) and [concurrent SQL](htap.md) use distinct workloads. The [business codec result](scorecard.md#compression-and-next-integration-gates) covers modeled block sizes and reports a decode slowdown. | Repeat matched trials across offered rates and driver CPU counts. Preserve failures, queueing and durability differences. Measure full-store bytes and recovery alongside query latency before ranking engines. |
 
 ## Milestones and remaining scope
 
@@ -82,9 +82,10 @@ remain work for batch C.
    renames, generated columns and online index builds. Support signed and
    unsigned integers, floating point, decimal, boolean, time, UTF-8, bytes,
    UUID, JSON and nested values. Specify NULL, casts, comparison and ordering.
-   Test sparse schemas at 10, 1,500 and 100,000 logical columns. Add hash,
-   ordered and composite indexes, zone maps and Bloom filters before bitmap,
-   text, spatial and vector indexes. Rebuild and validate every index.
+   Test sparse schemas at 10, 1,500 and 100,000 logical columns. Integrate
+   hash and ordered indexes, zone maps and local text search with typed SQL.
+   Add composite, Bloom, bitmap, spatial and vector access paths. Rebuild
+   and validate every index.
 3. **Transactions.** Specify read committed, snapshot isolation, serializable
    execution, savepoints and historical reads. Check lost updates, dirty reads,
    phantoms, write skew, constraints and recovery against independent histories
@@ -118,8 +119,9 @@ remain work for batch C.
    resync, offline conflict handling and authorization-aware invalidation.
 9. **Ecosystem.** Maintain a versioned driver matrix for psql, psycopg, pgx,
    Node, JDBC, Npgsql and PDO. Qualify migrations, ORM introspection and BI
-   tools. Add a Crank SDK, embedded C ABI, Arrow, Parquet, browser Wasm and
-   container packaging. Test ownership and lifetimes at every boundary.
+   tools. Add a Crank SDK, embedded C ABI, Arrow, Parquet and container
+   packaging. Extend browser Wasm from immutable pages to transactional
+   stores. Test ownership and lifetimes at every boundary.
 10. **High availability.** Start with one replicated shard. Define local,
     asynchronous, synchronous and quorum ACK semantics, durable consensus,
     fencing, snapshot installation, catch-up, failover and read consistency.
