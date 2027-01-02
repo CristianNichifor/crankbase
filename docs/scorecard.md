@@ -212,3 +212,24 @@ cutovers and a restart. Rebuilding the immutable base online and
 reclaiming the old windows remain open. The separate [anchored restore](anchored-restore.md)
 fixture supports marked batch ends in CBIG0002. It rejects ambiguous
 CBIG0001 histories. A 100-million-row concurrent SQL trial is still outstanding.
+
+## Short write bursts and checked predicates
+
+[PR #119 on 350c931](https://github.com/CristianNichifor/crankbase/actions/runs/53300142332)
+exercised the pinned compiler on Linux. The writer and driver had
+distinct reported cores. Each of eight fresh stores received eight
+waves of 64 writes. Every journal matched the oracle through restart
+and retry. At 12,800 offered writes/s both runs completed 512 replies
+by their 40 ms deadlines. Scheduled p99 was 2.300 and 2.083 ms.
+These bursts cannot establish sustained throughput. Retain the longer
+65,536-write controls and report misses alongside successful trials.
+
+The same job compared direct predicates against full decoding on a
+2,136-byte CBTP0003 page containing four columns and 256 rows. Four
+alternating pairs each checked 512 queries per process. Direct queries
+ran 2.803× as fast for a delta range, 2.150× for dictionary equality
+and 2.796× for a nullable packed range. Both paths validated the page
+and constructed masks. Full decode materialized all four columns.
+Opening and reading the file were outside both timings. Measure the
+same predicates over multiple persisted pages before drawing conclusions
+about end-to-end SQL performance.

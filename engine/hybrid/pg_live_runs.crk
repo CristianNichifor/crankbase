@@ -10,7 +10,7 @@ import "core:server"
 import "col:pgwire"
 import "col:query_context"
 import "col:sql"
-import live_runs.{Delta, Outcome, MAX_BIGINT, commit, recover}
+import live_runs.{Delta, Outcome, MAX_BIGINT, commit, recover, require_active}
 import pg_current.{Session, pg_error, pg_bind_error, pg_serve, starts}
 import pg_runs_sql.{read_runs}
 import transport.{WIDTH}
@@ -73,6 +73,10 @@ fn main(system: host.Host) -> i32 {
     let lock = path.parse(mut heap, "LIVE.WRITER") catch { return 2 }
     file_lock.acquire(ref folder, ref lock) catch { return 2 }
     defer file_lock.discard(ref folder, ref lock)
+    require_active(ref system.files) catch { return 4 }
+    // A finalizer can die after publishing online/store and before its
+    // directory sync. Make the name durable before accepting writes.
+    dir.sync(ref system.files) catch { return 3 }
     let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
     let columns = [3]usize { 0, 1, 2 }
     let grant = query_context.issue(binding, columns, columns, 0, MAX_BIGINT + 1) catch { return 1 }

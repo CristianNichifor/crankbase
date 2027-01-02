@@ -108,7 +108,7 @@ files = [
 [[root]]
 name = "hybrid"
 path = "../hybrid"
-tree = "sha256:e31edd8c4427623bfa7edd0a7987fb039b16ae55f91d51bad6276703dee1e7b0"
+tree = "sha256:2ba22e5dc253bc94518ae343540127b73fe2a843429bb0ee368fa6c34ad466a3"
 files = [
   ["admission.crk", "sha256:f5b29d6ce4daee0c2c05984e1bdda8cf92b8a5683dd1dfd67d68c343b7e8e70e"],
   ["archive.crk", "sha256:e17ac88b4dc916d04b9ad9591381dbce57de0a701ca35236d69022278863f5c8"],
@@ -159,9 +159,11 @@ files = [
   ["key_rows.crk", "sha256:9dec1b5b4da9e3791e0f5b2fd40e42453123a74581b4138a9282813a5cc5a6c7"],
   ["layout.crk", "sha256:5f04302f783426759dc1256d84059364227e76c7f6e7ccb55b5a69eadfb72fc0"],
   ["live_current.crk", "sha256:9fbc8f46ebd0313af0b2faeaff5acfd601f56c1c6224ce3c868eedf67136c548"],
-  ["live_runs.crk", "sha256:4d16778c4302c46a5f470a2e4628ac5a3a3ca34a3a1944414181c9f051b3c02a"],
-  ["live_runs_compact.crk", "sha256:4648176ca99426d1f0fe350e549f0d7524b4e51f34c454f5001032a18fbcc8bb"],
+  ["live_runs.crk", "sha256:1521899f39ab153d0c4fb4ce42c8a92159d31ab4e500af947c0b941d27bb7047"],
+  ["live_runs_compact.crk", "sha256:03db562f265989bdacce039bf8b31d28790d256f19ef55815d47c01d7cf7b512"],
+  ["live_runs_finalize.crk", "sha256:0b7e27b0c2cd243b505b7330e812f47c5e47ae681cad1a1226bac1c0c99525ce"],
   ["live_runs_init.crk", "sha256:8d457b12a95971c00d3fb38c66d132d8472042d7056c83fa0fe28e0b487fcfe9"],
+  ["live_runs_prepare.crk", "sha256:b1aa1c23a1a74cd2b92eb2a027eed90e9f3ac58d2c118b505fa7c70f7f76f63b"],
   ["main.crk", "sha256:40707f70cdb7b87ea7ac0d9e239d5b2b2702ea0c6aea51dbf1d68458153a5945"],
   ["online.crk", "sha256:ba7799e8954f3cd72f1c521924cb5d2cc46ddf96634594aed60bbeef19739066"],
   ["paced.crk", "sha256:f01871db59995c90353f50c481b0ed4938b57daa16c4dbd22683fd2753062ff6"],
@@ -172,7 +174,8 @@ files = [
   ["pg_grouped.crk", "sha256:8e17e421805240e9e00962a0f85e01706fbf00c775db44e1507286dc5acbfdfb"],
   ["pg_groups.crk", "sha256:6417599ffbf06f7b2a25472e9e76dde5b486af0fc7084955c97187865393c914"],
   ["pg_indexed.crk", "sha256:6d41000d276b6661f96ffd0f3a007204126c350c55872f7a96c84014ee553a42"],
-  ["pg_live_runs.crk", "sha256:aee9ae28f4d95771b8b8e4f02bf935ecbb98e9c822dcc14851504b0b78e38fad"],
+  ["pg_live_reader.crk", "sha256:e1b27b463249a89724cd43bee763b34c1a5a6719ac3a473f28c3b5fc78e3a0f4"],
+  ["pg_live_runs.crk", "sha256:7f89cd30efcc107d50ef477a54c0aef36072457e9d212ac27140cc6f86b95e20"],
   ["pg_runs.crk", "sha256:b5a868c09e69d3b8fa0732a7a052301a036224d3bd434d06fedbf4ef2814b268"],
   ["pg_runs_sql.crk", "sha256:71611f1a938ae400085142e474acedd520dea7d06e3cd3b9f4ed2b22965b28a5"],
   ["pg_wide.crk", "sha256:aaef87432dd96ae7a2702fa528077fa5a93a6f6387a6b8b116c514ea08c6f67f"],

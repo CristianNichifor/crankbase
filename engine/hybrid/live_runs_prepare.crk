@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module live_runs_prepare
+// Read-only source. The preparer owns online/pending by creating the
+// online directory exclusively. No server may serve the private stage.
+import "core:bytes"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "core:random"
+import layout.{hash_from, SEED}
+import live_runs.{LiveError, pin, require_active}
+import live_runs_compact.{stage}
+import winner_runs.{open_file, open_snapshot, words}
+
+pub(package) fn stamp(source: u64, target: u64, high: u64, live: u64, digest: u64) -> LiveError![56]u8 {
+    let fields = [6]u64 { 0x31504c43, source, target, high, live, digest }
+    mut data = [56]u8 { repeat 0 }
+    try words(fields, mut data)
+    let checksum = hash_from(SEED, data[0..48])
+    bytes.write_le(u64, mut data, 48, checksum)
+    return data
+}
+
+fn prepare(root: ref host.DirectoryAccess, id: []u8) -> LiveError!void {
+    try require_active(ref root)
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, "store")
+    let folder = try dir.open_dir(ref root, ref name)
+    defer dir.discard(move folder)
+    mut source = try open_file(ref folder)
+    defer fs.discard(move source)
+    mut snapshot = try open_snapshot(mut source)
+    let delta = try pin(ref folder, mut source, ref snapshot)
+    let output = try path.parse(mut heap, "online")
+    try dir.create_dir(ref root, ref output)
+    try dir.sync(ref root)
+    let parent = try dir.open_dir(ref root, ref output)
+    defer dir.discard(move parent)
+    let pending = try path.parse(mut heap, "pending")
+    try dir.create_dir(ref parent, ref pending)
+    let staging = try dir.open_dir(ref parent, ref pending)
+    defer dir.discard(move staging)
+    let base = try stage(ref staging, mut source, mut snapshot, ref delta, id)
+    let marker = try path.parse(mut heap, "PREPARED")
+    let data = try stamp(delta.base, base, snapshot.lsn, snapshot.live, snapshot.digest)
+    try dir.replace_file(ref parent, ref marker, data)
+    try dir.sync(ref parent)
+}
+
+fn main(system: host.Host) -> i32 {
+    let source = random.access(ref system)
+    mut id = [16]u8 { repeat 0 }
+    random.fill(ref source, mut id) catch { return 3 }
+    prepare(ref system.files, id) catch { return 3 }
+    return 0
+}

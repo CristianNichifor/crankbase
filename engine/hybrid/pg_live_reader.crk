@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// A separate trusted loopback service. Pin the immutable CBW1 descriptor
+// once and validate a single, atomically published tail per statement.
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:path"
+import "core:server"
+import "col:pgwire"
+import "col:query_context"
+import live_runs.{Delta, pin, require_active}
+import pg_current.{Session, pg_error, pg_serve, starts}
+import pg_runs_sql.{MAX_BIGINT, read_runs}
+import transport.{WIDTH}
+import winner_runs.{Snapshot, open_file, open_snapshot}
+
+type Reader {
+    root: host.DirectoryAccess
+    file: host.FileAccess
+    snapshot: Snapshot
+    previous: Delta
+    binding: query_context.Binding
+    grant: query_context.QueryContext
+}
+
+// The tail may grow or roll into a sealed window. Reject rollback, store
+// substitution and a different history at an LSN we have already seen.
+fn extends_prefix(prior: ref Delta, current: ref Delta) -> bool {
+    if current.base != prior.base or current.count < prior.count { return false }
+    for i in 0..prior.count {
+        if current.rows[i] != prior.rows[i] { return false }
+    }
+    return true
+}
+
+impl Session for Reader {
+    fn failed(self: ref Reader) -> bool { return false }
+
+    fn execute_sql(self: mut Reader, folder: ref host.DirectoryAccess, input: []u8, out: mut []u8) -> pgwire.WireError!usize {
+        if input.len == 0 or input[input.len - 1] != 0 { return try pg_error(mut out, "08P01", "invalid query frame") }
+        let text = input[0..input.len - 1]
+        for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
+        if starts(text, "insert") or starts(text, "update") or starts(text, "delete") {
+            return try pg_error(mut out, "25006", "read-only listener")
+        }
+        let snapshot = self.snapshot
+        let current = pin(ref folder, mut self.file, ref snapshot) catch {
+            return try pg_error(mut out, "58030", "live snapshot unavailable")
+        }
+        // This check follows the pin. A source retired during the read
+        // cannot supply another statement from its final head.
+        require_active(ref self.root) catch {
+            return try pg_error(mut out, "58030", "source unavailable")
+        }
+        if !extends_prefix(ref self.previous, ref current) {
+            return try pg_error(mut out, "58030", "live snapshot changed history")
+        }
+        self.previous = current
+        let grant = self.grant
+        let binding = self.binding
+        return try read_runs(mut self.file, ref snapshot, current.high, current.rows[0..current.count], ref grant, binding, text, mut out)
+    }
+}
+
+fn release(reader: Reader) {
+    let Reader { root, file, snapshot, previous, binding, grant } = move reader
+    dir.discard(move root)
+    fs.discard(move file)
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let clock = time.monotonic(system)
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let root = dir.read_only(ref system.files) catch { return 1 }
+    defer dir.discard(move root)
+    require_active(ref root) catch { return 4 }
+    let folder = dir.open_dir(ref root, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let binding = query_context.Binding { tenant: 1, subject: 3, epoch: 1, snapshot: 1, width: WIDTH }
+    let columns = [3]usize { 0, 1, 2 }
+    let grant = query_context.issue(binding, columns, columns[0..0], 0, MAX_BIGINT + 1) catch { return 1 }
+    mut file = open_file(ref folder) catch { return 3 }
+    let snapshot = open_snapshot(mut file) catch {
+        fs.discard(move file)
+        return 3
+    }
+    let previous = pin(ref folder, mut file, ref snapshot) catch {
+        fs.discard(move file)
+        return 3
+    }
+    let watch = dir.read_only(ref root) catch {
+        fs.discard(move file)
+        return 3
+    }
+    mut reader = Reader { root: move watch, file: move file, snapshot, previous, binding, grant }
+    defer release(move reader)
+    require_active(ref root) catch { return 4 }
+    mut door = server.open(move system, mut heap) catch { return 2 }
+    defer server.close(move door)
+    pg_serve(Reader, mut door, clock, ref folder, mut reader) catch { return 3 }
+    return 0
+}

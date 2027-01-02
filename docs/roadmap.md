@@ -17,11 +17,18 @@ lists the evidence and remaining limits for each path.
 | [#116](https://github.com/CristianNichifor/crankbase/pull/116) | Typed page skipping, live aggregates across durable cutovers, grouped restore and local immutable objects |
 
 The [merged measurements](scorecard.md#storage-and-browser-baseline)
-keep write tail latency open. The next steps are to run overlapping
-readers and writers through change 257, checkpoint a full overlay into a
-fresh store, then remove the writer pause while retaining readers and
-a defined retry window. See [offline checkpoint](winner-runs.md#offline-live-checkpoint)
-for the current cutover procedure.
+keep write tail latency open. [PR #117](https://github.com/CristianNichifor/crankbase/pull/117)
+added the offline checkpoint and a three-client visibility test.
+[PR #118](https://github.com/CristianNichifor/crankbase/pull/118)
+isolated the legacy scheduled summary from archived full-scan replays.
+
+[Checkpoint preparation](winner-runs.md#online-preparation-and-stopped-writer-cutover)
+can now run with the writer active. Final catch-up and publication still
+require an exclusive writer lock. [Separate read-only SQL](live-reader.md)
+can serve aggregates during preparation. Visibility may precede the
+writer's durability acknowledgement. Next measure the cutover pause,
+preserve a bounded cross-checkpoint retry window and provide an explicit
+durable read watermark.
 
 ## Original MVP scope
 
@@ -65,7 +72,7 @@ beyond the experimental [256-generation limit](hybrid.md). Keep the online write
 | [Indexed current SQL](hybrid-sql.md#indexed-current-sql) | Sparse c2 mutations, key lookups, LSN floor and grouped SUM, COUNT, AVG | 4,096 live keys, 128 groups, independent log with 65,536 changes |
 | [Immutable primary index](hybrid.md#immutable-primary-index) | Lookup over 4,096 keys with 64 FIFO slots | Full validation on open, separate from online updates |
 | [Checkpoint index](hybrid.md#checkpoint-index-and-journal-replay) | Opt-in current SQL recovery from a checked winner image plus later sealed and active records | Offline rebuild, full prefix validation, 64 live keys |
-| [Winner runs](winner-runs.md) | 65,537 base keys, point queries, COUNT and SUM across two durable cutovers and restart | 4,096 changes, serialized scans, immutable base |
+| [Winner runs](winner-runs.md) | 65,537 base keys, point queries, COUNT and SUM across two durable cutovers and restart | 4,096 changes per tail, serialized scans per listener, stopped-writer cutover |
 | [Row transactions](row.md#explicit-sql-transactions-on-the-row-engine) | Bounded mutation batches, conflicts, pinned reads and trusted pgwire transactions | Separate from Hybrid writes |
 | [Anchored recovery](anchored-restore.md) | Offline backup and restore to committed ends of single and grouped statements | Local immutable objects only, excludes legacy grouped files and CBJ2 |
 

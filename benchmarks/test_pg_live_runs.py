@@ -3,6 +3,8 @@
 
 import argparse
 import os
+import shutil
+import signal
 import struct
 from unittest.mock import patch
 from copy import deepcopy
@@ -417,6 +419,157 @@ class PgLiveRuns(unittest.TestCase):
             startup(peer)
             one(peer, "SELECT crank_lsn()", "crank_lsn", ["512"], "SELECT 1")
 
+    def tool(self, binary, code=0, fault=None, root=None):
+        root = root or self.root
+        env = os.environ.copy()
+        if fault:
+            env["CB_GENERATION_FAULT"] = fault
+            binary = binary.with_name("gate")
+        result = subprocess.run([binary], cwd=root, env=env, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, code, result.stderr[:240])
+        if fault:
+            self.assertEqual(result.stderr, fault.encode())
+        if code == -9:
+            (root / "store" / "LIVE.WRITER").unlink()
+
+    def test_prepare_during_sql_then_catch_up_and_retire(self):
+        replay = Replay()
+        for key in range(4097):
+            replay.add(key, key)
+        replay.add(0, state=DELETED)
+        replay.add(1, state=NULL)
+        self.publish(replay)
+        self.initialize()
+        first = "UPDATE data SET c2=70 WHERE c0=2 AND c1=1"
+        second = "UPDATE data SET c2=71 WHERE c0=2 AND c1=2"
+        with serve(compiler, service, self.root) as (writer, _):
+            startup(writer)
+            self.write(writer, first, "UPDATE 1")
+            replay.add(2, 70)
+            pinned = replay.snapshot()
+            # Hold the preparer before it binds the copied snapshot.
+            env = dict(os.environ, CB_GENERATION_FAULT="AP")
+            with subprocess.Popen([prepare.with_name("gate")], cwd=self.root, env=env,
+                                  stderr=subprocess.PIPE) as child:
+                try:
+                    wait_stopped(child)
+                    self.write(writer, second, "UPDATE 1")
+                    replay.add(2, 71)
+                    for key in range(4097, 4353):
+                        self.write(writer, f"INSERT INTO data (c0,c1,c2) VALUES ({key},1,2)", "INSERT 0 1")
+                        replay.add(key, 2)
+                finally:
+                    child.send_signal(signal.SIGCONT)
+                self.assertEqual(child.wait(timeout=60), 0)
+                self.assertEqual(child.stderr.read(), b"AP")
+            self.tool(finalize, 2)
+            self.write(writer, "UPDATE data SET c2=72 WHERE c0=2 AND c1=3", "UPDATE 1")
+            replay.add(2, 72)
+            self.aggregates(writer, replay)
+        before = {p.name: p.read_bytes() for p in self.store.iterdir()}
+        self.tool(finalize)
+        self.assertEqual({p.name: p.read_bytes() for p in self.store.iterdir()}, before)
+        self.fail_service(4)
+        successor = self.root / "online"
+        self.assertEqual((successor / "store" / "WINNERS").read_bytes(), pinned)
+        with serve(compiler, service, successor) as (peer, _):
+            startup(peer)
+            self.error(peer, first, "40001")
+            self.write(peer, second, "UPDATE 1")
+            self.aggregates(peer, replay)
+            self.write(peer, "UPDATE data SET c2=73 WHERE c0=2 AND c1=4", "UPDATE 1")
+            replay.add(2, 73)
+            wal = successor / "store" / "LIVE.WAL"
+            current = wal.read_bytes()
+            self.tool(finalize)
+            self.assertEqual(wal.read_bytes(), current)
+        with serve(compiler, service, successor) as (peer, _):
+            startup(peer)
+            self.aggregates(peer, replay)
+            self.point(peer, replay, 2)
+            self.write(peer, second, "UPDATE 1")
+            one(peer, "SELECT crank_lsn()", "crank_lsn", [str(len(replay.events) // ROW.size)], "SELECT 1")
+
+    def test_finalize_rejects_diverged_prefix_missing_marker_and_existing_target(self):
+        head = self.image(1)
+        self.tool(prepare)
+        directory = self.root / "online"
+        marker = directory / "PREPARED"
+        original = marker.read_bytes()
+        marker.unlink()
+        self.tool(finalize, 3)
+        marker.write_bytes(original)
+        # Recompute the local checksum on a different valid source history.
+        changed = bytearray(head[:-8])
+        changed[40 + 24] ^= 1
+        wal = self.store / "LIVE.WAL"
+        wal.write_bytes(changed + WORD.pack(fnv64(changed)))
+        self.tool(finalize, 3)
+        wal.write_bytes(head)
+        target = directory / "store"
+        target.mkdir()
+        inode = target.stat().st_ino
+        self.tool(finalize, 3)
+        self.assertEqual(target.stat().st_ino, inode)
+        self.assertFalse((self.root / "LIVE.CUTOVER").exists())
+        target.rmdir()
+        self.tool(finalize)
+        (self.root / "LIVE.CUTOVER").unlink()
+        self.fail_service(4)
+        self.tool(finalize, 3)
+
+    def test_finalize_rejects_rewritten_superseded_catchup(self):
+        self.image(1)
+        self.tool(prepare)
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            self.write(peer, "UPDATE data SET c2=8 WHERE c0=1 AND c1=1", "UPDATE 1")
+            self.write(peer, "UPDATE data SET c2=9 WHERE c0=1 AND c1=2", "UPDATE 1")
+        self.tool(finalize, 3, "HE")
+        staged = self.root / "online" / "pending" / "LIVE.WAL"
+        original = staged.read_bytes()
+        changed = bytearray(original[:-8])
+        # Preserve the latest row, LSN and live count while changing
+        # only a superseded value and its local checksum.
+        changed[40 + 24] ^= 1
+        staged.write_bytes(changed + WORD.pack(fnv64(changed)))
+        self.tool(finalize, 3)
+        self.assertFalse((self.root / "LIVE.CUTOVER").exists())
+        self.assertFalse((self.root / "online" / "store").exists())
+        staged.write_bytes(original)
+        self.tool(finalize)
+
+    def test_finalize_crash_before_and_after_retirement_and_rename(self):
+        self.image(1)
+        update = "UPDATE data SET c2=8 WHERE c0=1 AND c1=1"
+        for fault in ("LA", "HE", "HA", "DB", "DE", "DA", "YE"):
+            with self.subTest(fault=fault), TemporaryDirectory(dir=self.root) as tmp:
+                root = Path(tmp)
+                shutil.copytree(self.store, root / "store")
+                self.tool(prepare, root=root)
+                with serve(compiler, service, root) as (peer, _):
+                    startup(peer)
+                    self.write(peer, update, "UPDATE 1")
+                self.tool(finalize, 3 if fault.endswith("E") else -9, fault, root)
+                retired = fault not in ("LA", "HE")
+                self.assertEqual((root / "LIVE.CUTOVER").exists(), retired)
+                self.assertEqual((root / "online" / "store").exists(), fault in ("DA", "YE"))
+                if retired:
+                    with self.assertRaisesRegex(RuntimeError, "^server exited with 4$"):
+                        with serve(compiler, service, root) as (peer, _):
+                            startup(peer)
+                            self.fail("retired source served a query")
+                else:
+                    with serve(compiler, service, root) as (peer, _):
+                        startup(peer)
+                        self.write(peer, "UPDATE data SET c2=9 WHERE c0=1 AND c1=2", "UPDATE 1")
+                self.tool(finalize, root=root)
+                with serve(compiler, service, root / "online") as (peer, _):
+                    startup(peer)
+                    self.write(peer, update, "UPDATE 1")
+                    one(peer, "SELECT crank_lsn()", "crank_lsn", ["257" if retired else "258"], "SELECT 1")
+                    one(peer, "SELECT c2 FROM data WHERE c0=1", "c2", ["8" if retired else "9"], "SELECT 1")
+
     def test_binding_and_corrupt_state_fail_closed(self):
         replay = Replay()
         replay.add(10, 7)
@@ -452,6 +605,7 @@ class PgLiveRuns(unittest.TestCase):
 
 if __name__ == "__main__":
     from resident import serve
+    from test_generations import wait_stopped
     from test_updates import connect
     from unit_report import native_main
 
@@ -465,5 +619,7 @@ if __name__ == "__main__":
     initializer = out / "live_runs_init" / "program"
     service = out / "pg_live_runs" / "program"
     compactor = out / "live_runs_compact" / "program"
+    prepare = out / "live_runs_prepare" / "program"
+    finalize = out / "live_runs_finalize" / "program"
     gate = service.with_name("gate")
     native_main(argv=[__file__])

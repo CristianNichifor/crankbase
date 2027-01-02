@@ -32,10 +32,14 @@ static int finish(char fault, int result) {
     return result;
 }
 
+static int published_store;
+
 int __wrap_renameat(int from_dir, const char *from, int to_dir, const char *to) {
     static unsigned published;
     char fault = 0;
     if (!strcmp(to, "store") && !strcmp(from, "pending")) fault = gate('D');
+    if (!strcmp(to, "LIVE.BASE")) fault = gate('A');
+    if (!strcmp(to, "LIVE.CUTOVER")) fault = gate('H');
     if (!strcmp(to, "LIVE.S0")) fault = gate('V');
     if (!strcmp(to, "LIVE.WAL")) fault = gate('L');
     if (!strcmp(to, "ACTIVE")) {
@@ -46,7 +50,9 @@ int __wrap_renameat(int from_dir, const char *from, int to_dir, const char *to) 
     if (!strcmp(to, "PIN.00")) fault = gate('N');
     if (!strcmp(to, "m0000000000000001")) fault = gate('M');
     if (fault == 'E') return -1;
-    return finish(fault, __real_renameat(from_dir, from, to_dir, to));
+    int result = __real_renameat(from_dir, from, to_dir, to);
+    if (!result && !strcmp(to, "store") && !strcmp(from, "pending")) published_store = 1;
+    return finish(fault, result);
 }
 
 int __wrap_unlinkat(int dir, const char *path, int flags) {
@@ -83,6 +89,7 @@ int __wrap_fsync(int fd) {
     struct stat status;
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fstat(fd, &status) != 0) abort();
+    if (published_store && S_ISDIR(status.st_mode) && gate('Y') == 'E') return -1;
     if ((flags & O_APPEND) && S_ISREG(status.st_mode) && status.st_size > 0) {
         // Indexed startup re-syncs the existing WAL before admitting peers.
         static unsigned append_syncs;
