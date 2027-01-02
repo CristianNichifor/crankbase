@@ -7,17 +7,26 @@ from unittest.mock import patch
 
 import cbj2_rates as rates
 from test_journal_load import paired_run
+import stress
 import sustained
 
 
-def sample(period):
+def sample(period, arrival="burst"):
     run = paired_run("CBJ2")
     observed = run["observation"]
     observed["cpu_masks"] = dict(server=[[0]], client=[[1]])
     for entry in observed["samples"][2:]:
         for field in ("due_ns", "send_ns", "submitted_ns", "end_ns"):
             entry[field] += period - sustained.PERIOD
-    observed["metrics"], _ = rates.journal.journal_metrics(observed, 2, period=period)
+    if arrival == "staggered":
+        for i, entry in enumerate(observed["samples"]):
+            # Two peers share a commit, with the first in flight until the
+            # second has submitted its request half a period later.
+            for field in ("due_ns", "send_ns", "submitted_ns"):
+                entry[field] += (i % 2) * (period // 2)
+            entry["end_ns"] += period // 2
+    observed["metrics"], _ = rates.journal.journal_metrics(observed, 2, period=period,
+                                                         staggered=arrival == "staggered")
     run.update(period_ns=period, diagnostics=rates.diagnostics(observed, period))
     return run
 
@@ -26,14 +35,44 @@ class DurableRates(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(rates.journal, "PEERS", 2))
         self.enterContext(patch.object(rates, "WAVES", 2))
+        self.enterContext(patch.object(rates, "PAIR_WAVES", 2))
         self.plan = dict(server=0, client=1, worker=2, available=[0, 1, 2],
                          siblings={"0": "0", "1": "1", "2": "2"})
+
+    def control(self):
+        return dict(placement=self.plan,
+                    pairs=[dict(sample(rates.PAIR_PERIOD, mode), arrival=mode) for mode in rates.ARRIVALS])
+
+    def test_staggered_trace_and_order_are_required(self):
+        data = self.control()
+        self.assertIn("staggered", rates.control(data))
+        burst, spaced = data["pairs"][:2]
+        self.assertEqual(spaced["diagnostics"]["send_gap_p50_ns"], 5_000_000)
+        self.assertEqual(spaced["diagnostics"]["peak_due_unsubmitted"], 1)
+        self.assertEqual(burst["diagnostics"]["peak_due_unsubmitted"], 2)
+        for mutate in (lambda pairs: pairs.pop(),
+                       lambda pairs: pairs[1].update(arrival="burst"),
+                       lambda pairs: pairs[1].update(pairs[0], arrival="staggered"),
+                       lambda pairs: pairs[1]["diagnostics"].update(send_gap_p50_ns=0),
+                       lambda pairs: pairs[1]["observation"]["samples"][1].update(due_ns=0),
+                       lambda pairs: pairs[1].update(reopened="")):
+            changed = deepcopy(data)
+            mutate(changed["pairs"])
+            with self.assertRaises(ValueError):
+                rates.control(changed)
+
+    def test_same_per_peer_schedule(self):
+        period = 10_000_000
+        for slot in range(4096):
+            wave, key = divmod(slot, 64)
+            self.assertEqual(stress.due_time(slot, 64, period, False), wave * period)
+            self.assertEqual(stress.due_time(slot, 64, period, True), wave * period + key * 156_250)
 
     def test_sweep_replay_requires_both_orders_and_durable_evidence(self):
         order = rates.schedule()
         self.assertEqual(order, (40_000_000, 20_000_000, 10_000_000, 5_000_000,
                                  5_000_000, 10_000_000, 20_000_000, 40_000_000))
-        data = dict(schema=1, placement=self.plan, runs=[sample(p) for p in order])
+        data = dict(self.control(), schema=2, runs=[sample(p) for p in order])
         summary = rates.render(data)
         self.assertIn("distinct physical cores reported", summary)
         self.assertIn("| 50 | 50 |", summary)
