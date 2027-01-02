@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module typed_projection
+import "core:binary"
+import catalog.{Catalog, ColumnType}
+import typed_codec.{PageError, Range, filter_page}
+import string_dictionary.{code_at}
+
+const LE: binary.Endian = binary.Endian.Little
+
+pub type Gather {
+    rows: u64
+    matched: u64
+    bytes: usize
+}
+
+pub fn variable_column(schema: ref Catalog, id: u64) -> PageError!usize {
+    if schema.column_count > schema.columns.len or id == 0 { fail PageError.BadColumn }
+    for i in 0..schema.column_count {
+        if schema.columns[i].id == id and schema.columns[i].kind != ColumnType.U64 { return i }
+    }
+    fail PageError.BadColumn
+}
+
+// filter_page checks every extent and canonical encoding, including null
+// placeholders and dictionary codes, before a row can reach this function.
+fn gather(block: []u8, rows: usize, mask: [4]u64, base: u64, scratch: mut []u8) -> PageError!usize {
+    let common = 32 + (rows + 7) / 8
+    let dictionary = block[common] == 1
+    let body = block[common + 1..]
+    mut count = rows
+    mut offsets: usize = 0
+    if dictionary {
+        count = (try binary.read_u16(body, 0, LE)) as usize
+        offsets = 2
+    }
+    let start = offsets + 2 * (count + 1)
+    let size = (try binary.read_u16(body, start - 2, LE)) as usize
+    let codes = body[start + size..]
+    mut used: usize = 0
+    for row in 0..rows {
+        if mask[row / 64] & ((1 as u64) << ((row % 64) as u64)) == 0 { continue }
+        if scratch.len - used < 16 { fail PageError.ShortOutput }
+        used = try binary.write_u64(mut scratch, used, base + row as u64, LE)
+        if block[32 + row / 8] & ((1 as u8) << ((row % 8) as u8)) != 0 {
+            used = try binary.write_u64(mut scratch, used, int.max_value(u64), LE)
+            continue
+        }
+        mut id = row
+        if dictionary { id = code_at(codes, count, row) catch fail PageError.BadBlock }
+        let at = offsets + 2 * id
+        let first = (try binary.read_u16(body, at, LE)) as usize
+        let last = (try binary.read_u16(body, at + 2, LE)) as usize
+        let bytes = body[start + first..start + last]
+        used = try binary.write_u64(mut scratch, used, bytes.len as u64, LE)
+        if scratch.len - used < bytes.len { fail PageError.ShortOutput }
+        for byte in bytes { scratch[used] = byte; used += 1 }
+    }
+    return used
+}
+
+// Scratch is private to the query. Discard it on any failed page or zone.
+pub fn project_range(schema: ref Catalog, digest: u64, page: []u8, predicate: Range, id: u64, base: u64, scratch: mut []u8) -> PageError!Gather {
+    if page.len < 56 or page[0..8] != "CBTP0003" { fail PageError.BadHeader }
+    let selection = try filter_page(ref schema, digest, page, predicate)
+    let index = try variable_column(ref schema, id)
+    let rows = try binary.read_u64(page, 40, LE)
+    if base > int.max_value(u64) - (rows - 1) { fail PageError.BadRows }
+    mut result = Gather { rows, matched: selection.count as u64, bytes: 0 }
+    if selection.count == 0 { return result }
+    mut at: usize = 48
+    for i in 0..index {
+        let bytes = try binary.read_u64(page, at, LE)
+        at += 8 + bytes as usize
+    }
+    let size = try binary.read_u64(page, at, LE)
+    let block = page[at + 8..at + 8 + size as usize]
+    result.bytes = try gather(block, rows as usize, selection.mask, base, mut scratch)
+    return result
+}

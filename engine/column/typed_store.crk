@@ -11,12 +11,15 @@ import "core:path"
 import catalog.{Catalog, MAX_CATALOG_BYTES, MAX_COLUMNS, empty_catalog}
 import typed_zones.{ZONE, zone_bytes, summarize, disjoint}
 import catalog_store.{read}
+import typed_projection.{variable_column, project_range}
 import layout.{SEED}
 import typed_codec.{MAX_PAGE_BYTES, MAX_RAW_BYTES, Aggregate, PageError, Range, aggregate_adaptive, hash_from, pack_adaptive, project_adaptive, unpack, verify_adaptive}
 
 const MAGIC: u64 = 0x3130303053544243 // CBTS0001
 const MAX_PAGES: usize = 1024
 const MAX_ZONE_BYTES: usize = MAX_COLUMNS * ZONE
+const MAX_REPLY: usize = 1048576
+const REPLY_HEADER: usize = 40
 const HEADER: usize = 48
 const ENTRY: usize = 24
 const ZONED: u64 = 0x3230303053544243 // CBTS0002
@@ -83,6 +86,8 @@ fn read_entry(folder: ref host.DirectoryAccess, data: []u8, index: usize, width:
 type Query {
     predicate: Range
     measure: u64
+    projection: u64
+    reply_bytes: usize
     total: Aggregate
     prune: bool
     read_pages: u64
@@ -91,7 +96,7 @@ type Query {
     skipped_bytes: u64
 }
 
-fn verify(folder: ref host.DirectoryAccess, schema: ref Catalog, digest: u64, data: []u8, page: mut []u8, query: mut Query) -> StorageError!usize {
+fn verify(folder: ref host.DirectoryAccess, schema: ref Catalog, digest: u64, data: []u8, page: mut []u8, query: mut Query, scratch: mut []u8) -> StorageError!usize {
     if data.len < HEADER + ENTRY + 8 { fail StorageError.InvalidSnapshot }
     let magic = try word(data, 0)
     if magic != MAGIC and magic != ZONED { fail StorageError.InvalidSnapshot }
@@ -125,7 +130,12 @@ fn verify(folder: ref host.DirectoryAccess, schema: ref Catalog, digest: u64, da
         let size = try read_entry(ref folder, data, i, width, mut page)
         query.read_pages += 1
         query.read_bytes += size as u64
-        if query.measure == 0 {
+        if query.projection != 0 {
+            let item = try project_range(ref schema, digest, page[0..size], query.predicate, query.projection, rows, mut scratch[query.reply_bytes..])
+            query.reply_bytes += item.bytes
+            query.total.matched += item.matched
+            rows += item.rows
+        } else if query.measure == 0 {
             rows += try verify_adaptive(ref schema, digest, page[0..size])
         } else {
             rows += try aggregate_adaptive(ref schema, digest, page[0..size], query.predicate, query.measure, mut query.total)
@@ -185,24 +195,39 @@ fn execute(system: ref host.Host, raw: mut []u8, used: usize, writing: bool) -> 
     let length = load(ref system.files, ref manifest, mut data) catch { return 1 }
     if !writing and length == 0 { return 1 }
     mut page = buffer.fill(mut heap, MAX_PAGE_BYTES, 0 as u8) catch { return 1 }
+    let projecting = raw[0..4] == "sel\n" or raw[0..4] == "zsl\n"
     mut query = Query {
         predicate: Range { id: 0, lower: 0, upper: 0 },
-        measure: 0,
+        measure: 0, projection: 0, reply_bytes: REPLY_HEADER,
         total: Aggregate { matched: 0, present: 0, low: 0, high: 0 },
-        prune: used >= 4 and raw[0..4] == "agg\n",
+        prune: raw[0..4] == "agg\n" or raw[0..4] == "zsl\n",
         read_pages: 0, read_bytes: 0, skipped_pages: 0, skipped_bytes: 0,
     }
-    if query.prune or (used >= 4 and raw[0..4] == "sum\n") {
+    if projecting or query.prune or raw[0..4] == "sum\n" {
         if used != 36 { return 1 }
         query.predicate.id = word(raw, 4) catch { return 1 }
         query.predicate.lower = word(raw, 12) catch { return 1 }
         query.predicate.upper = word(raw, 20) catch { return 1 }
-        query.measure = word(raw, 28) catch { return 1 }
-        if query.measure == 0 or query.predicate.id == 0 { return 1 }
+        let target = word(raw, 28) catch { return 1 }
+        if target == 0 or query.predicate.id == 0 { return 1 }
+        if projecting {
+            // Validate the target even when zone maps skip every page.
+            let index = variable_column(ref schema, target) catch { return 1 }
+            query.projection = target
+        } else {
+            query.measure = target
+        }
     }
     mut count: usize = 0
     if length != 0 {
-        count = verify(ref system.files, ref schema, digest, data[0..length], mut page, mut query) catch { return 1 }
+        count = verify(ref system.files, ref schema, digest, data[0..length], mut page, mut query, mut raw) catch { return 1 }
+    }
+    if projecting {
+        // Withhold all records until the last page, zones and row total pass.
+        let fields = [5]u64 { query.total.matched, query.read_pages, query.skipped_pages, query.read_bytes, query.skipped_bytes }
+        for i in 0..fields.len { put(mut raw, i * 8, fields[i]) catch { return 1 } }
+        io.write_stream(ref system.stdout, raw[0..query.reply_bytes]) catch { return 1 }
+        return 0
     }
     if query.measure != 0 {
         mut reply = [64]u8 { repeat 0 }
@@ -274,14 +299,20 @@ fn main(system: host.Host) -> i32 {
     // A filtered aggregate needs only the request and a single encoded page.
     mut capacity = MAX_RAW_BYTES + 16
     if prefix == "sum\n" or prefix == "agg\n" { capacity = 37 }
-    mut raw = buffer.fill(mut heap, capacity, 0 as u8) catch { return 1 }
+    // Projection reuses its request storage for a bounded staged reply.
+    mut reserve = capacity
+    if prefix == "sel\n" or prefix == "zsl\n" {
+        capacity = 37
+        reserve = MAX_REPLY
+    }
+    mut raw = buffer.fill(mut heap, reserve, 0 as u8) catch { return 1 }
     for i in 0..prefix.len { raw[i] = prefix[i] }
-    while used < raw.len {
-        let n = io.read(ref system.stdin, mut raw[used..]) catch { return 1 }
+    while used < capacity {
+        let n = io.read(ref system.stdin, mut raw[used..capacity]) catch { return 1 }
         if n == 0 { break }
         used += n
     }
-    if used == raw.len { return 1 }
+    if used == capacity { return 1 }
     if used >= 7 and (raw[0..7] == "append\n" or raw[0..7] == "zwrite\n") {
         let marker = path.parse(mut heap, "CATALOG.LOCK") catch { return 1 }
         file_lock.acquire(ref system.files, ref marker) catch { return 1 }

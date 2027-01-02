@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:binary"
+import "core:dir"
+import "core:fs"
+import "core:host"
+import "core:io"
+import "core:path"
+import crc_wide.{TABLE_WORDS, init}
+import layout.{HEADER_BYTES, MAX_SEGMENTS, Segment, check_header}
+import parallel_groups.{MAX_PAGES, CELLS, GROUPS, grouped}
+import pax.{PAGE_ROWS, COLUMNS}
+import projection.{read_stripe}
+import store.{StoreError, read_manifest, segment_name}
+import stripes.{read_checks}
+
+const STRIPE: usize = PAGE_ROWS * 8
+const CYCLES: usize = 64
+
+fn load_segment(folder: ref host.DirectoryAccess, entry: Segment, width: usize, table: []u32, cells: mut []u64, live: mut []usize) -> StoreError!void {
+    mut checks = [COLUMNS]u32 { repeat 0 }
+    try read_checks(ref folder, entry, width, mut checks[0..width])
+    mut heap = system_allocator()
+    let name = try path.parse(mut heap, segment_name(entry.segment_id))
+    mut file = try dir.open_read(ref folder, ref name)
+    defer fs.discard(move file)
+    mut header = [HEADER_BYTES]u8 { repeat 0 }
+    try fs.read_exact(mut file, mut header)
+    let _ = try check_header(header, width, entry)
+    let expected = HEADER_BYTES + live.len * width * STRIPE
+    if try fs.size(ref file) != expected as u64 { fail StoreError.WrongFileLength }
+    let columns = [3]usize { 0, 1, width - 1 }
+    mut actual = [3]u32 { repeat 0 }
+    mut left = entry.rows
+    for page in 0..live.len {
+        let start = HEADER_BYTES + page * width * STRIPE
+        mut rows = left
+        if rows > PAGE_ROWS { rows = PAGE_ROWS }
+        live[page] = rows
+        for i in 0..columns.len {
+            let offset = start + columns[i] * STRIPE
+            let at = page * CELLS + i * PAGE_ROWS
+            actual[i] = try read_stripe(mut file, offset, rows, mut cells[at..at + PAGE_ROWS], actual[i], table)
+        }
+        left -= rows
+    }
+    for i in 0..columns.len {
+        if actual[i] != checks[columns[i]] { fail StoreError.SegmentMismatch }
+    }
+}
+
+// One manifest read pins the complete list of immutable segment IDs.
+// No reference to the projected data escapes until all selected CRCs pass.
+fn load(folder: ref host.DirectoryAccess, cells: mut []u64, live: mut []usize) -> StoreError!usize {
+    let blank = Segment { batch_id: 0, segment_id: 0, rows: 0, checksum: 0 }
+    mut entries = [MAX_SEGMENTS]Segment { repeat blank }
+    let manifest = try read_manifest(ref folder, mut entries)
+    if manifest.width < 3 { fail StoreError.BadColumn }
+    mut table = [TABLE_WORDS]u32 { repeat 0 }
+    init(mut table)
+    mut count: usize = 0
+    for i in 0..manifest.count {
+        let entry = entries[i]
+        let end = count + 1 + (entry.rows - 1) / PAGE_ROWS
+        if end > live.len { fail StoreError.InvalidLength }
+        try load_segment(ref folder, entry, manifest.width, table, mut cells[count * CELLS..end * CELLS], mut live[count..end])
+        count = end
+    }
+    return count
+}
+
+fn main(system: host.Host) -> i32 {
+    mut request = [1]u8 { 0 }
+    mut received: usize = 0
+    io.read_exact(ref system.stdin, mut request, mut received) catch { return 1 }
+    mut extra = [1]u8 { 0 }
+    let trailing = io.read(ref system.stdin, mut extra) catch { return 1 }
+    if trailing != 0 or request[0] > 1 { return 1 }
+    let executor = task.parallel(system)
+    let clock = time.monotonic(system)
+    let folder = dir.read_only(ref system.files) catch { return 1 }
+    defer dir.discard(move folder)
+    mut heap = system_allocator()
+    mut cells = buffer.fill(mut heap, MAX_PAGES * CELLS, 0 as u64) catch { return 1 }
+    mut live = [MAX_PAGES]usize { repeat 0 }
+    let thresholds = [4]u64 { 0, 64, 256, 1024 }
+    mut rounds: usize = 1
+    if request[0] == 1 { rounds = CYCLES }
+    mut output = buffer.fill(mut heap, 32 + rounds * thresholds.len * GROUPS * 16, 0 as u8) catch { return 1 }
+    let start = time.now(clock)
+    let pages = load(ref folder, mut cells, mut live) catch { return 1 }
+    let loaded = time.now(clock)
+    mut at: usize = 32
+    for i in 0..rounds * thresholds.len {
+        let result = grouped(executor, cells[0..pages * CELLS], live[0..pages], thresholds[i % thresholds.len]) catch { return 1 }
+        for group in 0..GROUPS {
+            at = binary.write_u64(mut output, at, result.counts[group], binary.Endian.Little) catch { return 1 }
+            at = binary.write_u64(mut output, at, result.sums[group], binary.Endian.Little) catch { return 1 }
+        }
+    }
+    let finish = time.now(clock)
+    mut rows: usize = 0
+    for count in live[0..pages] { rows += count }
+    binary.write_u64(mut output, 0, pages as u64, binary.Endian.Little) catch { return 1 }
+    binary.write_u64(mut output, 8, rows as u64, binary.Endian.Little) catch { return 1 }
+    if request[0] == 1 {
+        binary.write_u64(mut output, 16, time.as_nanos(loaded - start) as u64, binary.Endian.Little) catch { return 1 }
+        binary.write_u64(mut output, 24, time.as_nanos(finish - loaded) as u64, binary.Endian.Little) catch { return 1 }
+    }
+    io.write_stream(ref system.stdout, output[0..at]) catch { return 1 }
+    return 0
+}

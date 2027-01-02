@@ -130,6 +130,8 @@ jobs:
           python3 tools/check_context_access.py ../crank-lang/crank
       - name: Compare one and four native PAX participants with the row oracle
         run: python3 benchmarks/check_parallel.py ../crank-lang/crank
+      - name: Column · compare grouped PAX scans with one and four participants
+        run: python3 benchmarks/parallel_groups.py ../crank-lang --receipt "$RUNNER_TEMP/parallel-groups.json"
       - name: Replay bounded Row batches and check historical reads
         id: row
         run: |
@@ -248,6 +250,8 @@ jobs:
           clang -std=gnu11 -O1 "$out/typed_store/module.c" benchmarks/typed_gate.c -Wl,--wrap=renameat -lm -o "$out/typed_store/gate"
           python3 benchmarks/test_typed_store.py ../crank-lang "$out"
           python3 benchmarks/test_typed_aggregate.py ../crank-lang "$out"
+          python3 benchmarks/test_typed_projection.py ../crank-lang "$out"
+          python3 benchmarks/typed_projection_scan.py ../crank-lang "$out" "$RUNNER_TEMP/typed-projection.json"
           python3 benchmarks/test_typed_filter.py ../crank-lang "$out"
           ../crank-lang/crank build engine/column/string_dictionary_tool.crk --target native --release --memory-limit 1MiB -o "$out/string_dictionary_tool"
           python3 benchmarks/test_string_dictionary.py ../crank-lang "$out"
@@ -681,6 +685,8 @@ jobs:
             ${{ runner.temp }}/live-runs-overlap.json
             ${{ runner.temp }}/cbj2-rates.json
             ${{ runner.temp }}/typed-predicates.json
+            ${{ runner.temp }}/typed-projection.json
+            ${{ runner.temp }}/parallel-groups.json
             ${{ runner.temp }}/proof.json
             ${{ runner.temp }}/tail/conversions.csv
             ${{ runner.temp }}/loader/column-session.txt
