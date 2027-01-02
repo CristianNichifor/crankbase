@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import pg_live_runs.{serve_writer}
+
+fn main(system: host.Host) -> i32 {
+    return serve_writer(move system, true)
+}

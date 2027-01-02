@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+import "core:host"
+import live_reader.{serve_reader}
+
+fn main(system: host.Host) -> i32 {
+    return serve_reader(move system, false, false)
+}

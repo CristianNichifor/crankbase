@@ -454,6 +454,11 @@ jobs:
           clang -std=gnu11 -O1 "$out/pg_live_runs/module.c" benchmarks/generation_gate.c \
             -Wl,--wrap=write -Wl,--wrap=renameat -Wl,--wrap=unlinkat -Wl,--wrap=fsync -Wl,--wrap=send -lm -o "$out/pg_live_runs/gate"
           ../crank-lang/crank build engine/hybrid/pg_live_reader.crk --target native --release --memory-limit 8MiB -o "$out/pg_live_reader"
+          ../crank-lang/crank build engine/hybrid/pg_live_reader_full.crk --target native --release --memory-limit 8MiB -o "$out/pg_live_reader_full"
+          for entry in pg_live_reader pg_live_reader_full; do
+            clang -std=gnu11 -O1 "$out/$entry/module.c" benchmarks/live_read_trace.c \
+              -Wl,--wrap=pread -lm -o "$out/$entry/trace"
+          done
           clang -std=gnu11 -O1 "$out/pg_live_reader/module.c" benchmarks/live_reader_gate.c -DREADER \
             -Wl,--wrap=openat -Wl,--wrap=fsync -lm -o "$out/pg_live_reader/pause_reader"
           clang -std=gnu11 -O1 "$out/pg_live_runs/module.c" benchmarks/live_reader_gate.c \
@@ -469,6 +474,12 @@ jobs:
           done
           python3 benchmarks/test_pg_live_runs.py ../crank-lang "$out"
           python3 benchmarks/test_live_handoff.py ../crank-lang "$out"
+          for entry in pg_durable_runs pg_durable_reader; do
+            ../crank-lang/crank build "engine/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$out/$entry"
+          done
+          clang -std=gnu11 -O1 "$out/pg_durable_runs/module.c" benchmarks/durable_gate.c \
+            -Wl,--wrap=renameat -Wl,--wrap=fsync -lm -o "$out/pg_durable_runs/gate"
+          python3 benchmarks/test_pg_durable.py ../crank-lang "$out"
           python3 benchmarks/live_runs_overlap.py ../crank-lang "$out" "$RUNNER_TEMP/live-runs-overlap.json"
           python3 benchmarks/test_realistic_skew.py "$out/key_index/program"
       - name: Hybrid · verify live reads, pin churn and crash recovery through generation 131

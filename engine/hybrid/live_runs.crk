@@ -11,9 +11,9 @@ import "core:host"
 import "core:path"
 import "col:sql"
 import layout.{SEED, hash_from}
-import run_overlay.{BUDGET, OverlayError, resolve_rows}
+import run_overlay.{BUDGET, OverlayError, resolve_rows, resolve_tracked}
 import winner.{Row, VALUE, live, empty, validate}
-import winner_runs.{Snapshot, WIDTH, words, encode_row, decode_row, open_file, open_snapshot}
+import winner_runs.{Snapshot, MAX_RUNS, recheck_pages, WIDTH, words, encode_row, decode_row, open_file, open_snapshot}
 
 pub const MAX_BIGINT: u64 = 9223372036854775807
 const BASE: u64 = 0x31424c43
@@ -37,6 +37,7 @@ pub type Delta {
     live_keys: u64
     count: usize
     rows: [CAPACITY]Row
+    private dependencies: [MAX_RUNS]u32
     private seals: [WINDOWS - 1]u64
 }
 
@@ -44,6 +45,7 @@ fn fresh(snapshot: ref Snapshot, base: u64) -> Delta {
     let blank = empty(0)
     return Delta {
         base, high: snapshot.lsn, live_keys: snapshot.live, count: 0,
+        dependencies: [MAX_RUNS]u32 { repeat 0 },
         rows: [CAPACITY]Row { repeat blank }, seals: [WINDOWS - 1]u64 { repeat 0 },
     }
 }
@@ -150,7 +152,7 @@ fn apply(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, ro
     if row.state != VALUE or row.lsn > MAX_BIGINT or row.version > MAX_BIGINT or row.key > MAX_BIGINT or row.value > MAX_BIGINT {
         fail LiveError.BadStore
     }
-    let prior = try resolve_rows(mut file, ref snapshot, delta.rows[0..delta.count], row.key)
+    let prior = try resolve_tracked(mut file, ref snapshot, delta.rows[0..delta.count], row.key, mut delta.dependencies)
     if prior.state != 0 and !live(prior) { fail LiveError.BadStore }
     if row.lsn != delta.high + 1 or row.version != prior.version + 1 { fail LiveError.BadStore }
     if !live(prior) { delta.live_keys += 1 }
@@ -168,7 +170,7 @@ fn verified_digest(data: []u8) -> LiveError!u64 {
 
 // Replay oldest first. Each link must be a complete window with the
 // expected base, previous checksum, live count and consecutive versions.
-fn restore(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, data: []u8, slot: usize, count: usize) -> LiveError!u64 {
+fn restore(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, data: []u8, slot: usize, count: usize, prefix: []Row) -> LiveError!u64 {
     let digest = try verified_digest(data)
     if bytes.read_le(u64, data, 8) != delta.base or bytes.read_le(u64, data, 32) != count as u64 { fail LiveError.BadStore }
     mut start = HEADER
@@ -181,7 +183,18 @@ fn restore(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, 
     if data.len != start + count * WIDTH + 8 { fail LiveError.BadStore }
     for i in 0..count {
         let row = try decode_row(data[start + i * WIDTH..])
-        try apply(mut file, ref snapshot, mut delta, row)
+        if delta.count < prefix.len {
+            // Complete row equality includes state, LSN and version. The
+            // verified history admits only live inserts and updates, so
+            // exactly version 1 contributes a new key to the window count.
+            if row != prefix[delta.count] { fail LiveError.BadStore }
+            if row.version == 1 { delta.live_keys += 1 }
+            delta.rows[delta.count] = row
+            delta.count += 1
+            delta.high = row.lsn
+        } else {
+            try apply(mut file, ref snapshot, mut delta, row)
+        }
     }
     if bytes.read_le(u64, data, 16) != delta.high or bytes.read_le(u64, data, 24) != delta.live_keys { fail LiveError.BadStore }
     return digest
@@ -191,6 +204,18 @@ fn restore(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, 
 // or any referenced predecessor. A pin is a read snapshot only. Publication
 // additionally requires recovery under the source lock and ancestry checks.
 pub fn pin(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot) -> LiveError!Delta {
+    let empty_prefix = [0]Row { }
+    let empty_pages = [0]u32 { }
+    return try pin_inner(ref folder, mut file, ref snapshot, empty_prefix, empty_pages, 0)
+}
+
+// previous must have been fully validated against this same descriptor
+// and snapshot. Its private footprint covers the original point probes.
+pub(package) fn refresh(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot, previous: ref Delta) -> LiveError!Delta {
+    return try pin_inner(ref folder, mut file, ref snapshot, previous.rows[0..previous.count], previous.dependencies, previous.base)
+}
+
+fn pin_inner(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot, prefix: []Row, dependencies: []u32, binding: u64) -> LiveError!Delta {
     let base = try check_base(ref folder, mut file, ref snapshot)
     mut heap = system_allocator()
     mut head = try buffer.fill(mut heap, LIMIT, 0 as u8)
@@ -201,14 +226,19 @@ pub fn pin(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot
     let total = (high - snapshot.lsn) as usize
     let active = window(total)
     mut delta = fresh(ref snapshot, base)
+    if dependencies.len != 0 {
+        if total < prefix.len or base != binding { fail LiveError.BadStore }
+        try recheck_pages(mut file, ref snapshot, dependencies)
+        for i in 0..MAX_RUNS { delta.dependencies[i] = dependencies[i] }
+    }
     mut data = try buffer.fill(mut heap, LIMIT, 0 as u8)
     for slot in 0..active {
         let name = sealed_name(slot)
         let size = try read_file(ref folder, name, mut data)
-        let digest = try restore(mut file, ref snapshot, mut delta, data[0..size], slot, BUDGET)
+        let digest = try restore(mut file, ref snapshot, mut delta, data[0..size], slot, BUDGET, prefix)
         delta.seals[slot] = digest
     }
-    let checked = try restore(mut file, ref snapshot, mut delta, head[0..length], active, total - active * BUDGET)
+    let checked = try restore(mut file, ref snapshot, mut delta, head[0..length], active, total - active * BUDGET, prefix)
     return delta
 }
 

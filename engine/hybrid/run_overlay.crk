@@ -3,7 +3,7 @@ module run_overlay
 import "core:host"
 import layout.{SEED, hash_from}
 import winner.{Row, empty, validate}
-import winner_runs.{Snapshot, RunError, lookup, encode_row, update_live, WIDTH}
+import winner_runs.{Snapshot, RunError, lookup, lookup_tracked, encode_row, update_live, WIDTH}
 
 // A reader pins the open file behind Snapshot and a value copy of Tail.
 // Publication replaces the directory entry atomically. The old inode remains
@@ -41,13 +41,18 @@ pub fn resolve(file: mut host.FileAccess, snapshot: ref Snapshot, tail: ref Tail
 }
 
 pub fn resolve_rows(file: mut host.FileAccess, snapshot: ref Snapshot, rows: []Row, key: u64) -> OverlayError!Row {
+    mut unused = [0]u32 { }
+    return try resolve_tracked(mut file, ref snapshot, rows, key, mut unused)
+}
+
+pub(package) fn resolve_tracked(file: mut host.FileAccess, snapshot: ref Snapshot, rows: []Row, key: u64, dependencies: mut []u32) -> OverlayError!Row {
     // A tombstone is a hit. Never fall through to an older live row.
     mut i = rows.len
     while i != 0 {
         i -= 1
         if rows[i].key == key { return rows[i] }
     }
-    return try lookup(mut file, ref snapshot, key)
+    return try lookup_tracked(mut file, ref snapshot, key, mut dependencies)
 }
 
 pub fn replay(file: mut host.FileAccess, snapshot: ref Snapshot, tail: mut Tail, row: Row) -> OverlayError!void {
