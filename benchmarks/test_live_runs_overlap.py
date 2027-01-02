@@ -6,13 +6,13 @@ import unittest
 import live_runs_overlap as probe
 
 
-def fixture():
+def fixture(offset=0):
     def event(start, end, **fields):
         return dict(start=start, sent=start + 1, end=end, **fields)
 
     rounds = []
     for n in range(probe.WARMUP + 1, probe.WARMUP + probe.ROUNDS + 1):
-        t = 100 * n
+        t = offset + 100 * n
         rounds.append(dict(
             write=event(t, t+40),
             count=event(t+2, t+20, value=n-1),
@@ -30,13 +30,28 @@ def fixture():
 
 
 class ConcurrentAggregates(unittest.TestCase):
+    def paired(self):
+        trials = []
+        for i, mode in enumerate(probe.ORDER):
+            trial = fixture(i * 100000)
+            trial.update(mode=mode, diagnostics=probe.diagnostics(trial))
+            trials.append(trial)
+        return dict(schema=2, trials=trials)
+
     def test_schedule_and_receipt(self):
-        data = fixture()
-        data["diagnostics"] = probe.diagnostics(data)
+        data = self.paired()
         self.assertIn("24/24", probe.render(data))
-        data["diagnostics"]["overlap_ns"]["sum"][0] += 1
+        data["trials"][1]["diagnostics"]["overlap_ns"]["sum"][0] += 1
         with self.assertRaisesRegex(ValueError, "diagnostics"):
             probe.render(data)
+
+    def test_missing_reordered_or_reused_controls(self):
+        for change in (lambda t: t.pop(), lambda t: t[0].update(mode="separate"),
+                       lambda t: t.__setitem__(2, t[1])):
+            data = self.paired()
+            change(data["trials"])
+            with self.assertRaises(ValueError):
+                probe.render(data)
 
     def test_race_math(self):
         values = {k: k for k in range(1, probe.KEYS + 1)}

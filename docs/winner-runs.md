@@ -182,3 +182,59 @@ The native checks compare the complete output bytes with an independent
 replay, exercise changes 4,097 and 4,098 and a second checkpoint, then
 verify that missing or damaged history fails closed. Separate fault
 cases inject rename errors and process kills around publication.
+
+## Online preparation and stopped-writer cutover
+
+[Prepare](../engine/hybrid/live_runs_prepare.crk) runs alongside a
+single pg_live_runs writer. [Finalize](../engine/hybrid/live_runs_finalize.crk)
+requires a stopped writer. Both tools run from the source working
+directory with no arguments. Use an exclusively managed root on a
+filesystem with file and directory sync and atomic rename.
+
+1. Run `live_runs_prepare` once with no existing online directory. It
+   opens WINNERS and one immutable LIVE.WAL inode, checks the referenced
+   sealed windows, and folds the pinned prefix into online/pending.
+   The writer can continue to replace LIVE.WAL. The checked
+   online/PREPARED record binds both store identities, the pinned LSN,
+   live count and input digest. A successful prepare leaves the source
+   serving and the stage private.
+2. Reconcile uncertain requests through the pinned LSN. Stop the writer
+   and run `live_runs_finalize`. Exit 2 means the writer lock was
+   unavailable. Under the lock, finalize reopens both snapshots,
+   checks the prepared prefix against source history, then publishes
+   every later acknowledged change into the new tail. It checks the
+   entire suffix in order, including superseded values. Staged records
+   from an earlier attempt must agree exactly with that suffix.
+3. Finalize writes and syncs LIVE.CUTOVER in the original working
+   directory before renaming online/pending to online/store and syncing
+   online. The source data files stay intact. The original pg_live_runs
+   refuses to start with exit 4 when either the marker or the published
+   successor is present. Start the new writer from online after a
+   successful finalize. Changes through the prepared LSN lose their
+   retry identities. Later changes retain exact retries across cutover.
+
+Keep the root layout and marker intact. Removing the guard files,
+relocating a copy of the old store or running an older writer can
+create divergent histories. Never serve pending. A stopped process
+can leave a LIVE.WRITER marker. Clear it only after confirming that
+no owner remains. If preparation was interrupted before PREPARED
+was published, keep the original store active and set the abandoned
+online directory aside only after checking that no tool is running
+and neither a retirement marker nor a successor exists.
+
+After an interrupted finalize, rerun it from the original directory.
+If LIVE.CUTOVER exists the source remains retired. A retry can finish
+the rename or verify a published successor and sync its parent. Even
+if the successor has advanced, verification reads its pinned prefix
+without rewriting its files. Divergent history, damaged markers and
+ambiguous output paths require investigation. Preserve both roots.
+
+The 4,096-change cap applies during preparation and the caught-up
+suffix consumes slots in the new tail. Finalization still validates
+both complete immutable snapshots. No upper bound on the write
+pause has been measured. The [native tests](../benchmarks/test_pg_live_runs.py)
+hold preparation at a deterministic publication gate while SQL writes
+cross a window boundary, then exercise retries, damaged ancestry,
+process kills, failed renames and failed final directory sync. These
+tests exercise process recovery on Linux. Power loss and storage
+rollback remain separate qualification tasks.

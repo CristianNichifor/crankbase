@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -62,7 +63,10 @@ def request(peer, name, statement, barrier=None):
     return result
 
 
-def exercise(compiler, build, root):
+ORDER = ("shared", "separate", "separate", "shared")
+
+
+def exercise(compiler, build, root, mode):
     from resident import serve
     from test_pg_current import one, startup
     from test_updates import connect
@@ -79,7 +83,13 @@ def exercise(compiler, build, root):
     subprocess.run([build / "live_runs_init/program"], cwd=root, check=True, timeout=60)
     service = build / "pg_live_runs/program"
     rounds = []
-    with serve(compiler, service, root) as (writer, _), connect(writer) as left, connect(writer) as right:
+    with ExitStack() as stack:
+        writer, _ = stack.enter_context(serve(compiler, service, root))
+        if mode == "separate":
+            left, _ = stack.enter_context(serve(compiler, build / "pg_live_reader/program", root))
+        else:
+            left = stack.enter_context(connect(writer))
+        right = stack.enter_context(connect(left))
         for peer in (writer, left, right):
             startup(peer)
         for n in range(1, WARMUP + 1):
@@ -97,6 +107,7 @@ def exercise(compiler, build, root):
                 row["lsn"] = request(left, "crank_lsn", "SELECT crank_lsn()")
                 rounds.append(row)
     require((store / "LIVE.S0").is_file(), "missing seal at change 257")
+    # Both modes reopen the writer to check the identical recovery contract.
     with serve(compiler, service, root) as (reader, _):
         startup(reader)
         restart = {name: request(reader, name, aggregate(name, n)) for name in READERS}
@@ -104,9 +115,8 @@ def exercise(compiler, build, root):
         for i in range(1, n + 1):
             key = key_at(i)
             one(reader, f"SELECT c2 FROM data WHERE c0={key}", "c2", [str(key + i)], "SELECT 1")
-    return dict(schema=1, keys=KEYS, warmup=WARMUP, rounds=rounds, restart=restart,
-                restart_points=n, engine=revision(Path(__file__).resolve().parents[1]),
-                compiler=revision(compiler))
+    return dict(schema=1, mode=mode, keys=KEYS, warmup=WARMUP, rounds=rounds,
+                restart=restart, restart_points=n)
 
 
 def validate_time(item, earliest):
@@ -167,19 +177,34 @@ def diagnostics(data):
 
 
 def render(data):
-    stats = diagnostics(data)
-    require(data["diagnostics"] == stats, "live run diagnostics disagree with trace")
-    lines = ["### Durable pgwire updates and concurrent aggregates", "",
-             f"{KEYS:,} initial keys · {WARMUP} setup writes · {ROUNDS} races across change 257 · "
-             f"{ROUNDS} post-ACK SUM and LSN checks · {data['restart_points']} points verified after restart.",
-             "", "| Request | p50 ms | Max ms | Overlap with write |", "|---|---:|---:|---:|"]
-    for name, values in stats["latency_ns"].items():
-        count = sum(t > 0 for t in stats["overlap_ns"].get(name, []))
-        overlap = f"{count}/{ROUNDS}" if name in READERS else "—"
-        lines.append(f"| {name} | {values['p50']/1e6:.3f} | {values['max']/1e6:.3f} | {overlap} |")
-    return "\n".join(lines) + ("\n\nThree independent loopback sessions. Latency spans send start through "
-                               "ReadyForQuery. Overlap counts intersecting client intervals from completed "
-                               "send to ReadyForQuery. Server execution is serialized.\n")
+    require(data["schema"] == 2 and len(data["trials"]) == len(ORDER), "missing paired trials")
+    lines = ["### Durable pgwire writes and concurrent aggregates", "",
+             f"Each fresh store starts with {KEYS:,} keys and {WARMUP} setup writes. "
+             f"Each trial checks {ROUNDS} races across change 257, {ROUNDS} post-ACK SUM and LSN pairs "
+             f"and {WARMUP + ROUNDS} point reads after restart.", "",
+             "| Trial | Listener | Write p50 / max | SUM p50 / max | COUNT p50 / max | "
+             "Post-ACK SUM p50 / max | SUM / COUNT overlaps |",
+             "|---:|---|---:|---:|---:|---:|---:|"]
+    earliest = 0
+    for i, (mode, trial) in enumerate(zip(ORDER, data["trials"], strict=True), 1):
+        require(trial["mode"] == mode, "wrong listener order")
+        stats = diagnostics(trial)
+        require(trial["diagnostics"] == stats, "live run diagnostics disagree with trace")
+        require(all(trial["rounds"][0][k]["start"] >= earliest for k in ("write", *READERS)),
+                "trials overlap or are out of order")
+        earliest = trial["restart"]["lsn"]["end"]
+        cells = [str(i), mode]
+        for values in stats["latency_ns"].values():
+            cells.append(f"{values['p50']/1e6:.3f} / {values['max']/1e6:.3f}")
+        cells.append(" · ".join(f"{sum(t > 0 for t in times)}/{ROUNDS}"
+                               for times in stats["overlap_ns"].values()))
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + (
+        "\n\nTimes in ms from send start through ReadyForQuery. Each reader shares the "
+        "writer listener or uses a second process with the other reader. Each process "
+        "serializes its own statements. Overlap counts intersecting client intervals "
+        "from completed send to ReadyForQuery. This short trial does not qualify "
+        "sustained throughput, server parallelism or tail latency.\n")
 
 
 if __name__ == "__main__":
@@ -188,8 +213,12 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    with TemporaryDirectory() as work:
-        receipt = exercise(args.compiler.resolve(), args.build.resolve(), Path(work))
-    receipt["diagnostics"] = diagnostics(receipt)
+    receipt = dict(schema=2, trials=[], engine=revision(Path(__file__).resolve().parents[1]),
+                   compiler=revision(args.compiler.resolve()))
+    for mode in ORDER:
+        with TemporaryDirectory() as work:
+            trial = exercise(args.compiler.resolve(), args.build.resolve(), Path(work), mode)
+        trial["diagnostics"] = diagnostics(trial)
+        receipt["trials"].append(trial)
     args.output.write_text(json.dumps(receipt, indent=2) + "\n")
     print(render(receipt))

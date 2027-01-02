@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+module live_runs_compact
 // Offline, copy-only checkpoint. Hold the source writer lock until the
 // checked replacement store has its own durable name in a fresh root.
 import "core:bytes"
@@ -9,7 +10,7 @@ import "core:host"
 import "core:path"
 import "core:random"
 import layout.{hash_from, SEED}
-import live_runs.{LiveError, Delta, recover, initialize}
+import live_runs.{LiveError, Delta, recover, initialize, require_active}
 import winner.{empty}
 import winner_build.{locate, flush}
 import winner_runs.{Snapshot, BUDGET, MAX_RUNS, WIDTH, encode_row, decode_row, open_file, open_snapshot, write_directory}
@@ -66,7 +67,7 @@ fn fold(source: mut host.FileAccess, dest: mut host.FileAccess, snapshot: mut Sn
     try write_directory(mut dest, ref snapshot)
 }
 
-fn verify(folder: ref host.DirectoryAccess, expected: ref Snapshot) -> LiveError!void {
+fn verify(folder: ref host.DirectoryAccess, expected: ref Snapshot) -> LiveError!u64 {
     mut file = try open_file(ref folder)
     defer fs.discard(move file)
     let actual = try open_snapshot(mut file)
@@ -78,9 +79,10 @@ fn verify(folder: ref host.DirectoryAccess, expected: ref Snapshot) -> LiveError
     }
     let fresh = try recover(ref folder, mut file, ref actual)
     if fresh.count != 0 { fail LiveError.BadStore }
+    return fresh.base
 }
 
-fn stage(folder: ref host.DirectoryAccess, source: mut host.FileAccess, snapshot: mut Snapshot, delta: ref Delta, id: []u8) -> LiveError!void {
+pub(package) fn stage(folder: ref host.DirectoryAccess, source: mut host.FileAccess, snapshot: mut Snapshot, delta: ref Delta, id: []u8) -> LiveError!u64 {
     mut heap = system_allocator()
     let name = try path.parse(mut heap, "WINNERS")
     mut dest = try dir.create_new(ref folder, ref name)
@@ -95,7 +97,7 @@ fn stage(folder: ref host.DirectoryAccess, source: mut host.FileAccess, snapshot
     try fs.close(move dest)
     try dir.sync(ref folder)
     try initialize(ref folder, bytes.read_le(u64, id, 0), bytes.read_le(u64, id, 8))
-    try verify(ref folder, ref snapshot)
+    return try verify(ref folder, ref snapshot)
 }
 
 fn checkpoint(root: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, id: []u8) -> LiveError!void {
@@ -114,7 +116,7 @@ fn checkpoint(root: ref host.DirectoryAccess, folder: ref host.DirectoryAccess, 
     try dir.create_dir(ref parent, ref pending)
     let staging = try dir.open_dir(ref parent, ref pending)
     defer dir.discard(move staging)
-    try stage(ref staging, mut source, mut snapshot, ref delta, id)
+    let base = try stage(ref staging, mut source, mut snapshot, ref delta, id)
     try dir.rename(ref parent, ref pending, ref target)
     try dir.sync(ref parent)
 }
@@ -127,6 +129,7 @@ fn main(system: host.Host) -> i32 {
     let lock = path.parse(mut heap, "LIVE.WRITER") catch { return 2 }
     file_lock.acquire(ref folder, ref lock) catch { return 2 }
     defer file_lock.discard(ref folder, ref lock)
+    require_active(ref system.files) catch { return 3 }
     let source = random.access(ref system)
     mut id = [16]u8 { repeat 0 }
     random.fill(ref source, mut id) catch { return 3 }

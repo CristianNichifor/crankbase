@@ -27,7 +27,7 @@ results from separate listeners would conceal their different limits.
    Measure encoded and plain reads with the same validation and predicates.
 3. Exercise [WINNERS](winner-runs.md) through all 16 durable windows.
    Crash before and after each publication, reopen, retry and compare with
-   a row model. Next merge immutable runs while a reader holds its snapshot.
+   a row model. [Separate readers](live-reader.md) and [live preparation](winner-runs.md#online-preparation-and-stopped-writer-cutover) now need qualification under sustained load.
    Include deletes, NULLs and predicates that match only stale versions.
 4. Qualify [partitioned PAX reductions](parallel-scan.md) against the scalar
    oracle before adding parallel groups and sorts. Record worker overlap,

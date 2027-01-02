@@ -187,7 +187,10 @@ fn restore(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, 
     return digest
 }
 
-pub fn recover(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot) -> LiveError!Delta {
+// LIVE.WAL is opened once. A concurrent cutover cannot rewrite that inode
+// or any referenced predecessor. A pin is a read snapshot only. Publication
+// additionally requires recovery under the source lock and ancestry checks.
+pub fn pin(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot) -> LiveError!Delta {
     let base = try check_base(ref folder, mut file, ref snapshot)
     mut heap = system_allocator()
     mut head = try buffer.fill(mut heap, LIMIT, 0 as u8)
@@ -206,6 +209,11 @@ pub fn recover(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snap
         delta.seals[slot] = digest
     }
     let checked = try restore(mut file, ref snapshot, mut delta, head[0..length], active, total - active * BUDGET)
+    return delta
+}
+
+pub fn recover(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot) -> LiveError!Delta {
+    let delta = try pin(ref folder, mut file, ref snapshot)
     // A previous writer may have died after rename but before directory sync.
     try dir.sync(ref folder)
     return delta
@@ -246,19 +254,58 @@ pub fn commit(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snaps
     if current.version != mutation.expected or (current.state != 0 and !live(current)) { return Outcome.Conflict }
     if delta.count == CAPACITY or delta.high == MAX_BIGINT { return Outcome.Full }
     let row = Row { key: mutation.key, lsn: delta.high + 1, version: mutation.expected + 1, value: mutation.value, state: VALUE }
-    let slot = window(delta.count)
-    if window(delta.count + 1) != slot {
-        // Only this next slot is unreferenced. A crash before publishing
-        // LIVE.WAL can leave an orphan here, safe to replace on retry.
-        let target = try path.parse(mut heap, sealed_name(slot))
-        try dir.replace_file(ref folder, ref target, data[0..size])
-        try dir.sync(ref folder)
-        delta.seals[slot] = bytes.read_le(u64, data, size - 8)
+    let rows = [1]Row { row }
+    try publish(ref folder, mut file, ref snapshot, mut delta, rows, mut data, size)
+    return Outcome.Written
+}
+
+// Only the final LIVE.WAL replacement makes the new windows reachable.
+// A failed writer must stop serving. On retry the old head may leave
+// unreferenced sealed copies, which can be replaced safely.
+fn publish(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, rows: []Row, data: mut []u8, size: usize) -> LiveError!void {
+    mut heap = system_allocator()
+    mut length = size
+    for i in 0..rows.len {
+        let slot = window(delta.count)
+        if window(delta.count + 1) != slot {
+            if i > 0 { length = try encode(ref delta, mut data) }
+            let target = try path.parse(mut heap, sealed_name(slot))
+            try dir.replace_file(ref folder, ref target, data[0..length])
+            try dir.sync(ref folder)
+            delta.seals[slot] = bytes.read_le(u64, data, length - 8)
+        }
+        try apply(mut file, ref snapshot, mut delta, rows[i])
     }
-    try apply(mut file, ref snapshot, mut delta, row)
-    let length = try encode(ref delta, mut data)
+    length = try encode(ref delta, mut data)
     let name = try path.parse(mut heap, "LIVE.WAL")
     try dir.replace_file(ref folder, ref name, data[0..length])
     try dir.sync(ref folder)
-    return Outcome.Written
+}
+
+// Private offline target only. The caller holds the source writer lock
+// and verifies that the prepared base covers an exact source prefix.
+pub(package) fn catch_up(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, suffix: []Row) -> LiveError!void {
+    if suffix.len > CAPACITY or delta.count > suffix.len { fail LiveError.BadStore }
+    for i in 0..delta.count {
+        if delta.rows[i] != suffix[i] { fail LiveError.BadStore }
+    }
+    let start = delta.count
+    if start == suffix.len { return }
+    mut heap = system_allocator()
+    mut data = try buffer.fill(mut heap, LIMIT, 0 as u8)
+    let size = try verify_current(ref folder, ref snapshot, ref delta, mut data)
+    try publish(ref folder, mut file, ref snapshot, mut delta, suffix[start..], mut data, size)
+}
+
+pub(package) fn require_active(root: ref host.DirectoryAccess) -> LiveError!void {
+    mut heap = system_allocator()
+    let marker = try path.parse(mut heap, "LIVE.CUTOVER")
+    try require_absent(ref root, ref marker)
+    let target = try path.parse(mut heap, "online/store")
+    let published = dir.open_dir(ref root, ref target) catch |why| {
+        if why == fs.Error.NotFound { return }
+        fail why
+    }
+    dir.discard(move published)
+    fail LiveError.BadStore
 }

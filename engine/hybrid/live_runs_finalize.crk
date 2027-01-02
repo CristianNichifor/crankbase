@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Finalize under the source lock. First make an irreversible, durable
+// retirement marker, then expose the verified store at online/store.
+// A crash between those steps requires resuming this tool.
+import "core:dir"
+import "core:file_lock"
+import "core:fs"
+import "core:host"
+import "core:path"
+import layout.{hash_from}
+import live_runs.{LiveError, Delta, pin, recover, catch_up}
+import live_runs_prepare.{stamp}
+import winner_runs.{Snapshot, WIDTH, encode_row, open_file, open_snapshot}
+
+fn matches_stamp(folder: ref host.DirectoryAccess, name: ref path.Path, expected: []u8) -> LiveError!bool {
+    mut file = dir.open_read(ref folder, ref name) catch |why| {
+        if why == fs.Error.NotFound { return false }
+        fail why
+    }
+    defer fs.discard(move file)
+    mut data = [56]u8 { repeat 0 }
+    if try fs.size(ref file) != data.len as u64 { fail LiveError.BadStore }
+    try fs.read_exact(mut file, mut data)
+    if data[0..data.len] != expected { fail LiveError.BadStore }
+    return true
+}
+
+fn history(digest: u64, delta: ref Delta, count: usize) -> LiveError!u64 {
+    mut hash = digest
+    mut record = [WIDTH]u8 { repeat 0 }
+    for i in 0..count {
+        try encode_row(delta.rows[i], mut record)
+        hash = hash_from(hash, record)
+    }
+    return hash
+}
+
+fn reconcile(parent: ref host.DirectoryAccess, staging: ref host.DirectoryAccess, original: ref Snapshot, changes: ref Delta, published: bool) -> LiveError![56]u8 {
+    mut file = try open_file(ref staging)
+    defer fs.discard(move file)
+    let base = try open_snapshot(mut file)
+    mut tail = try pin(ref staging, mut file, ref base)
+    mut heap = system_allocator()
+    let marker = try path.parse(mut heap, "PREPARED")
+    let expected = try stamp(changes.base, tail.base, base.lsn, base.live, base.digest)
+    if !try matches_stamp(ref parent, ref marker, expected) { fail LiveError.BadStore }
+    if base.lsn < original.lsn or base.lsn > changes.high { fail LiveError.BadStore }
+    let covered = (base.lsn - original.lsn) as usize
+    if try history(original.digest, ref changes, covered) != base.digest { fail LiveError.BadStore }
+    let suffix = changes.rows[covered..changes.count]
+    if !published {
+        try catch_up(ref staging, mut file, ref base, mut tail, suffix)
+        try dir.sync(ref staging)
+    }
+    // Read back the published head and every seal. Neither an LSN nor
+    // the latest row alone proves that retry identities survived.
+    let checked = try pin(ref staging, mut file, ref base)
+    if checked.count < suffix.len or (!published and checked.count != suffix.len) { fail LiveError.BadStore }
+    if checked.count == suffix.len and checked.live_keys != changes.live_keys { fail LiveError.BadStore }
+    for i in 0..suffix.len {
+        if checked.rows[i] != suffix[i] { fail LiveError.BadStore }
+    }
+    let digest = try history(base.digest, ref checked, suffix.len)
+    return try stamp(changes.base, checked.base, changes.high, changes.live_keys, digest)
+}
+
+fn exists(parent: ref host.DirectoryAccess, name: ref path.Path) -> LiveError!bool {
+    let folder = dir.open_dir(ref parent, ref name) catch |why| {
+        if why == fs.Error.NotFound { return false }
+        fail why
+    }
+    dir.discard(move folder)
+    return true
+}
+
+fn finalize(root: ref host.DirectoryAccess, folder: ref host.DirectoryAccess) -> LiveError!void {
+    mut heap = system_allocator()
+    let output = try path.parse(mut heap, "online")
+    let parent = try dir.open_dir(ref root, ref output)
+    defer dir.discard(move parent)
+    let pending = try path.parse(mut heap, "pending")
+    let target = try path.parse(mut heap, "store")
+    mut source = try open_file(ref folder)
+    defer fs.discard(move source)
+    let original = try open_snapshot(mut source)
+    let changes = try recover(ref folder, mut source, ref original)
+    let retired = try path.parse(mut heap, "LIVE.CUTOVER")
+    if try exists(ref parent, ref target) {
+        // Rename already succeeded. Verify the cutoff without altering
+        // a running successor, which may have advanced since the rename.
+        if try exists(ref parent, ref pending) { fail LiveError.BadStore }
+        let published = try dir.open_dir(ref parent, ref target)
+        defer dir.discard(move published)
+        let expected = try reconcile(ref parent, ref published, ref original, ref changes, true)
+        if !try matches_stamp(ref root, ref retired, expected) { fail LiveError.BadStore }
+        try dir.sync(ref parent)
+        return
+    }
+    let staging = try dir.open_dir(ref parent, ref pending)
+    defer dir.discard(move staging)
+    let data = try reconcile(ref parent, ref staging, ref original, ref changes, false)
+    try dir.sync(ref parent)
+    if !try matches_stamp(ref root, ref retired, data) {
+        try dir.replace_file(ref root, ref retired, data)
+    }
+    try dir.sync(ref root)
+    try dir.rename(ref parent, ref pending, ref target)
+    try dir.sync(ref parent)
+}
+
+fn main(system: host.Host) -> i32 {
+    mut heap = system_allocator()
+    let name = path.parse(mut heap, "store") catch { return 1 }
+    let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }
+    defer dir.discard(move folder)
+    let lock = path.parse(mut heap, "LIVE.WRITER") catch { return 2 }
+    file_lock.acquire(ref folder, ref lock) catch { return 2 }
+    defer file_lock.discard(ref folder, ref lock)
+    finalize(ref system.files, ref folder) catch { return 3 }
+    return 0
+}
