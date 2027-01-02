@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module parallel_groups
+import pax.{PAGE_ROWS, ScanError}
+
+// Each page contains the predicate, group key and measure stripes in
+// that order. Segment boundaries may leave short pages anywhere.
+pub const CELLS: usize = 3 * PAGE_ROWS
+pub const MAX_PAGES: usize = 320
+pub const GROUPS: usize = 16
+pub type Groups { counts: [GROUPS]u64, sums: [GROUPS]u64 }
+
+fn blank() -> Groups {
+    return Groups { counts: [GROUPS]u64 { repeat 0 }, sums: [GROUPS]u64 { repeat 0 } }
+}
+
+fn partition(data: []u64, live: []usize, threshold: u64, first: usize, end: usize) -> ScanError!Groups {
+    mut result = blank()
+    for page in first..end {
+        let start = page * CELLS
+        for lane in 0..live[page] {
+            let at = start + lane
+            if data[at] >= threshold { continue }
+            let key = (data[at + PAGE_ROWS] % GROUPS as u64) as usize
+            // At most MAX_PAGES * PAGE_ROWS rows contribute to a group.
+            result.counts[key] += 1
+            let sum = int.checked_add(result.sums[key], data[at + 2 * PAGE_ROWS]) catch fail ScanError.Overflow
+            result.sums[key] = sum
+        }
+    }
+    return result
+}
+
+fn combine(left: Groups, right: Groups) -> ScanError!Groups {
+    mut result = left
+    for i in 0..GROUPS {
+        result.counts[i] += right.counts[i]
+        let sum = int.checked_add(left.sums[i], right.sums[i]) catch fail ScanError.Overflow
+        result.sums[i] = sum
+    }
+    return result
+}
+
+pub fn grouped(executor: task.Executor, data: []u64, live: []usize, threshold: u64) -> ScanError!Groups {
+    if live.len > MAX_PAGES or data.len != live.len * CELLS { fail ScanError.BadPage }
+    for count in live {
+        if count == 0 or count > PAGE_ROWS { fail ScanError.BadPage }
+    }
+    if live.len < 4 { return try partition(data, live, threshold, 0, live.len) }
+    let a = live.len / 4
+    let b = live.len / 2
+    let c = live.len * 3 / 4
+    mut result = blank()
+    try task_scope group = task.scope(executor, task.Policy.join_all) {
+        let first = try spawn group, partition(data, live, threshold, 0, a)
+        let second = try spawn group, partition(data, live, threshold, a, b)
+        let third = try spawn group, partition(data, live, threshold, b, c)
+        let fourth = try spawn group, partition(data, live, threshold, c, live.len)
+        let p = try task.join(move first)
+        let q = try task.join(move second)
+        let r = try task.join(move third)
+        let s = try task.join(move fourth)
+        result = try combine(try combine(p, q), try combine(r, s))
+    }
+    return result
+}
+
+fn rejects(data: []u64, live: []usize, expected: ScanError) -> bool {
+    let result = grouped(task.sequential(), data, live, 1) catch |why| { return why == expected }
+    return false
+}
+
+test "partial pages ignore dead lanes and check local and cross-partition sums" {
+    mut data = [3072]u64 { repeat 0 }
+    let live = [4]usize { 1, 2, 1, 1 }
+    data[2 * PAGE_ROWS] = int.max_value(u64)
+    data[2 * PAGE_ROWS + 1] = 1
+    data[CELLS + 2 * PAGE_ROWS] = 1
+    assert(rejects(data, live, ScanError.Overflow))
+    data[CELLS + PAGE_ROWS] = 17
+    let groups = try grouped(task.sequential(), data, live, 1)
+    assert_equal(groups.counts[0], 4)
+    assert_equal(groups.counts[1], 1)
+    assert_equal(groups.sums[0], int.max_value(u64))
+    assert_equal(groups.sums[1], 1)
+    assert(rejects(data[0..CELLS], [1]usize { 2 }, ScanError.Overflow))
+    assert(rejects(data[0..CELLS], [1]usize { 0 }, ScanError.BadPage))
+    assert(rejects(data[0..CELLS], [1]usize { 257 }, ScanError.BadPage))
+    assert(rejects(data[0..CELLS - 1], [1]usize { 1 }, ScanError.BadPage))
+}

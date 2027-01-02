@@ -257,3 +257,63 @@ For correctness alone, build `catalog_tool`, `typed_page` and
 `typed_predicates` under `$out/<name>/program` as in the tests workflow
 and run `python3 benchmarks/typed_predicates.py ../crank-lang "$out"`.
 The workflow adds a receipt path to enable timing.
+
+## Late materialization of UTF-8 and binary values
+
+The typed store accepts `sel` or `zsl`, a newline and four little-endian
+u64 words giving an unsigned predicate column, inclusive lower and upper
+bounds, and a UTF-8 or bytes output column. A NULL predicate never matches.
+`sel` reads every page. `zsl` uses the same optional zone pruning and trust
+assumptions as `agg`. Both column IDs and types must be valid even when
+every page can be skipped.
+
+The reader validates every column on each touched page and builds a
+256-bit selection mask. For selected rows it looks up the direct offsets
+or extracts a packed dictionary code and locates the corresponding entry.
+Only selected values are copied. This saves materialization work. Each
+touched page still incurs a full read and validation.
+
+The reply begins with five little-endian u64 words giving the number of
+matches, pages read, pages skipped, encoded bytes read and encoded bytes
+skipped. Each match carries two u64 words and the value bytes in physical
+row order. The first word is the zero-based row ordinal in the pinned
+snapshot, counting rows in skipped pages. The second is the byte length.
+A length of `2^64 - 1` denotes NULL, while zero denotes an empty value.
+Both cases consume zero value bytes.
+
+A single 1 MiB buffer holds the complete reply including headers. Invalid
+input, failed validation or exceeding the limit returns exit status 1
+with no output. The reader checks the final row count and recomputes
+touched zones before writing to stdout. The buffer is part of the existing
+16 MiB native heap limit. The [oracle tests](../benchmarks/test_typed_projection.py)
+exercise the exact cap and one byte over it, cross-page ordinals, nullable
+values and damaged sibling columns after earlier matches.
+
+## Hosted multi-page projection comparison
+
+[The paired scan](../benchmarks/typed_projection_scan.py) compares `sel`
+and `zsl` on one CBTS0002 snapshot of eight full pages and a 65-row tail.
+The native publisher writes the pages. A separate Python model checks the
+catalog, manifest, zone maps and every encoded page byte. Queries cover
+a label range crossing pages, binary values in the tail, a nullable score
+with an all-NULL page, all rows and no matching zones. The oracle walks
+every original tuple even when a page should be skipped. Both modes must
+return identical records in physical order, including NULL and empty values.
+
+The hosted test artifact contains `typed-projection.json`. Its four
+alternating pairs per query time fresh processes after untimed correctness
+checks. The clock includes the client harness, process startup, reopening
+the store, validation, projection and stdout. It excludes fixture publication
+and oracle checks. No cache eviction is attempted.
+
+Scan bytes count complete encoded page files opened by the reader. These
+exclude the manifest and catalog. Value bytes count only the selected
+non-null payload. Reply bytes also include the 40-byte header and 16 bytes
+per matched row. The timings cover four typed columns under a 16 MiB heap
+limit and a 1 MiB reply limit. They cannot establish cold disk throughput,
+wide-table SQL performance or a speedup over full value decoding. Both
+paths materialize selected values and differ only in page pruning.
+
+For untimed correctness run
+`python3 benchmarks/typed_projection_scan.py ../crank-lang "$out"` with
+the tests workflow's native `typed_store` build.
