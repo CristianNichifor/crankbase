@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+module run_overlay
+import "core:host"
+import layout.{SEED, hash_from}
+import winner.{Row, empty, validate}
+import winner_runs.{Snapshot, RunError, lookup, encode_row, update_live, WIDTH}
+
+// A reader pins the open file behind Snapshot and a value copy of Tail.
+// Publication replaces the directory entry atomically. The old inode remains
+// readable until its last descriptor closes, including on process exit.
+// Replay is private, bounded and volatile. Its caller owns durability.
+pub const BUDGET: usize = 256
+pub error OverlayError { include RunError, Diverged, TailFull }
+pub type Tail {
+    private base: u64
+    private digest: u64
+    private rows: [BUDGET]Row
+    private counts: [BUDGET]u64
+    high: u64
+    count: usize
+    live_keys: u64
+}
+
+pub fn initial() -> Tail {
+    let blank = empty(0)
+    return Tail { base: 0, digest: SEED, rows: [BUDGET]Row { repeat blank }, counts: [BUDGET]u64 { repeat 0 }, high: 0, count: 0, live_keys: 0 }
+}
+
+pub fn start(snapshot: ref Snapshot) -> Tail {
+    mut tail = initial()
+    tail.base = snapshot.lsn
+    tail.high = snapshot.lsn
+    tail.digest = snapshot.digest
+    tail.live_keys = snapshot.live
+    return tail
+}
+
+pub fn resolve(file: mut host.FileAccess, snapshot: ref Snapshot, tail: ref Tail, key: u64) -> OverlayError!Row {
+    if snapshot.lsn != tail.base or snapshot.digest != tail.digest { fail OverlayError.Diverged }
+    // A tombstone is a hit. Never fall through to an older live row.
+    mut i = tail.count
+    while i != 0 {
+        i -= 1
+        if tail.rows[i].key == key { return tail.rows[i] }
+    }
+    return try lookup(mut file, ref snapshot, key)
+}
+
+pub fn replay(file: mut host.FileAccess, snapshot: ref Snapshot, tail: mut Tail, row: Row) -> OverlayError!void {
+    if tail.count == BUDGET { fail OverlayError.TailFull }
+    try validate(row)
+    if tail.high == int.max_value(u64) or row.lsn != tail.high + 1 { fail OverlayError.Diverged }
+    let prior = try resolve(mut file, ref snapshot, ref tail, row.key)
+    if row.version != prior.version + 1 { fail OverlayError.Diverged }
+    tail.live_keys = update_live(tail.live_keys, prior, row)
+    tail.counts[tail.count] = tail.live_keys
+    tail.rows[tail.count] = row
+    tail.count += 1
+    tail.high = row.lsn
+}
+
+// Evict only the contiguous part actually covered by this publication.
+// A matching LSN or set of latest winners alone cannot prove ancestry.
+pub fn rebase(file: mut host.FileAccess, tail: mut Tail, next: ref Snapshot) -> OverlayError!void {
+    if next.lsn < tail.base or next.lsn > tail.high { fail OverlayError.Diverged }
+    let covered = (next.lsn - tail.base) as usize
+    mut digest = tail.digest
+    mut data = [WIDTH]u8 { repeat 0 }
+    for i in 0..covered {
+        try encode_row(tail.rows[i], mut data)
+        digest = hash_from(digest, data)
+    }
+    if next.digest != digest { fail OverlayError.Diverged }
+    if covered > 0 and next.live != tail.counts[covered - 1] { fail OverlayError.Diverged }
+    // A folded snapshot cannot recompute the raw history digest. Verify
+    // the actual published winner of each displaced key before dropping it.
+    for i in 0..covered {
+        let row = tail.rows[i]
+        mut latest = true
+        for j in i + 1..covered {
+            if row.key == tail.rows[j].key {
+                latest = false
+                break
+            }
+        }
+        if latest and try lookup(mut file, ref next, row.key) != row { fail OverlayError.Diverged }
+    }
+    let remaining = tail.count - covered
+    for i in 0..remaining {
+        tail.rows[i] = tail.rows[i + covered]
+        tail.counts[i] = tail.counts[i + covered]
+    }
+    tail.count = remaining
+    tail.base = next.lsn
+    tail.digest = digest
+}
