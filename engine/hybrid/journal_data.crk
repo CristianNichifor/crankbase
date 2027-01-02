@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Opt-in data barrier for appends to an established CBJ2 journal.
+import "core:host"
+import journal_server.{launch_with_sync}
+
+fn main(system: host.Host) -> i32 {
+    return launch_with_sync(move system, true)
+}

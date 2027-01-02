@@ -10,7 +10,7 @@ import "core:path"
 import generations.{GenError, Head, SPAN, active, origin, checkpoint, file_name, publish, replay_log, replay_one}
 import generation_pax.{build_generation, restore_generation}
 import journal.{FRAME}
-import journal_pax.{WritePolicy}
+import journal_pax.{WritePolicy, SYNC1}
 import pins.{PinError, held, read_pins}
 import versions.{KEYS}
 
@@ -111,7 +111,15 @@ fn run(folder: ref host.DirectoryAccess, policy: WritePolicy) -> ExportError!usi
 }
 
 pub fn launch(system: host.Host, limited: bool, sync_bytes: usize) -> i32 {
-    let policy = WritePolicy { limited, sync_bytes, clock: time.monotonic(system) }
+    return launch_policy(move system, limited, sync_bytes, false)
+}
+
+pub fn launch_writeback(system: host.Host) -> i32 {
+    return launch_policy(move system, true, SYNC1, true)
+}
+
+fn launch_policy(system: host.Host, limited: bool, interval_bytes: usize, writeback: bool) -> i32 {
+    let policy = WritePolicy { limited, interval_bytes, writeback, clock: time.monotonic(system) }
     mut heap = system_allocator()
     let name = path.parse(mut heap, "store") catch { return 1 }
     let folder = dir.open_dir(ref system.files, ref name) catch { return 1 }

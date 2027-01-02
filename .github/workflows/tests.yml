@@ -435,6 +435,12 @@ jobs:
           ../crank-lang/crank build engine/hybrid/updates.crk --target native --release --memory-limit 8MiB -o "$out/journal_server"
           clang -std=gnu11 -O1 "$out/journal_server/module.c" benchmarks/journal_gate.c -Wl,--wrap=write -Wl,--wrap=fsync -lm -o "$out/journal_server/gate"
           python3 benchmarks/test_journal_server.py ../crank-lang "$out/journal_server/program" "$out/journal_server/gate" "$out/updates/program"
+          ../crank-lang/crank build engine/hybrid/journal_data.crk --target native --release --memory-limit 8MiB -o "$out/journal_data"
+          for entry in journal_server journal_data; do
+            clang -std=gnu11 -O1 "$out/$entry/module.c" benchmarks/journal_data_gate.c \
+              -Wl,--wrap=write,--wrap=send,--wrap=fdatasync,--wrap=fsync -lm -o "$out/$entry/data_gate"
+          done
+          python3 benchmarks/test_journal_data.py ../crank-lang "$out"
       - name: Hybrid · verify CBJ2 rotation, archive and primary index recovery
         id: rotation
         run: |
@@ -505,6 +511,10 @@ jobs:
           out="$RUNNER_TEMP/hybrid"
           ../crank-lang/crank build engine/hybrid/tenants.crk --target native --release --memory-limit 8MiB -o "$out/tenants"
           python3 benchmarks/test_tenants.py ../crank-lang "$out/tenants/program"
+          ../crank-lang/crank build engine/hybrid/tenants_guarded.crk --target native --release --memory-limit 8MiB -o "$out/tenants_guarded"
+          clang -std=gnu11 -O1 "$out/tenants_guarded/module.c" benchmarks/tenant_gate.c \
+            -Wl,--wrap=openat -Wl,--wrap=send -lm -o "$out/tenants_guarded/gate"
+          python3 benchmarks/test_tenants_guarded.py ../crank-lang "$out/tenants_guarded/program"
       - name: Hybrid · verify concurrent SQL, grouped reads and pgwire history across cutovers
         id: mixed
         run: |

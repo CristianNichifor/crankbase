@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// CBT2 is a separate trusted loopback service with per-route quotas.
+import "core:host"
+import tenants.{launch}
+
+fn main(system: host.Host) -> i32 {
+    return launch(move system, true)
+}

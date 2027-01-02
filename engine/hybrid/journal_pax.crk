@@ -22,7 +22,7 @@ const KEYS: usize = 64
 
 // Only the opt-in online worker paces PAX payload admission. Ordinary
 // rotation and the unpaced worker take the original whole-page path.
-pub type WritePolicy { limited: bool, clock: time.Clock, sync_bytes: usize }
+pub type WritePolicy { limited: bool, clock: time.Clock, interval_bytes: usize, writeback: bool }
 const MIB: usize = 1048576
 pub const SYNC1: usize = MIB
 pub const SYNC2: usize = 2 * MIB
@@ -53,12 +53,12 @@ fn intermediate_sync(interval: usize, offset: usize, final_slice: bool) -> bool 
     return interval > 0 and !final_slice and offset % interval == 0
 }
 
-fn emit_payload(dest: mut host.FileAccess, page: []u64, seed: u64, table: []u32, checks: mut []u32, policy: WritePolicy, done: usize, rows: usize) -> PaxError!u64 {
+fn emit_payload(dest: mut host.FileAccess, page: []u64, seed: u64, table: []u32, checks: mut []u32, policy: WritePolicy, hints: mut bool, done: usize, rows: usize) -> PaxError!u64 {
     if !policy.limited { return try encode.emit_page(mut dest, page, false, seed, table, mut checks) }
     // A slice spans at most 64 contiguous stripes (128 KiB). Charge
     // padding too. Start a fresh interval after any slow write or read
     // so delays cannot accumulate credit for a later burst.
-    let interval = policy.sync_bytes / STRIPE_BYTES
+    let interval = policy.interval_bytes / STRIPE_BYTES
     let base = ((done - 1) / LANES) * WIDTH
     mut first: usize = 0
     mut hash = seed
@@ -69,7 +69,14 @@ fn emit_payload(dest: mut host.FileAccess, page: []u64, seed: u64, table: []u32,
         // The normal final file sync still protects the last interval.
         // Count blocking sync time against this slice's pacing budget.
         if intermediate_sync(interval, base + last, last == WIDTH and done == rows) {
-            try fs.sync(mut dest)
+            if !policy.writeback {
+                try fs.sync(mut dest)
+            } else if hints {
+                // Offsets are relative to the file, intervals to the payload.
+                // Unsupported hosts stop receiving hints for this segment.
+                let start = column_layout.HEADER_BYTES + (base + last - interval) * STRIPE_BYTES
+                hints = try fs.writeback(mut dest, start as u64, policy.interval_bytes as u64)
+            }
         }
         let now = time.now(policy.clock)
         if now < due { time.sleep(policy.clock, due - now) }
@@ -99,6 +106,7 @@ fn convert(source: mut host.FileAccess, dest: mut host.FileAccess, prefix: Prefi
     mut header = [column_layout.HEADER_BYTES]u8 { repeat 0 }
     mut hash = try encode.make_header(mut header, WIDTH, segment)
     try fs.write(mut dest, header)
+    mut hints = policy.writeback
     mut done: usize = 0
     while done < rows {
         try fs.read_exact(mut source, mut frame[0..HEADER])
@@ -122,7 +130,7 @@ fn convert(source: mut host.FileAccess, dest: mut host.FileAccess, prefix: Prefi
             done += 1
             if lane + 1 == LANES or done == rows {
                 encode.clear_tail(lane + 1, WIDTH, mut page)
-                hash = try emit_payload(mut dest, page, hash, table, mut checks, policy, done, rows)
+                hash = try emit_payload(mut dest, page, hash, table, mut checks, policy, mut hints, done, rows)
             }
         }
     }
@@ -136,13 +144,14 @@ fn convert(source: mut host.FileAccess, dest: mut host.FileAccess, prefix: Prefi
 // Any failed file is unpublished and must be handled under the same lock.
 pub fn build(folder: ref host.DirectoryAccess, prefix: Prefix) -> PaxError!u64 {
     mut versions = [KEYS]u64 { repeat 0 }
-    return try build_segment(ref folder, "JOURNAL", 1, 0, prefix, mut versions, WritePolicy { limited: false, clock: time.test_clock(), sync_bytes: 0 })
+    return try build_segment(ref folder, "JOURNAL", 1, 0, prefix, mut versions, WritePolicy { limited: false, clock: time.test_clock(), interval_bytes: 0, writeback: false })
 }
 
 // prefix.rows is the absolute high LSN. The caller supplies the version
 // counters immediately before this segment. On failure discard counters.
 pub fn build_segment(folder: ref host.DirectoryAccess, journal: []u8, id: usize, prior: usize, prefix: Prefix, versions: mut []u64, policy: WritePolicy) -> PaxError!u64 {
-    let bytes = policy.sync_bytes
+    let bytes = policy.interval_bytes
+    if policy.writeback and bytes != SYNC1 { fail PaxError.BadCheckpoint }
     if bytes != 0 {
         if !policy.limited { fail PaxError.BadCheckpoint }
         if bytes != SYNC1 and bytes != SYNC2 and bytes != SYNC4 and bytes != SYNC8 { fail PaxError.BadCheckpoint }

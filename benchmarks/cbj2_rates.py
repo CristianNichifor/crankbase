@@ -2,18 +2,26 @@
 """Open-loop CBJ2 rate sweep and paired arrival control for hosted Linux runs."""
 
 import argparse
+import hashlib
 from bisect import bisect_right
 from itertools import pairwise
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
+from time import perf_counter_ns
 
 import cadence
 from column import revision
 import journal_load as journal
 import latency
 from mvp import host
+from resident import serve
 import stalls
+from stress import REPLY
+import sustained
+from test_journal import reply
+from test_row_server import receive
 from summary import require
 
 PERIODS = (40_000_000, 20_000_000, 10_000_000, 5_000_000)
@@ -21,6 +29,8 @@ WAVES = 8
 PAIR_WAVES = 64
 PAIR_PERIOD = 10_000_000
 ARRIVALS = ("burst", "staggered", "staggered", "burst")
+SYNC_ORDER = ("full", "data", "data", "full")
+SYNC_WAVES = 8
 
 
 def schedule():
@@ -64,10 +74,82 @@ def placement(plan):
     return f"Server CPU {server}, driver CPU {client}, {topology}."
 
 
+def sync_trial(root, compiler, bins, mode):
+    # Exactly one request in flight makes LSN assignment and group
+    # boundaries deterministic, even if the barrier changes batch timing.
+    folder = root / "store"
+    folder.mkdir()
+    other = "data" if mode == "full" else "full"
+    peers = journal.PEERS
+    total = (SYNC_WAVES + 1) * peers
+    children = []
+    replies = bytearray()
+    samples = []
+    with serve(compiler, bins[mode], root, places=1, on_start=children.append) as (peer, _):
+        masks = latency.writer_masks(children[0].pid)
+        for i in range(total):
+            frame = sustained.packet(i % peers, 1 + i // peers)
+            start = perf_counter_ns()
+            peer.sendall(frame)
+            sequence, high = receive(peer)
+            elapsed = perf_counter_ns() - start
+            require(sequence == high == i + 1, "unexpected CBJ2 singleton acknowledgement")
+            replies.extend(REPLY.pack(sequence, high))
+            if i >= peers:
+                samples.append(elapsed)
+    before = journal.files(folder)
+    recovery = subprocess.check_output(latency.worker_command(bins["recover64"]), cwd=folder, timeout=60)
+    with serve(compiler, bins[other], root, places=1) as (peer, _):
+        for key in range(peers):
+            peer.sendall(sustained.packet(key, SYNC_WAVES + 1))
+            replies.extend(REPLY.pack(*receive(peer)))
+    return dict(mode=mode, restart=other, cpu_masks=masks, before=before, after=journal.files(folder),
+                recovery=recovery.decode("ascii"), replies_sha256=hashlib.sha256(replies).hexdigest(),
+                roundtrip_ns=samples, latency=latency.describe(samples))
+
+
+def sync_control(data):
+    peers = journal.PEERS
+    total = (SYNC_WAVES + 1) * peers
+    size = total * (sustained.FRAME_BYTES + 44)
+    expected, _ = journal.journal_hash(range(total), [1] * total)
+    replies = b"".join(REPLY.pack(i, i) for i in range(1, total + 1))
+    replies += b"".join(REPLY.pack(i, total) for i in range(total - peers + 1, total + 1))
+    binaries = data["writer_sha256"]
+    require(set(binaries) == {"full", "data"} and binaries["full"] != binaries["data"]
+            and all(len(digest) == 64 and bytes.fromhex(digest).hex() == digest for digest in binaries.values()),
+            "expected distinct full and data writer binaries")
+    lines = ["### CBJ2 append sync policies with identical journal bytes", "",
+             f"One loopback connection · {peers} setup inserts · {total - peers} measured updates per run · "
+             f"{size:,} bytes in each journal.", "",
+             "| Append policy | p50 ms | p95 ms | p99 ms | Max ms | Restart policy |",
+             "| --- | ---: | ---: | ---: | ---: | --- |"]
+    for run, mode in zip(data["sync_runs"], SYNC_ORDER, strict=True):
+        other = "data" if mode == "full" else "full"
+        require(run["mode"] == mode and run["restart"] == other, "unexpected CBJ2 sync policy order")
+        latency.check_masks(run["cpu_masks"], data["placement"])
+        require(run["before"] == {"JOURNAL": expected} == run["after"], "CBJ2 sync journal mismatch")
+        require(run["recovery"] == reply(total, total, size).decode()
+                and run["replies_sha256"] == hashlib.sha256(replies).hexdigest(), "CBJ2 recovery or retry mismatch")
+        samples = run["roundtrip_ns"]
+        require(len(samples) == total - peers and latency.describe(samples) == run["latency"],
+                "CBJ2 sync latency mismatch")
+        times = " | ".join(f"{run['latency'][k + '_ns']/1e6:.3f}" for k in ("p50", "p95", "p99", "max"))
+        lines.append(f"| {mode} | {times} | {other} |")
+    lines += ["", f"All four journals matched the reconstructed SHA-256 `{expected}` before and after "
+              "restart and latest-version retries. Each closed-loop sample spans send through ACK for "
+              "one commit, including TCP and scheduling. Data requests fdatasync with full sync fallback. "
+              "Release runs measure policy latency. Separate fault tests trace the calls."]
+    return "\n".join(lines)
+
+
 def collect(compiler, build):
     plan = latency.placement()
     placement(plan)
     bins = {name: build / name / "program" for name in ("journal_server", "recover64")}
+
+    writers = dict(full=bins["journal_server"], data=build / "journal_data/program")
+    hashes = {name: hashlib.sha256(binary.read_bytes()).hexdigest() for name, binary in writers.items()}
 
     def trial(period, waves, arrival):
         with TemporaryDirectory(dir=build) as work:
@@ -79,7 +161,12 @@ def collect(compiler, build):
     with latency.pinned(plan):
         runs = [trial(period, WAVES, "burst") for period in schedule()]
         pairs = [dict(trial(PAIR_PERIOD, PAIR_WAVES, arrival), arrival=arrival) for arrival in ARRIVALS]
-    return dict(schema=2, runs=runs, pairs=pairs, placement=plan, host=host(build), compiler=revision(compiler),
+        sync_runs = []
+        for mode in SYNC_ORDER:
+            with TemporaryDirectory(dir=build) as work:
+                sync_runs.append(sync_trial(Path(work), compiler, {**bins, **writers}, mode))
+    return dict(schema=3, runs=runs, pairs=pairs, sync_runs=sync_runs, writer_sha256=hashes,
+                placement=plan, host=host(build), compiler=revision(compiler),
                 engine=revision(Path(__file__).resolve().parents[1]))
 
 
@@ -122,7 +209,7 @@ def control(data):
 
 
 def render(data):
-    require(data["schema"] == 2 and len(data["runs"]) == len(schedule()), "incomplete CBJ2 rate sweep")
+    require(data["schema"] == 3 and len(data["runs"]) == len(schedule()), "incomplete CBJ2 rate sweep")
     location = placement(data["placement"])
     lines = ["### Durable CBJ2 writes across offered rates", "",
              f"{location} Each fresh store receives {WAVES} waves of {journal.PEERS} simultaneous "
@@ -147,7 +234,7 @@ def render(data):
               "includes any later drain.", "",
               "Each run verified every journal byte, recovered all writes and retried each key after "
               "restart. These short bursts test queueing and durability. Sustained capacity needs longer runs."]
-    return "\n".join(lines) + "\n\n" + control(data) + "\n"
+    return "\n".join(lines) + "\n\n" + control(data) + "\n\n" + sync_control(data) + "\n"
 
 
 if __name__ == "__main__":

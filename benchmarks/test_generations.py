@@ -54,7 +54,9 @@ def build(compiler, out):
                                 "-lm", "-o", target / "gate"],
                                timeout=120, check=True)
             elif entry not in ("paced_generation", "indexed_query_server", "init_anchored", "retained_online"):
-                subprocess.run(["clang", "-std=gnu11", "-O1", target / "module.c",
+                extra = ([Path(__file__).with_name("writeback_gate.c"), "-Wl,--wrap=sync_file_range"]
+                         if entry == "writeback_generation" else [])
+                subprocess.run(["clang", "-std=gnu11", "-O1", target / "module.c", *extra,
                                 Path(__file__).with_name("generation_gate.c"), "-Wl,--wrap=write",
                                 "-Wl,--wrap=renameat", "-Wl,--wrap=unlinkat", "-Wl,--wrap=fsync",
                                 "-Wl,--wrap=send",
@@ -63,7 +65,7 @@ def build(compiler, out):
 
         modes = [f"sync{n}_generation" for n in SYNC_MODES]
         for entry in ("online", "retained_online", "export_generation", "pinned_current", "paced_generation", "scoped_updates", "sql_history", "pg_current", "pg_indexed", "pg_wide",
-                      "init_anchored", "pg_anchored", "pg_grouped", "query_server", "indexed_current", "indexed_query_server", *modes):
+                      "init_anchored", "pg_anchored", "pg_grouped", "writeback_generation", "query_server", "indexed_current", "indexed_query_server", *modes):
             compile_entry(entry)
         # The 1 and 2 MiB modes already reach intermediate barriers on
         # one padded page. Scale only the two longer intervals for faults.
@@ -344,6 +346,52 @@ class Generations(unittest.TestCase):
                         shutil.copytree(seed, self.store)
                         self.sync_trace(mode, short=short)
                         self.assertEqual(fingerprints(self.store), reference)
+
+    def test_writeback_hints_keep_final_barrier_and_authoritative_journal(self):
+        with self.writer() as (peer, _):
+            self.append(peer, 1, SPAN + 1)
+        step = 1 << 20
+        first = struct.pack("=qq", 80, step)
+        second = struct.pack("=qq", 80 + step, step)
+        barrier = struct.pack("=q", 80 + 256 * WIDTH * 8)
+        # One eight-row generation still occupies a full 3,072,000-byte
+        # payload. The last partial interval only needs the final barrier.
+        tool = out / "writeback_generation"
+        with TemporaryDirectory() as directory:
+            seed = Path(directory) / "seed"
+            shutil.copytree(self.store, seed)
+            before = fingerprints(seed)
+            self.export(1, tool / "program")
+            self.validate_checkpoint(1)
+            reference = fingerprints(self.store)
+            for fault, expected in (
+                ("accepted", first + second + barrier),
+                ("unsupported", first + barrier),
+                ("interrupt", first + first + second + barrier),
+                ("error", first + second + struct.pack("=q", 80 + 2 * step)),
+                ("final", first + second + barrier + b"1E"),
+            ):
+                with self.subTest(fault=fault):
+                    shutil.rmtree(self.store)
+                    shutil.copytree(seed, self.store)
+                    env = dict(os.environ, CB_HINT_FAULT=fault, CB_SEGMENT_TRACE="1",
+                               CB_GENERATION_FAULT="1E" if fault == "final" else "")
+                    result = subprocess.run([tool / "gate"], cwd=self.root, timeout=30,
+                                            capture_output=True, env=env)
+                    self.assertEqual(result.stderr, expected)
+                    if fault in ("error", "final"):
+                        self.assertEqual((result.returncode, result.stdout), (3, b""))
+                        after = fingerprints(self.store)
+                        del after["s0000000000000001"]
+                        self.assertEqual(after, before)
+                        with self.writer() as (peer, _):
+                            self.retry(peer, SPAN + 1)
+                        self.export(1, tool / "program")
+                    else:
+                        self.assertEqual((result.returncode, result.stdout), (0, b"1\n"))
+                    self.assertEqual(fingerprints(self.store), reference)
+                    with self.writer() as (peer, _):
+                        self.retry(peer, SPAN + 1)
 
     def test_failed_or_interrupted_segment_sync_keeps_acknowledged_history(self):
         for mode in SYNC_MODES:

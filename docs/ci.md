@@ -357,6 +357,11 @@ archive with the same engine revision as the workflow.
   A short burst cannot establish steady-state capacity. This measure
   includes every scheduled write through drain and verifies restart
   and exact retries. CPU placement comes from the runner's topology.
+  The same schema 3 receipt includes a burst versus staggered control
+  and a [paired journal sync trial](service.md#persistent-cbj2-writer)
+  with one request in flight. Its raw timings cover 512 singleton
+  commits per run. Replay checks all four journals against one expected
+  digest and verifies retries through the opposite writer.
 - `typed-predicates.json` compares direct predicates and full unpack
   on the same persisted [typed page](catalog.md). Timing excludes
   opening the file. The result hashes cover every count and selection
