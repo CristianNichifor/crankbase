@@ -40,10 +40,13 @@ class PgGrouped(unittest.TestCase):
                 (store / filename).write_bytes(data)
         return root, identity
 
-    def files(self, root, identity, history, *, grouped=True):
+    def files(self, root, identity, history, *, grouped=True, ends=None):
         for name, data in image(identity, history).items():
             if grouped and name == HEAD:
-                data = sealed(b"CBIG0001" + data[8:48])
+                bitmap = bytearray((len(history) + 7) // 8)
+                for high in ([len(history)] if ends is None else ends):
+                    bitmap[(high - 1) // 8] |= 1 << ((high - 1) % 8)
+                data = sealed(b"CBIG0002" + data[8:48] + bitmap)
             self.assertTrue((root / "store" / name).read_bytes() == data, name)
 
     def high(self, peer, expected):
@@ -101,14 +104,14 @@ class PgGrouped(unittest.TestCase):
             self.error(peer, "BATCH (81,0,4),", "42601")
             self.commit(peer, mixed)
             self.high(peer, 4)
-            self.files(root, identity, first + mixed[1:])
+            self.files(root, identity, first + mixed[1:], ends=[2, 4])
         with serve(compiler, server, root) as (peer, _):
             startup(peer)
             self.commit(peer, mixed)
             self.error(peer, batch(first), "40001")
             self.error(peer, batch([mixed[0], (20, 2, 4), mixed[2]]), "40001")
             self.high(peer, 4)
-            self.files(root, identity, first + mixed[1:])
+            self.files(root, identity, first + mixed[1:], ends=[2, 4])
             for key, _, value in mixed:
                 one(peer, f"SELECT c2 FROM data WHERE c0={key} AT LEAST LSN 4", "c2", [str(value)], "SELECT 1")
 
@@ -118,13 +121,13 @@ class PgGrouped(unittest.TestCase):
         with serve(compiler, server, root) as (peer, _):
             startup(peer)
             self.error(peer, batch([(0, 2, 9), (4095, 1, 1), (4096, 1, 2)]), "53300")
-            self.files(root, identity, history)
+            self.files(root, identity, history, ends=range(1, 4096))
             accepted = [(0, 2, 9), (4095, 1, 1)]
             self.commit(peer, [history[1], *accepted])
             self.commit(peer, accepted)
             self.error(peer, batch([*accepted, (4096, 1, 2)]), "53300")
             self.high(peer, 4097)
-            self.files(root, identity, history + accepted)
+            self.files(root, identity, history + accepted, ends=[*range(1, 4096), 4097])
 
     def test_last_lsn_accepts_one_new_version_and_exact_retries(self):
         prior = [(17, version, 3) for version in range(1, 65536)]
@@ -141,7 +144,7 @@ class PgGrouped(unittest.TestCase):
             startup(peer)
             self.commit(peer, [prior[-1], pending[1]])
             self.high(peer, 65536)
-            self.files(root, identity, prior + pending[1:])
+            self.files(root, identity, prior + pending[1:], ends=range(1, 65537))
 
     def refuse(self, root, program):
         with self.assertRaisesRegex(RuntimeError, "^server exited with 3$"):
@@ -168,7 +171,21 @@ class PgGrouped(unittest.TestCase):
             self.commit(peer, changes)
             one(peer, insert(42, 9), "", None, "INSERT 0 1")
         self.refuse(root, ordinary)
-        self.files(root, identity, first + changes + [(42, 1, 9)])
+        self.files(root, identity, first + changes + [(42, 1, 9)], ends=[1, 3, 4])
+
+    def test_legacy_and_invalid_group_heads_fail_before_tail_repair(self):
+        for case, suffix in (("legacy", None), ("open", b"\x01"), ("padding", b"\x82")):
+            root, identity = self.seed(case, inserts(2))
+            head = root / "store" / HEAD
+            wal = root / "store" / WAL
+            body = head.read_bytes()[8:48]
+            malformed = sealed(b"CBIG0001" + body if suffix is None else b"CBIG0002" + body + suffix)
+            head.write_bytes(malformed)
+            pending = wal.read_bytes() + b"x"
+            wal.write_bytes(pending)
+            self.refuse(root, server)
+            self.assertEqual(wal.read_bytes(), pending)
+            self.assertEqual(head.read_bytes(), malformed)
 
     def test_uncommitted_suffix_limit_is_specific_to_grouped_recovery(self):
         first = [(17, 1, 7)]
@@ -249,10 +266,10 @@ class PgGrouped(unittest.TestCase):
                     with serve(compiler, server, root) as (peer, _):
                         startup(peer)
                         self.high(peer, len(expected))
-                        self.files(root, identity, expected)
+                        self.files(root, identity, expected, ends=[1, 33] if len(expected) == 33 else [1])
                         self.commit(peer, changes)
                         self.high(peer, 33)
-                        self.files(root, identity, committed)
+                        self.files(root, identity, committed, ends=[1, 33])
 
 
 if __name__ == "__main__":

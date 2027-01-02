@@ -35,6 +35,8 @@ static int finish(char fault, int result) {
 int __wrap_renameat(int from_dir, const char *from, int to_dir, const char *to) {
     static unsigned published;
     char fault = 0;
+    if (!strcmp(to, "LIVE.S0")) fault = gate('V');
+    if (!strcmp(to, "LIVE.WAL")) fault = gate('L');
     if (!strcmp(to, "ACTIVE")) {
         ++published;
         if (published == 2) fault = gate('C');

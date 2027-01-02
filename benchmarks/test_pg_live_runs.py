@@ -2,6 +2,9 @@
 """Verify live pgwire winner runs and the durable bounded delta tail."""
 
 import argparse
+import os
+import struct
+from unittest.mock import patch
 from copy import deepcopy
 from pathlib import Path
 import subprocess
@@ -9,11 +12,11 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from test_pg_current import (decode_error, one, query, rows, startup)
-from test_winner_runs import DELETED, NULL, Replay
+from test_winner_runs import DELETED, NULL, Replay, WORD, ROW, fnv64
 
 BIGINT_MAX = (1 << 63) - 1
 BASE_KEYS = 65537
-TAIL_LIMIT = 256
+WINDOW = 256
 
 
 @unittest.skipUnless(__name__ == "__main__", "needs native winner index, live initializer and pg_live_runs")
@@ -69,6 +72,61 @@ class PgLiveRuns(unittest.TestCase):
         messages = query(peer, statement)
         self.assertEqual(rows(messages), ([], [], [command]), statement)
 
+    def aggregates(self, peer, replay):
+        high = len(replay.events) // ROW.size
+        current = [row for key, row in replay.latest.items()
+                   if row[4] != DELETED and key <= BIGINT_MAX]
+        for where, filtered in (
+            ("", current),
+            (" WHERE c1>1", [row for row in current if row[2] > 1]),
+            (" WHERE c2=500", [row for row in current if row[4] != NULL and row[3] == 500]),
+            (" WHERE c0=5", [row for row in current if row[0] == 5]),
+            (" WHERE c2<>7", [row for row in current if row[4] != NULL and row[3] != 7]),
+        ):
+            values = [row[3] for row in filtered if row[4] != NULL]
+            suffix = f" FROM data{where} AT LEAST LSN {high}"
+            one(peer, "SELECT COUNT(*)" + suffix, "count", [str(len(filtered))], "SELECT 1")
+            one(peer, "SELECT SUM(c2)" + suffix, "sum", [str(sum(values)) if values else None], "SELECT 1")
+
+    def test_empty_aggregate_and_zero(self):
+        replay = Replay()
+        self.publish(replay)
+        self.initialize()
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            self.aggregates(peer, replay)
+            self.write(peer, "INSERT INTO data (c0,c1,c2) VALUES (0,1,0)", "INSERT 0 1")
+            replay.add(0, 0)
+            self.aggregates(peer, replay)
+
+    def test_aggregate_visibility_nulls_grants_ranges_and_checked_pages(self):
+        replay = Replay()
+        replay.add(1, state=NULL)
+        replay.add(5, state=DELETED)
+        replay.add(BIGINT_MAX + 1, BIGINT_MAX)
+        self.publish(replay)
+        self.initialize()
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            self.aggregates(peer, replay)
+            self.error(peer, "SELECT SUM(c3) FROM data AT LEAST LSN 99", "42501")
+            self.error(peer, "SELECT COUNT(*) FROM data WHERE c3=7", "42501")
+            self.error(peer, "SELECT SUM(c2) FROM data AT LEAST LSN 99", "40001")
+            self.error(peer, "SELECT SUM(c0) FROM data", "0A000")
+            self.error(peer, f"SELECT COUNT(*) FROM data WHERE c0={BIGINT_MAX + 1}", "22003")
+            one(peer, "SELECT COUNT(*) FROM data LIMIT 0", "count", [], "SELECT 0")
+            self.write(peer, f"INSERT INTO data (c0,c1,c2) VALUES (10,1,{BIGINT_MAX})", "INSERT 0 1")
+            one(peer, "SELECT SUM(c2) FROM data", "sum", [str(BIGINT_MAX)], "SELECT 1")
+            self.write(peer, "UPDATE data SET c2=1 WHERE c0=1 AND c1=1", "UPDATE 1")
+            self.error(peer, "SELECT SUM(c2) FROM data", "22003")
+            one(peer, "SELECT SUM(c2) FROM data WHERE c0=1", "sum", ["1"], "SELECT 1")
+            one(peer, "SELECT COUNT(*) FROM data", "count", ["2"], "SELECT 1")
+            with (self.store / "WINNERS").open("r+b") as f:
+                f.write(b"BAD")
+            self.error(peer, "SELECT COUNT(*) FROM data WHERE c3=1", "42501")
+            self.error(peer, "SELECT COUNT(*) FROM data AT LEAST LSN 99", "40001")
+            self.error(peer, "SELECT COUNT(*) FROM data", "58030")
+
     def test_large_persistent_runs_live_tail_retries_capacity_and_restart(self):
         replay = Replay()
         # A permutation spreads adjacent keys across sealed, sorted runs.
@@ -94,6 +152,7 @@ class PgLiveRuns(unittest.TestCase):
 
                 # Deletion and NULL states in the persistent runs remain distinct.
                 self.assertEqual(initial_live, BASE_KEYS - 1)
+                self.aggregates(reader, replay)
                 self.point(reader, replay, 0)
                 self.point(reader, replay, 1)
 
@@ -136,24 +195,127 @@ class PgLiveRuns(unittest.TestCase):
                 # Fill the remaining journal slots with distinct successful
                 # inserts. Exact retries above consumed no capacity.
                 successful = len(replay.events) // 40 - initial_high
-                for offset in range(TAIL_LIMIT - successful):
+                for offset in range(WINDOW - successful):
                     key = BASE_KEYS + 1 + offset
                     self.write(writer, f"INSERT INTO data (c0,c1,c2) VALUES ({key},1,{offset})", "INSERT 0 1")
                     replay.add(key, offset)
                 full_high = len(replay.events) // 40
                 one(reader, "SELECT crank_lsn()", "crank_lsn", [str(full_high)], "SELECT 1")
-                self.error(writer, f"INSERT INTO data (c0,c1,c2) VALUES ({BASE_KEYS + TAIL_LIMIT + 1},1,9)",
-                           "53300")
+                first_seal = (self.store / "LIVE.WAL").read_bytes()
+                with (self.store / "LIVE.WAL").open("rb") as pinned:
+                    self.write(writer, "UPDATE data SET c2=502 WHERE c0=5 AND c1=3", "UPDATE 1")
+                    self.assertEqual(pinned.read(), first_seal)
+                replay.add(5, 502)
+                self.assertEqual((self.store / "LIVE.S0").read_bytes(), first_seal)
+                self.point(reader, replay, 5)
+                for offset in range(1, WINDOW + 1):
+                    key = BASE_KEYS + WINDOW + offset
+                    self.write(writer, f"INSERT INTO data (c0,c1,c2) VALUES ({key},1,9)", "INSERT 0 1")
+                    replay.add(key, 9)
+                full_high = initial_high + WINDOW * 2 + 1
                 one(reader, "SELECT crank_lsn()", "crank_lsn", [str(full_high)], "SELECT 1")
+                self.assertTrue((self.store / "LIVE.S1").is_file())
+                self.aggregates(reader, replay)
+                self.assertEqual((self.store / "LIVE.S0").read_bytes(), first_seal)
 
-        # The complete bounded live tail survives process restart and still
-        # overlays the immutable winner-run prefix.
+        # Both sealed windows and the active window remain visible.
         with serve(compiler, service, self.root) as (peer, _):
             startup(peer)
             one(peer, "SELECT crank_lsn()", "crank_lsn", [str(full_high)], "SELECT 1")
-            for key in (1, 5, new_key, BASE_KEYS + TAIL_LIMIT - 1):
+            self.write(peer, "UPDATE data SET c2=500 WHERE c0=5 AND c1=1", "UPDATE 1")
+            self.error(peer, "UPDATE data SET c2=499 WHERE c0=5 AND c1=1", "40001")
+            one(peer, "SELECT crank_lsn()", "crank_lsn", [str(full_high)], "SELECT 1")
+            for key in (1, 5, new_key, BASE_KEYS + WINDOW + 1, BASE_KEYS + WINDOW * 2):
                 self.point(peer, replay, key)
+            self.aggregates(peer, replay)
             self.assertEqual((self.store / "WINNERS").read_bytes(), winners)
+
+    def image(self, windows):
+        # Independent old-format and chained tail images over an empty CBW1.
+        self.publish(Replay())
+        self.initialize()
+        base = WORD.unpack((self.store / "LIVE.BASE").read_bytes()[-8:])[0]
+        prior = b""
+        for slot in range(windows):
+            high = (slot + 1) * WINDOW
+            data = struct.pack("<5Q", 0x32574c43 if slot else 0x31574c43, base, high, high, WINDOW)
+            data += prior + b"".join(ROW.pack(i, i, 1, 7, 1) for i in range(high - WINDOW + 1, high + 1))
+            prior = WORD.pack(fnv64(data))
+            name = "LIVE.WAL" if slot + 1 == windows else f"LIVE.S{slot:x}"
+            (self.store / name).write_bytes(data + prior)
+        return data + prior
+
+    def test_full_chain_capacity_and_sealed_corruption(self):
+        self.image(16)
+        with serve(compiler, service, self.root) as (peer, _):
+            startup(peer)
+            self.error(peer, "UPDATE data SET c2=8 WHERE c0=1 AND c1=1", "53300")
+            self.write(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,7)", "INSERT 0 1")
+            one(peer, "SELECT crank_lsn()", "crank_lsn", ["4096"], "SELECT 1")
+            one(peer, "SELECT COUNT(*) FROM data", "count", ["4096"], "SELECT 1")
+            one(peer, "SELECT SUM(c2) FROM data", "sum", ["28672"], "SELECT 1")
+            one(peer, "SELECT c2 FROM data WHERE c0=4096", "c2", ["7"], "SELECT 1")
+
+        seal = self.store / "LIVE.S5"
+        original = seal.read_bytes()
+        seal.unlink()
+        self.fail_service()
+        # A self-consistent substitution must fail the next link check.
+        altered = bytearray(original[:-8])
+        altered[48 + 24] ^= 1
+        for bad in (b"", original[:-1], altered + original[-8:], altered + WORD.pack(fnv64(altered))):
+            seal.write_bytes(bad)
+            self.fail_service()
+        seal.write_bytes(original)
+
+        # A retry cannot use its cached ACK after losing a predecessor.
+        with self.assertRaisesRegex(RuntimeError, "^server exited with 3$"):
+            with serve(compiler, service, self.root) as (peer, _):
+                startup(peer)
+                seal.unlink()
+                with self.assertRaises(EOFError):
+                    query(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,7)")
+        (self.store / "LIVE.BASE").unlink()
+        (self.store / "LIVE.WAL").unlink()
+        result = subprocess.run([initializer], cwd=self.root, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 3)
+
+    def test_cutover_crashes_and_rename_failures(self):
+        head = self.image(1)
+        active = self.store / "LIVE.WAL"
+        sealed = self.store / "LIVE.S0"
+        update = "UPDATE data SET c2=8 WHERE c0=1 AND c1=1"
+        for fault in ("VB", "VE", "VA", "LB", "LE", "LA"):
+            with self.subTest(fault=fault):
+                active.write_bytes(head)
+                sealed.unlink(missing_ok=True)
+                status = 3 if fault.endswith("E") else -9
+                children = []
+                with patch.dict(os.environ, CB_GENERATION_FAULT=fault):
+                    with self.assertRaisesRegex(RuntimeError, f"^server exited with {status}$"):
+                        with serve(compiler, gate, self.root, on_start=children.append,
+                                   stderr=subprocess.PIPE) as (peer, _):
+                            startup(peer)
+                            with self.assertRaises(EOFError):
+                                query(peer, update)
+                            self.assertEqual(children[0].wait(timeout=10), status)
+                with children[0].stderr as stream:
+                    self.assertEqual(stream.read(), fault.encode())
+                # Only the operator can clear a dead writer's marker.
+                if status == -9:
+                    (self.store / "LIVE.WRITER").unlink()
+                self.assertEqual(sealed.exists(), fault not in ("VB", "VE"))
+                published = fault == "LA"
+                self.assertEqual(active.read_bytes() != head, published)
+                with serve(compiler, service, self.root) as (peer, _):
+                    startup(peer)
+                    one(peer, "SELECT crank_lsn()", "crank_lsn", [str(256 + published)], "SELECT 1")
+                    one(peer, "SELECT c2 FROM data WHERE c0=1", "c2", ["8" if published else "7"], "SELECT 1")
+                    self.write(peer, update, "UPDATE 1")
+                    self.write(peer, "INSERT INTO data (c0,c1,c2) VALUES (1,1,7)", "INSERT 0 1")
+                    one(peer, "SELECT crank_lsn()", "crank_lsn", ["257"], "SELECT 1")
+                    one(peer, "SELECT c2 FROM data WHERE c0=1", "c2", ["8"], "SELECT 1")
+                self.assertEqual(sealed.read_bytes(), head)
 
     def test_binding_and_corrupt_state_fail_closed(self):
         replay = Replay()
@@ -202,4 +364,5 @@ if __name__ == "__main__":
     builder = out / "winner_index" / "program"
     initializer = out / "live_runs_init" / "program"
     service = out / "pg_live_runs" / "program"
+    gate = service.with_name("gate")
     native_main(argv=[__file__])

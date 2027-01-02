@@ -88,13 +88,56 @@ for the 65,539-key case and failures on damaged files.
 
 Run live_runs_init once beside the dedicated store containing WINNERS,
 then open pg_live_runs on the same trusted host. LIVE.BASE binds the
-store to that snapshot. LIVE.WAL holds up to 256 sparse, conditional
-changes. Each commit replaces the entire tail and syncs the directory.
-The [SQL tests](../benchmarks/test_pg_live_runs.py) check separate peers
-and restart, including retries, NULLs, deleted winners and mismatched
-snapshot metadata. Once the tail fills, new changes receive 53300.
+store to that snapshot. LIVE.WAL names the current committed prefix.
+Each file holds up to 256 conditional changes. A full file remains
+active until the next successful mutation. On that mutation, the writer
+copies the full file to a sealed slot, syncs its name, then replaces
+LIVE.WAL with the next window and syncs the directory before replying.
+The old inode remains valid for readers holding its descriptor.
 
-The file set needs exclusive ownership. A complete rollback to an older
-valid tail for the same store is undetectable without an outside anchor.
-This experiment does not roll its tail into new runs or PAX segments.
-The 65,537-key test exercises point queries on a sparse index.
+The first window retains the original CLW1 layout. Five little-endian
+u64 fields give the magic, base checksum, highest LSN, live count and
+window row count. Later CLW2 windows add the preceding file's checksum.
+Each window then contains 40-byte winner records in commit order and an
+FNV-1a 64 checksum of all preceding bytes in that file. The distance
+between the active and base LSNs determines which of LIVE.S0 through
+LIVE.Se must exist. Recovery verifies the links and replays all changes
+in order. A crash before head publication may leave one unreferenced
+copy. The next cutover can replace that copy. Clear LIVE.WRITER only
+after confirming the old process has stopped.
+
+The [SQL tests](../benchmarks/test_pg_live_runs.py) check two cutovers
+over 65,537 base keys, descriptor lifetime, reopen and exact retries
+after supersession. The test gate kills the process before and after
+both renames and injects rename errors. These checks cover process
+failure. Power loss requires separate storage qualification.
+
+This experiment keeps all 4,096 changes in memory across 16 windows.
+New changes at capacity receive 53300. Exact retries remain valid.
+Lookups search recent changes linearly and each write or retry
+rechecks every sealed file. WINNERS stays immutable. Compaction into
+new runs or PAX segments remains open. The file set requires exclusive
+ownership. A complete rollback to an older valid tail for the same
+store is undetectable without an outside anchor.
+
+## Current aggregates
+
+Both pg_runs and pg_live_runs support COUNT(*) and SUM(c2) with one
+optional comparison on c0, c1 or c2, LIMIT and a minimum LSN. For
+example, after setting c2 to 502 at LSN 65,797, a reader can issue
+`SELECT SUM(c2) FROM data WHERE c0=5 AT LEAST LSN 65797`. The LSN
+is a lower bound. Later commits may already be visible.
+
+[The scanner](../engine/hybrid/run_aggregate.crk) merges the sorted
+runs with every later change using a priority queue ordered by key and
+descending LSN. It checks column grants and the LSN before reading
+pages. Only the newest version of each key reaches the row policy and
+predicate. Deletes mask older rows. COUNT includes qualifying NULL
+rows. SUM ignores NULLs and returns NULL when no numeric values qualify.
+Results use signed BIGINT and overflow returns SQLSTATE 22003.
+
+The scan retains one 5,120-byte verified page per open run, capped at
+256 pages. The queue holds one entry per run and one per change, at
+most 4,352 entries. This scan runs on the listener thread. A long scan
+can delay other requests. The live SQL oracle checks sums and counts
+before writes, after two cutovers and again after restart.

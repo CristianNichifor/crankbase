@@ -7,7 +7,7 @@ import random
 from tempfile import TemporaryDirectory
 import unittest
 
-from test_catalog import evolved
+from test_catalog import evolved, fnv64
 from test_typed_delta import numeric_payloads, packed_page, page_blocks, reseal
 from test_typed_page import framed
 from test_typed_publication import invoke
@@ -33,10 +33,10 @@ class TypedAggregate(unittest.TestCase):
         self.rows = []
         self.pages = []
 
-    def append(self, keys, values):
+    def append(self, keys, values, command=b"append"):
         raw = payloads(keys, values)
         i = len(self.pages)
-        result = invoke(program, self.root, b"append", words(i) + framed(raw))
+        result = invoke(program, self.root, command, words(i) + framed(raw))
         self.assertEqual((result.returncode, result.stdout), (0, b""), result.stderr[:240])
         self.rows.extend({1: k, 4: v} for k, v in zip(keys, values, strict=True))
         page = (self.root / f"PAGE.{i}").read_bytes()
@@ -44,18 +44,104 @@ class TypedAggregate(unittest.TestCase):
         self.pages.append(page)
         return page_blocks(page, 4)[3][32 + (len(keys) + 7) // 8:]
 
-    def check_sum(self, key, low, high, measure):
+    def check_sum(self, key, low, high, measure, read=None):
         hits = [row[measure] for row in self.rows
                 if row[key] is not None and low <= row[key] <= high]
         present = [v for v in hits if v is not None]
         total = sum(present)
         expected = words(len(hits), len(present), total & MAX, total >> 64)
-        result = invoke(program, self.root, b"sum", words(key, low, high, measure))
+        command = b"sum"
+        if read is not None:
+            command = b"agg"
+            size = sum(len(self.pages[i]) for i in read)
+            expected += words(len(read), len(self.pages) - len(read), size,
+                              sum(map(len, self.pages)) - size)
+        result = invoke(program, self.root, command, words(key, low, high, measure))
         self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr[:240])
 
-    def reject(self, payload):
-        result = invoke(program, self.root, b"sum", payload)
+    def reject(self, payload, command=b"sum"):
+        result = invoke(program, self.root, command, payload)
         self.assertEqual((result.returncode, result.stdout), (1, b""), result.stderr[:240])
+
+    def test_numeric_zone_manifest_and_inclusive_filters(self):
+        groups = [(range(256), [None, 42] * 128),
+                  ([300, 301, 302], [None, None, None]),
+                  ([MAX, 399], [MAX, 0])]
+        for i, (keys, values) in enumerate(groups):
+            self.append(keys, values, b"zwrite" if i != 1 else b"append")
+
+        # Reconstruct the entire manifest without using the database decoder.
+        body = b"CBTS0002" + manifest(self.pages)[8:48]
+        for i, (page, (keys, values)) in enumerate(zip(self.pages, groups, strict=True)):
+            present = [v for v in values if v is not None]
+            entry = words(len(page), len(keys)) + page[-8:]
+            entry += words(min(keys), max(keys), 0, min(present, default=0),
+                           max(present, default=0), len(keys) - len(present))
+            digest = 0xCBF29CE484222325 ^ i
+            for byte in entry:
+                digest = ((digest ^ byte) * 0x100000001B3) & MAX
+            body += entry + words(digest)
+        self.assertEqual((self.root / "PAGES").read_bytes(), body + words(fnv64(body)))
+        for key, low, high, measure, read in [
+            (1, 0, MAX, 4, [0, 1, 2]), (1, 255, 300, 4, [0, 1]),
+            (1, 299, 256, 4, []), (1, 256, 299, 4, []),
+            (1, MAX, MAX, 1, [2]), (4, 0, 0, 1, [2]),
+            (4, 42, 42, 1, [0, 2]), (4, 0, MAX, 4, [0, 2]),
+        ]:
+            with self.subTest(key=key, low=low, high=high):
+                self.check_sum(key, low, high, measure, read)
+                self.check_sum(key, low, high, measure)
+
+        # Retry an existing zoned append. An exact payload has no effect.
+        raw = framed(payloads(*groups[1]))
+        result = invoke(program, self.root, b"zwrite", words(1) + raw)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual((self.root / "PAGES").read_bytes(), body + words(fnv64(body)))
+        self.assertEqual(invoke(program, self.root, b"get", words(1)).stdout, raw)
+
+    def test_zone_skips_file_but_full_validation_still_checks_it(self):
+        self.append([7], [5], b"zwrite")
+        self.append([30, 31], [None, None])
+        (self.root / "PAGE.1").unlink()
+        self.check_sum(1, 7, 7, 4, [0])
+        self.check_sum(4, 0, MAX, 1, [0])
+        self.reject(words(1, 7, 7, 4))
+        self.reject(words(1, 7, 30, 4), b"agg")
+        for column in (0, 2, 3, MAX):
+            self.reject(words(1, 8, 8, column), b"agg")
+            self.reject(words(column, 8, 8, 4), b"agg")
+        valid = words(1, 8, 8, 4)
+        for payload in [valid[:-1], valid + b"x", b""]:
+            self.reject(payload, b"agg")
+
+    def test_zone_checksums_shapes_and_recomputed_stats(self):
+        self.append([10, 11], [None, None], b"zwrite")
+        index = self.root / "PAGES"
+        original = index.read_bytes()
+        outside = words(1, 20, 20, 4)
+        for at, wrong in [(48, 0), (56, 257), (72, 12), (88, 1), (104, 7), (112, 3)]:
+            # Even valid inner and outer seals cannot hide impossible statistics.
+            body = original[:at] + words(wrong) + original[at + 8:-16]
+            index.write_bytes(reseal(body + words(fnv64(body[48:]), 0)))
+            self.reject(outside, b"agg")
+
+        # A stale but plausible minimum fails the entry seal, then the
+        # independent scan of a candidate page if both seals are rewritten.
+        body = original[:72] + words(9) + original[80:-16]
+        index.write_bytes(reseal(body + original[-16:]))
+        self.reject(outside, b"agg")
+        index.write_bytes(reseal(body + words(fnv64(body[48:]), 0)))
+        self.reject(words(1, 10, 10, 4), b"agg")
+        self.reject(outside)
+        index.write_bytes(original)
+        (self.root / "PAGE.0").write_bytes(self.pages[0][:-1] + bytes([self.pages[0][-1] ^ 1]))
+        self.reject(words(1, 10, 10, 4), b"agg")
+
+    def test_legacy_manifest_reads_every_page_without_fabricated_zones(self):
+        self.append([1], [2])
+        self.check_sum(1, 9, 10, 4, [0])
+        self.reject(words(1) + framed(payloads([2], [3])), b"zwrite")
+        self.assertEqual((self.root / "PAGES").read_bytes(), manifest(self.pages))
 
     def test_density_modes_delta_and_cross_page_carries(self):
         rng = random.Random(423)

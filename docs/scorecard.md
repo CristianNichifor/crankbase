@@ -182,8 +182,9 @@ identical validation and result checks before claiming speed parity.
 The next correctness gate is a single SQL endpoint that can update
 65,537 live keys, checkpoint, reopen and reproduce point and aggregate
 results at the acknowledged LSN. The [winner runs](winner-runs.md)
-currently handle point reads with a bounded 256-change durable tail.
-Exercise the next change at capacity, pin an older reader, force
-cutover and retry across restart. Keep [restore](anchored-restore.md)
-restricted to single-record histories until batch boundaries survive
-replay. A 100-million-row concurrent SQL trial is still outstanding.
+now support a 4,096-change durable tail across 16 windows. The live SQL
+fixture checks point reads, COUNT and SUM against replay after two
+cutovers and a restart. Rebuilding the immutable base online and
+reclaiming the old windows remain open. The separate [anchored restore](anchored-restore.md)
+fixture supports marked batch ends in CBIG0002. It rejects ambiguous
+CBIG0001 histories. A 100-million-row concurrent SQL trial is still outstanding.

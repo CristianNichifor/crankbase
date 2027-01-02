@@ -10,11 +10,11 @@ results from separate listeners would conceal their different limits.
    Check the version, identity, extent, padding and CRCs before decoding.
    Require retained fixtures, migration and rollback drills, catalog mapping
    and an independent reader before freezing any public format.
-2. Persist numeric zone maps on typed pages. Check NULL counts and inclusive
+2. Exercise [numeric zone maps](catalog.md#optional-numeric-zone-maps) on typed stores. Check NULL counts and inclusive
    boundaries against full scans. Report pages actually opened and retain a
    full scrub path. Extend projection after filtering to variable columns.
    Measure encoded and plain reads with the same validation and predicates.
-3. Continue the large WINNERS index past the first 256 durable updates.
+3. Exercise [WINNERS](winner-runs.md) through all 16 durable windows.
    Crash before and after each publication, reopen, retry and compare with
    a row model. Next merge immutable runs while a reader holds its snapshot.
    Include deletes, NULLs and predicates that match only stale versions.
@@ -47,7 +47,7 @@ are independent building blocks. The next gates cover their integration.
 
 ## Hosted deployment
 
-- Restore grouped commits only at recorded ends. Exercise backup on a
+- [Restore grouped commits](anchored-restore.md) only at recorded ends. Exercise backup on a
   separate store and compare every restored key. Publish immutable objects
   before a conditional manifest update, verify every range on read and
   delay reclamation until all pinned readers and backups release it.

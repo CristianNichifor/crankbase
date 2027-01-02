@@ -13,7 +13,7 @@ import "core:path"
 import "col:query_context"
 import "col:sql"
 import hot_index.{Index, IndexError, create, size, lookup, publish}
-import indexed_anchor.{Prefix, Boundary, AnchorError, RECORD, LIMIT, HEADER, BATCH_LIMIT, commit, commit_group, load_prefix, load_grouped, mark_grouped, stabilize}
+import indexed_anchor.{Prefix, Boundary, initial_boundary, AnchorError, RECORD, LIMIT, HEADER, BATCH_LIMIT, commit, commit_group, load_prefix, load_grouped, mark_grouped, stabilize}
 import transport.{WIDTH}
 import xxh64.{digest64}
 
@@ -172,7 +172,7 @@ pub fn open_store(folder: ref host.DirectoryAccess, anchored: bool) -> StoreErro
     defer fs.discard(move file)
     let length = try fs.size(ref file)
     if length % RECORD as u64 != 0 or length > LIMIT * RECORD as u64 { fail StoreError.Invalid }
-    mut store = try empty_store(Boundary { id: 0, high: 0, digest: 0, grouped: false })
+    mut store = try empty_store(initial_boundary(0, 0))
     mut record = [RECORD]u8 { repeat 0 }
     while store.high < length / RECORD as u64 {
         try fs.read_exact(mut file, mut record)

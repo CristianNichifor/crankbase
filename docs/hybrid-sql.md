@@ -272,13 +272,24 @@ store with `pg_grouped` **permanently upgrades it**, even before the
 first write. Stop the ordinary writer first. The grouped service checks
 the existing history and repairs at most one outstanding record before
 atomically changing the checksummed ANCHORED.HEAD magic from CBIH0001
-to CBIG0001. It syncs the directory before serving clients.
+to CBIG0002. It syncs the directory before serving clients. Every
+existing single-record commit receives its own boundary.
 
-Only grouped recovery accepts CBIG0001. It can discard up to 32
-unpublished records (1,280 bytes) beyond the committed prefix. Ordinary
-anchored recovery and backup using the ordinary prefix reader refuse
-the grouped format. The WAL holds individual rows without historical
-batch boundaries, so restoring at an arbitrary LSN could split a batch.
+The first 48 bytes retain the ordinary header fields. A bitmap follows
+with one bit per committed record and zero padding in the final byte.
+Bit `(LSN - 1) % 8`, starting at the least significant bit of byte
+`(LSN - 1) / 8`, marks the final record of a committed statement.
+The final eight bytes contain XXH64 over the preceding header and
+bitmap. Each publication rewrites the whole HEAD, from 56 bytes when
+empty to 8,248 bytes at 65,536 records. The WAL layout stays unchanged.
+
+Grouped recovery can discard up to 32 unpublished records (1,280 bytes)
+beyond the committed prefix. It verifies the final commit bit, bitmap
+length and padding, batch sizes and distinct keys in every batch.
+[Offline restore](anchored-restore.md) preserves grouped mode and rejects
+targets inside batches. The ordinary service refuses grouped stores.
+The historical CBIG0001 format has no commit bitmap. The current grouped
+service and both backup tools reject that format.
 
 Send one statement per simple query. Each tuple supplies the key,
 expected version and new c2 value. On an empty store these statements

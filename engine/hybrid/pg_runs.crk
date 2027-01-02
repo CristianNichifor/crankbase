@@ -9,15 +9,14 @@ import "core:server"
 import "col:pgwire"
 import "col:query_context"
 import pg_current.{Session, pg_error, pg_serve}
-import pg_runs_sql.{MAX_BIGINT, read_point}
-import run_overlay.{Tail, start}
+import pg_runs_sql.{MAX_BIGINT, read_runs}
+import winner.{Row}
 import transport.{WIDTH}
 import winner_runs.{Snapshot, open_file, open_snapshot}
 
 type Reader {
     file: host.FileAccess
     snapshot: Snapshot
-    tail: Tail
     binding: query_context.Binding
     grant: query_context.QueryContext
 }
@@ -30,10 +29,10 @@ impl Session for Reader {
         let text = input[0..input.len - 1]
         for byte in text { if byte == 0 { return try pg_error(mut out, "08P01", "invalid query frame") } }
         let snapshot = self.snapshot
-        let tail = self.tail
+        let changes = [0]Row { }
         let grant = self.grant
         let binding = self.binding
-        return try read_point(mut self.file, ref snapshot, ref tail, ref grant, binding, text, mut out)
+        return try read_runs(mut self.file, ref snapshot, snapshot.lsn, changes, ref grant, binding, text, mut out)
     }
 }
 
@@ -56,8 +55,7 @@ fn main(system: host.Host) -> i32 {
         fs.discard(move file)
         return 3
     }
-    let tail = start(ref snapshot)
-    mut reader = Reader { file: move file, snapshot, tail, binding, grant }
+    mut reader = Reader { file: move file, snapshot, binding, grant }
     defer release(move reader)
     mut door = server.open(move system, mut heap) catch { return 2 }
     defer server.close(move door)

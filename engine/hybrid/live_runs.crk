@@ -2,8 +2,8 @@
 module live_runs
 // Dedicated single-writer fixture. An immutable LIVE.BASE pairs a new
 // store ID with a validated CBW1 directory (including all run checksums).
-// LIVE.WAL is small enough to publish its entire committed prefix by one
-// atomic replacement. There is no independently appended, uncertain suffix.
+// Each full LIVE.WAL becomes an immutable predecessor before the next
+// atomic head replacement. No scan of the folder determines visibility.
 import "core:bytes"
 import "core:dir"
 import "core:fs"
@@ -11,15 +11,18 @@ import "core:host"
 import "core:path"
 import "col:sql"
 import layout.{SEED, hash_from}
-import run_overlay.{BUDGET, OverlayError, Tail, start, replay, resolve}
-import winner.{Row, VALUE, live, empty}
+import run_overlay.{BUDGET, OverlayError, resolve_rows}
+import winner.{Row, VALUE, live, empty, validate}
 import winner_runs.{Snapshot, WIDTH, words, encode_row, decode_row, open_file, open_snapshot}
 
 pub const MAX_BIGINT: u64 = 9223372036854775807
 const BASE: u64 = 0x31424c43
 const WAL: u64 = 0x31574c43
 const HEADER: usize = 40
-const LIMIT: usize = HEADER + BUDGET * WIDTH + 8
+const CHAIN: u64 = 0x32574c43
+const WINDOWS: usize = 16
+const CAPACITY: usize = BUDGET * WINDOWS
+const LIMIT: usize = HEADER + 8 + BUDGET * WIDTH + 8
 
 pub error LiveError { include OverlayError, BadStore }
 pub enum Outcome { Written, Conflict, Full }
@@ -30,13 +33,19 @@ impl Equal for Outcome from fields
 // version (stored version minus one), and requested c2 value.
 pub type Delta {
     base: u64
-    tail: Tail
-    private rows: [BUDGET]Row
+    high: u64
+    live_keys: u64
+    count: usize
+    rows: [CAPACITY]Row
+    private seals: [WINDOWS - 1]u64
 }
 
 fn fresh(snapshot: ref Snapshot, base: u64) -> Delta {
     let blank = empty(0)
-    return Delta { base, tail: start(ref snapshot), rows: [BUDGET]Row { repeat blank } }
+    return Delta {
+        base, high: snapshot.lsn, live_keys: snapshot.live, count: 0,
+        rows: [CAPACITY]Row { repeat blank }, seals: [WINDOWS - 1]u64 { repeat 0 },
+    }
 }
 
 fn identity(file: mut host.FileAccess, snapshot: ref Snapshot, id0: u64, id1: u64) -> LiveError![64]u8 {
@@ -53,14 +62,31 @@ fn identity(file: mut host.FileAccess, snapshot: ref Snapshot, id0: u64, id1: u6
     return data
 }
 
+fn window(count: usize) -> usize {
+    if count == 0 { return 0 }
+    return (count - 1) / BUDGET
+}
+
+fn sealed_name(slot: usize) -> [7]u8 {
+    let symbols: []u8 = "0123456789abcdef"
+    return [7]u8 { 'L', 'I', 'V', 'E', '.', 'S', symbols[slot] }
+}
+
 fn encode(delta: ref Delta, data: mut []u8) -> LiveError!usize {
-    let count = delta.tail.count
-    let fields = [5]u64 { WAL, delta.base, delta.tail.high, delta.tail.live_keys, count as u64 }
+    let slot = window(delta.count)
+    let count = delta.count - slot * BUDGET
+    let fields = [5]u64 { WAL, delta.base, delta.high, delta.live_keys, count as u64 }
     try words(fields, mut data)
-    for i in 0..count {
-        try encode_row(delta.rows[i], mut data[HEADER + i * WIDTH..])
+    mut start = HEADER
+    if slot > 0 {
+        bytes.write_le(u64, mut data, 0, CHAIN)
+        bytes.write_le(u64, mut data, HEADER, delta.seals[slot - 1])
+        start += 8
     }
-    let end = HEADER + count * WIDTH
+    for i in 0..count {
+        try encode_row(delta.rows[slot * BUDGET + i], mut data[start + i * WIDTH..])
+    }
+    let end = start + count * WIDTH
     let digest = hash_from(SEED, data[0..end])
     bytes.write_le(u64, mut data, end, digest)
     return end + 8
@@ -83,6 +109,10 @@ pub fn initialize(folder: ref host.DirectoryAccess, id0: u64, id1: u64) -> LiveE
     let wal = try path.parse(mut heap, "LIVE.WAL")
     try require_absent(ref folder, ref base)
     try require_absent(ref folder, ref wal)
+    for slot in 0..WINDOWS - 1 {
+        let target = try path.parse(mut heap, sealed_name(slot))
+        try require_absent(ref folder, ref target)
+    }
     mut file = try open_file(ref folder)
     defer fs.discard(move file)
     let snapshot = try open_snapshot(mut file)
@@ -116,31 +146,66 @@ fn check_base(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snaps
 }
 
 fn apply(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, row: Row) -> LiveError!void {
+    try validate(row)
     if row.state != VALUE or row.lsn > MAX_BIGINT or row.version > MAX_BIGINT or row.key > MAX_BIGINT or row.value > MAX_BIGINT {
         fail LiveError.BadStore
     }
-    let prior = try resolve(mut file, ref snapshot, ref delta.tail, row.key)
+    let prior = try resolve_rows(mut file, ref snapshot, delta.rows[0..delta.count], row.key)
     if prior.state != 0 and !live(prior) { fail LiveError.BadStore }
-    let index = delta.tail.count
-    try replay(mut file, ref snapshot, mut delta.tail, row)
-    delta.rows[index] = row
+    if row.lsn != delta.high + 1 or row.version != prior.version + 1 { fail LiveError.BadStore }
+    if !live(prior) { delta.live_keys += 1 }
+    delta.rows[delta.count] = row
+    delta.count += 1
+    delta.high = row.lsn
+}
+
+fn verified_digest(data: []u8) -> LiveError!u64 {
+    if data.len < HEADER + 8 { fail LiveError.BadStore }
+    let digest = bytes.read_le(u64, data, data.len - 8)
+    if digest != hash_from(SEED, data[0..data.len - 8]) { fail LiveError.BadStore }
+    return digest
+}
+
+// Replay oldest first. Each link must be a complete window with the
+// expected base, previous checksum, live count and consecutive versions.
+fn restore(file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, data: []u8, slot: usize, count: usize) -> LiveError!u64 {
+    let digest = try verified_digest(data)
+    if bytes.read_le(u64, data, 8) != delta.base or bytes.read_le(u64, data, 32) != count as u64 { fail LiveError.BadStore }
+    mut start = HEADER
+    if slot == 0 {
+        if bytes.read_le(u64, data, 0) != WAL { fail LiveError.BadStore }
+    } else {
+        if bytes.read_le(u64, data, 0) != CHAIN or bytes.read_le(u64, data, HEADER) != delta.seals[slot - 1] { fail LiveError.BadStore }
+        start += 8
+    }
+    if data.len != start + count * WIDTH + 8 { fail LiveError.BadStore }
+    for i in 0..count {
+        let row = try decode_row(data[start + i * WIDTH..])
+        try apply(mut file, ref snapshot, mut delta, row)
+    }
+    if bytes.read_le(u64, data, 16) != delta.high or bytes.read_le(u64, data, 24) != delta.live_keys { fail LiveError.BadStore }
+    return digest
 }
 
 pub fn recover(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot) -> LiveError!Delta {
     let base = try check_base(ref folder, mut file, ref snapshot)
     mut heap = system_allocator()
-    mut data = try buffer.fill(mut heap, LIMIT, 0 as u8)
-    let length = try read_file(ref folder, "LIVE.WAL", mut data)
-    if length < HEADER + 8 or bytes.read_le(u64, data, 0) != WAL or bytes.read_le(u64, data, 8) != base { fail LiveError.BadStore }
-    let count = bytes.read_le(u64, data, 32)
-    if count > BUDGET as u64 or length != HEADER + count as usize * WIDTH + 8 { fail LiveError.BadStore }
-    if bytes.read_le(u64, data, length - 8) != hash_from(SEED, data[0..length - 8]) { fail LiveError.BadStore }
+    mut head = try buffer.fill(mut heap, LIMIT, 0 as u8)
+    let length = try read_file(ref folder, "LIVE.WAL", mut head)
+    if length < HEADER + 8 { fail LiveError.BadStore }
+    let high = bytes.read_le(u64, head, 16)
+    if high < snapshot.lsn or high - snapshot.lsn > CAPACITY as u64 { fail LiveError.BadStore }
+    let total = (high - snapshot.lsn) as usize
+    let active = window(total)
     mut delta = fresh(ref snapshot, base)
-    for i in 0..count as usize {
-        let row = try decode_row(data[HEADER + i * WIDTH..])
-        try apply(mut file, ref snapshot, mut delta, row)
+    mut data = try buffer.fill(mut heap, LIMIT, 0 as u8)
+    for slot in 0..active {
+        let name = sealed_name(slot)
+        let size = try read_file(ref folder, name, mut data)
+        let digest = try restore(mut file, ref snapshot, mut delta, data[0..size], slot, BUDGET)
+        delta.seals[slot] = digest
     }
-    if bytes.read_le(u64, data, 16) != delta.tail.high or bytes.read_le(u64, data, 24) != delta.tail.live_keys { fail LiveError.BadStore }
+    let checked = try restore(mut file, ref snapshot, mut delta, head[0..length], active, total - active * BUDGET)
     // A previous writer may have died after rename but before directory sync.
     try dir.sync(ref folder)
     return delta
@@ -148,14 +213,20 @@ pub fn recover(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snap
 
 // Refuse to replace a log that disappeared or changed under the writer.
 // This check runs before returning cached acknowledgements as well.
-fn verify_current(folder: ref host.DirectoryAccess, snapshot: ref Snapshot, delta: ref Delta, data: mut []u8) -> LiveError!void {
+fn verify_current(folder: ref host.DirectoryAccess, snapshot: ref Snapshot, delta: ref Delta, data: mut []u8) -> LiveError!usize {
     mut current = try open_file(ref folder)
     defer fs.discard(move current)
     if try check_base(ref folder, mut current, ref snapshot) != delta.base { fail LiveError.BadStore }
     let expected = try encode(ref delta, mut data)
     mut heap = system_allocator()
-    mut actual = try buffer.fill(mut heap, expected, 0 as u8)
+    mut actual = try buffer.fill(mut heap, LIMIT, 0 as u8)
+    for slot in 0..window(delta.count) {
+        let name = sealed_name(slot)
+        let size = try read_file(ref folder, name, mut actual)
+        if try verified_digest(actual[0..size]) != delta.seals[slot] { fail LiveError.BadStore }
+    }
     if try read_file(ref folder, "LIVE.WAL", mut actual) != expected or actual[0..expected] != data[0..expected] { fail LiveError.BadStore }
+    return expected
 }
 
 // The caller checks authority before any lookup. On publication error stop
@@ -163,24 +234,31 @@ fn verify_current(folder: ref host.DirectoryAccess, snapshot: ref Snapshot, delt
 pub fn commit(folder: ref host.DirectoryAccess, file: mut host.FileAccess, snapshot: ref Snapshot, delta: mut Delta, mutation: sql.Mutation) -> LiveError!Outcome {
     mut heap = system_allocator()
     mut data = try buffer.fill(mut heap, LIMIT, 0 as u8)
-    try verify_current(ref folder, ref snapshot, ref delta, mut data)
-    for i in 0..delta.tail.count {
+    let size = try verify_current(ref folder, ref snapshot, ref delta, mut data)
+    for i in 0..delta.count {
         let prior = delta.rows[i]
         if prior.key == mutation.key and prior.version - 1 == mutation.expected {
             if prior.value == mutation.value { return Outcome.Written }
             return Outcome.Conflict
         }
     }
-    let current = try resolve(mut file, ref snapshot, ref delta.tail, mutation.key)
+    let current = try resolve_rows(mut file, ref snapshot, delta.rows[0..delta.count], mutation.key)
     if current.version != mutation.expected or (current.state != 0 and !live(current)) { return Outcome.Conflict }
-    if delta.tail.count == BUDGET or delta.tail.high == MAX_BIGINT { return Outcome.Full }
-    let row = Row { key: mutation.key, lsn: delta.tail.high + 1, version: mutation.expected + 1, value: mutation.value, state: VALUE }
-    mut candidate = delta
-    try apply(mut file, ref snapshot, mut candidate, row)
-    let length = try encode(ref candidate, mut data)
+    if delta.count == CAPACITY or delta.high == MAX_BIGINT { return Outcome.Full }
+    let row = Row { key: mutation.key, lsn: delta.high + 1, version: mutation.expected + 1, value: mutation.value, state: VALUE }
+    let slot = window(delta.count)
+    if window(delta.count + 1) != slot {
+        // Only this next slot is unreferenced. A crash before publishing
+        // LIVE.WAL can leave an orphan here, safe to replace on retry.
+        let target = try path.parse(mut heap, sealed_name(slot))
+        try dir.replace_file(ref folder, ref target, data[0..size])
+        try dir.sync(ref folder)
+        delta.seals[slot] = bytes.read_le(u64, data, size - 8)
+    }
+    try apply(mut file, ref snapshot, mut delta, row)
+    let length = try encode(ref delta, mut data)
     let name = try path.parse(mut heap, "LIVE.WAL")
     try dir.replace_file(ref folder, ref name, data[0..length])
     try dir.sync(ref folder)
-    delta = candidate
     return Outcome.Written
 }

@@ -17,10 +17,10 @@ import winner.{Row, WinnerError, empty, validate, live, choose}
 pub const BUDGET: usize = 4096
 pub const MAX_RUNS: usize = 256
 pub const WIDTH: usize = 40
-const PAGE: usize = 128
+pub(package) const PAGE: usize = 128
 const PAGES: usize = BUDGET / PAGE
 const SLOTS: usize = MAX_RUNS * PAGES
-const PAGE_BYTES: usize = PAGE * WIDTH
+pub(package) const PAGE_BYTES: usize = PAGE * WIDTH
 const DIRECTORY: usize = 64
 const FOOTER: usize = 72
 const MAGIC: u64 = 0x31574243
@@ -117,6 +117,17 @@ pub fn add_run(snapshot: mut Snapshot, run: Run, data: []u8) -> RunError!void {
     snapshot.lsn = run.high
 }
 
+pub(package) fn read_page(file: mut host.FileAccess, snapshot: ref Snapshot, index: usize, page: usize, data: mut []u8) -> RunError!void {
+    if index >= snapshot.count or page >= PAGES or data.len != PAGE_BYTES { fail RunError.BadRun }
+    let run = snapshot.runs[index]
+    let start = page * PAGE
+    if start >= run.count { fail RunError.BadRun }
+    mut size = (run.count - start) * WIDTH
+    if size > PAGE_BYTES { size = PAGE_BYTES }
+    try fs.read_exact_at(mut file, mut data[0..size], run.offset + (start * WIDTH) as u64)
+    if hash_from(SEED, data[0..size]) != snapshot.checks[index * PAGES + page] { fail RunError.BadRun }
+}
+
 // At most one page read per overlapping run. A tombstone ends the search
 // just as a live value does, even if an older run still contains the key.
 pub fn lookup(file: mut host.FileAccess, snapshot: ref Snapshot, key: u64) -> RunError!Row {
@@ -135,9 +146,7 @@ pub fn lookup(file: mut host.FileAccess, snapshot: ref Snapshot, key: u64) -> Ru
         let start = page * PAGE
         mut hi = run.count - start
         if hi > PAGE { hi = PAGE }
-        let size = hi * WIDTH
-        try fs.read_exact_at(mut file, mut data[0..size], run.offset + (start * WIDTH) as u64)
-        if hash_from(SEED, data[0..size]) != snapshot.checks[index * PAGES + page] { fail RunError.BadRun }
+        try read_page(mut file, ref snapshot, index, page, mut data)
         mut lo: usize = 0
         while lo < hi {
             let mid = lo + (hi - lo) / 2
