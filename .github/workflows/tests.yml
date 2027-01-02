@@ -81,6 +81,13 @@ jobs:
           path: crank-lang
           ref: ${{ env.COMPILER_REV }}
           persist-credentials: false
+      - name: Check out the original Crank baseline for portable kernel checks
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: CristianNichifor/crank-lang
+          path: crank-baseline
+          ref: 6057e1315eb661cef838f783994c6f9b3f2bf5d3
+          persist-credentials: false
       - name: Verify revisions
         run: |
           git log -1 --format=%H
@@ -106,6 +113,9 @@ jobs:
         id: backends
         run: |
           echo "NATIVE_RESULTS=$RUNNER_TEMP/native.jsonl" >> "$GITHUB_ENV"
+          test "$(git -C ../crank-baseline rev-parse HEAD)" = 6057e1315eb661cef838f783994c6f9b3f2bf5d3
+          python3 benchmarks/platform_smoke.py --compiler ../crank-baseline
+          echo "Original compiler 6057e13 passed portable Column and Row checks. Full engine compiler: \`$COMPILER_REV\`." >> "$GITHUB_STEP_SUMMARY"
           clang --version
           wasm-ld --version
           for file in engine/column/*.crk; do
@@ -487,6 +497,9 @@ jobs:
           python3 benchmarks/test_group_publication.py ../crank-lang "$out"
           python3 benchmarks/test_pg_current.py ../crank-lang "$out"
           ../crank-lang/crank build engine/transactions/pg_txn.crk --target native --release --memory-limit 8MiB -o "$out/pg_txn"
+          clang -std=gnu11 -O1 "$out/pg_txn/module.c" benchmarks/pg_socket_gate.c \
+            -Wl,--wrap=setsockopt,--wrap=recv -lm -o "$out/pg_txn/options"
+          python3 benchmarks/check_pg_sockets.py ../crank-lang "$out/pg_txn/options"
           python3 benchmarks/test_pg_txn.py ../crank-lang "$out"
           python3 benchmarks/test_pg_indexed.py ../crank-lang "$out"
           python3 benchmarks/test_pg_anchored.py ../crank-lang "$out"

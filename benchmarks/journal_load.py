@@ -33,7 +33,7 @@ def files(folder):
     return result
 
 
-def journal_trial(root, compiler, bins, waves, *, period=sustained.PERIOD):
+def journal_trial(root, compiler, bins, waves, *, period=sustained.PERIOD, staggered=False):
     folder = root / "store"
     folder.mkdir()
     children = []
@@ -44,7 +44,7 @@ def journal_trial(root, compiler, bins, waves, *, period=sustained.PERIOD):
         flags = [peer.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) for peer in peers]
         masks = writer_masks(children[0].pid)
         data = stress.drive(peers, period, children[0].pid, rows=PEERS * waves,
-                            drain=sustained.DRAIN, sample_at=set(points),
+                            drain=sustained.DRAIN, sample_at=set(points), staggered=staggered,
                             request=lambda i: sustained.packet(i % PEERS, i // PEERS + 1))
         busy = sustained.probe(first, waves + 1) if PEERS * waves == sustained.LIMIT else None
         retry = sustained.probe(first, waves)
@@ -52,18 +52,19 @@ def journal_trial(root, compiler, bins, waves, *, period=sustained.PERIOD):
     data.update(clients=PEERS, waves=waves, memory_after=points, client_nodelay=flags,
                 cpu_masks=masks, busy=busy, retry=retry, recovery=scanned.decode("ascii"),
                 journal_bytes=(folder / "JOURNAL").stat().st_size)
-    data["metrics"], _ = journal_metrics(data, waves, period=period)
+    data["metrics"], _ = journal_metrics(data, waves, period=period, staggered=staggered)
     return data
 
 
-def journal_metrics(data, waves, *, period=sustained.PERIOD):
+def journal_metrics(data, waves, *, period=sustained.PERIOD, staggered=False):
     rows = PEERS * waves
     points = sustained.sample_points(rows)
     require(data["clients"] == PEERS and data["waves"] == waves and data["memory_after"] == points,
             "changed CBJ2 workload")
     flags = data["client_nodelay"]
     require(flags == [1] * PEERS and all(type(n) is int for n in flags), "CBJ2 client socket options differ")
-    records, groups = stress.verify_schedule(data, PEERS, period, rows, len(points), sustained.DRAIN)
+    records, groups = stress.verify_schedule(data, PEERS, period, rows, len(points), sustained.DRAIN,
+                                             staggered=staggered)
     expected_bytes = rows * sustained.FRAME_BYTES + 44 * len(groups)
     require(data["journal_bytes"] == expected_bytes and
             data["recovery"] == reply(len(groups), rows, expected_bytes).decode(), "unexpected CBJ2 recovery")
@@ -108,11 +109,12 @@ def ancestry(path, groups):
     return checksum(seals)
 
 
-def measure(root, compiler, bins, version, waves, *, period=sustained.PERIOD):
+def measure(root, compiler, bins, version, waves, *, period=sustained.PERIOD, staggered=False):
     if version == "CBJ2":
         writer = bins["journal_server"]
-        data = journal_trial(root, compiler, bins, waves, period=period)
+        data = journal_trial(root, compiler, bins, waves, period=period, staggered=staggered)
     else:
+        require(not staggered, "spacing control requires CBJ2")
         writer = bins["updates"]
         data = sustained.trial(root, compiler, bins, PEERS, waves, period=period)
     before = files(root / "store")
@@ -140,16 +142,17 @@ def collect(work, compiler, bins, profile):
     return dict(profile=profile, period_ns=sustained.PERIOD, runs=runs, endurance=endurance)
 
 
-def verify(run, version, waves, plan, *, period=sustained.PERIOD):
+def verify(run, version, waves, plan, *, period=sustained.PERIOD, staggered=False):
     require(run["version"] == version, "unexpected paired writer order")
     observed = run["observation"]
     check_masks(observed["cpu_masks"], plan)
     if version == "CBJ2":
-        result, slots = journal_metrics(observed, waves, period=period)
+        result, slots = journal_metrics(observed, waves, period=period, staggered=staggered)
         digest, seals = journal_hash(slots, result["group_sizes"])
         require(type(run["ancestry_digest"]) is int and run["ancestry_digest"] == seals, "CBJ2 ancestry mismatch")
         expected = {"JOURNAL": digest}
     else:
+        require(not staggered, "spacing control requires CBJ2")
         result = sustained.metrics(observed, PEERS, waves, period=period)
         expected = {"VERSIONS.WAL": observed["wal_sha256"], "VERSIONS.MANIFEST": observed["manifest_sha256"]}
     require(result == observed["metrics"], "paired writer metrics differ from scheduled replies")

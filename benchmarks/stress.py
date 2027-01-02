@@ -46,7 +46,14 @@ def memory(pid):
     return dict(rss_kib=fields["VmRSS"], peak_kib=fields["VmHWM"])
 
 
-def drive(peers, period, pid, *, rows=None, request=None, sample_at=None, drain=DRAIN, on_sample=None):
+def due_time(slot, count, period, staggered):
+    # All requests retain their original per-peer cadence. Offset each
+    # peer's first arrival by its fraction of a wave when staggered.
+    return slot * period // count if staggered else slot // count * period
+
+
+def drive(peers, period, pid, *, rows=None, request=None, sample_at=None, drain=DRAIN, on_sample=None,
+          staggered=False):
     """Keep immutable due times even if the driver or a socket falls behind."""
     count = len(peers)
     if rows is None:
@@ -58,14 +65,14 @@ def drive(peers, period, pid, *, rows=None, request=None, sample_at=None, drain=
     # original 256-insert workload prebuilt outside its timed window.
     prepared = [packet(i + 1) for i in range(rows)] if request is None else None
     requests = [None] * count
-    samples = [dict(due_ns=i // count * period) for i in range(rows)]
+    samples = [dict(due_ns=due_time(i, count, period, staggered)) for i in range(rows)]
     sending = list(range(count))
     receiving = list(range(count))
     partial = [bytearray() for _ in peers]
     replies = [None] * rows
     rss = []
     completed = 0
-    limit = (rows // count - 1) * period + drain
+    limit = samples[-1]["due_ns"] + drain
     start = perf_counter_ns()
     while completed < rows:
         now = perf_counter_ns() - start
@@ -169,23 +176,24 @@ def epoch(root, compiler, binary, count, period):
     return result
 
 
-def verify_schedule(data, count, period, rows, memory_samples, drain=DRAIN, *, base=0):
+def verify_schedule(data, count, period, rows, memory_samples, drain=DRAIN, *, base=0, staggered=False):
     samples = data["samples"]
     if len(samples) != rows or len(data["memory"]) != memory_samples:
         raise ValueError("incomplete Hybrid stress epoch")
     for record in data["memory"]:
         if any(type(record[k]) is not int or record[k] <= 0 for k in ("peak_kib", "rss_kib")):
             raise ValueError("invalid server RSS")
+    limit = due_time(rows - 1, count, period, staggered) + drain
     records, groups = [None] * rows, []
     replies = bytearray()
     for i, s in enumerate(samples):
         if any(type(s[k]) is not int for k in ("due_ns", "send_ns", "submitted_ns", "outq_bytes",
                                               "end_ns", "sequence", "high")):
             raise ValueError("invalid stress sample")
-        due = i // count * period
+        due = due_time(i, count, period, staggered)
         seq, high = s["sequence"], s["high"]
         if (s["due_ns"] != due or not due <= s["send_ns"] <= s["submitted_ns"] < s["end_ns"]
-                or s["end_ns"] > (rows // count - 1) * period + drain or s["outq_bytes"] < 0):
+                or s["end_ns"] > limit or s["outq_bytes"] < 0):
             raise ValueError("invalid scheduled timestamps or socket queue")
         if i >= count:
             prev = samples[i - count]

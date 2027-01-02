@@ -144,7 +144,10 @@ pub fn serve(door: mut server.Server, clock: time.Clock, folder: ref host.Direct
         }
         if turn.incoming and !stopping {
             for i in 0..CLIENTS {
-                let peer = server.accept(mut door) catch |why| {
+                let policy = server.AcceptPolicy { no_delay: server.Setting.On, keep_alive: server.Setting.On }
+                let peer = server.accept_with(mut door, policy) catch |why| {
+                    // A failure configuring this peer already released its slot.
+                    if why == server.Error.PeerGone or why == server.Error.OptionFailed { continue }
                     if why == server.Error.NotReady or why == server.Error.Full or why == server.Error.Stopping { break }
                     fail why
                 }

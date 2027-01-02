@@ -32,7 +32,7 @@ checks a rejected request, verifies historical reads and deletions, and
 rejects a damaged log frame. Each platform records its actual machine
 architecture in a JSON artifact.
 
-The [pinned runtime](https://github.com/CristianNichifor/crank-lang/blob/6057e1315eb661cef838f783994c6f9b3f2bf5d3/runtime/c/c_files_runtime.h)
+The [pinned runtime](https://github.com/CristianNichifor/crank-lang/blob/6b6dd4bdf7bfad05a5481f17894423b95dfa96cf/runtime/c/c_files_runtime.h)
 cannot sync a directory on Windows. The Row writer requires that operation
 before publication. Revisit the refusal test when the runtime changes.
 Successful macOS reopen checks alone cannot establish power-loss safety.
@@ -361,3 +361,27 @@ archive with the same engine revision as the workflow.
   on the same persisted [typed page](catalog.md). Timing excludes
   opening the file. The result hashes cover every count and selection
   mask. Interpret each predicate independently.
+
+## Compiler and accepted sockets
+
+The full engine pin advances to Crank `6b6dd4bdf` for the
+[accepted-socket API](https://github.com/CristianNichifor/crank-lang/blob/6b6dd4bdf7bfad05a5481f17894423b95dfa96cf/core/server.crk).
+The original `6057e131` baseline still runs Column row boundaries and
+Row replay, persistence and retry checks on Linux. Use the compiler
+commit in each receipt for historical replay. Earlier timing results
+span different compiler revisions.
+
+The Column and Hybrid pgwire loops request TCP_NODELAY and SO_KEEPALIVE
+at accept, including the Row transaction fixture using the Hybrid loop.
+The operating system chooses keepalive probe intervals. A transient option
+failure drops that peer before protocol startup. The Linux transaction
+test injects each failure, then checks the third peer's flags at recv
+with a single slot available. Binary CBJ2 controls retain their socket
+settings. There is no measured pgwire latency claim from enabling flags.
+
+The CBJ2 schedule comparison adds four 4,096-write runs at 6,400/s.
+Burst mode releases all 64 peers together every 10 ms. Staggered mode
+spaces the peers 156,250 ns apart within each period. Both schedules
+retain the original due times through backlog. The fixed order is
+burst, staggered, staggered, burst. Compare lag and group size before
+attributing any observed latency difference to storage.
