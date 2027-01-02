@@ -48,3 +48,16 @@ is lost, retry the same mutation after recovery.
 [SQL tests](../benchmarks/test_wide_sql.py) compare durable bytes against
 independently encoded rows. [Rotation tests](../benchmarks/test_wide_rotation.py)
 use shortened generations to exercise pins, export and restart.
+
+## SQL interference during export
+
+Select wide-sql in Benchmarks. This trial runs the wide service on
+four keys through repeated eight-row cutovers. A second connection
+checks every acknowledged change. The writer control includes this
+verification. The mixed schedule adds independent grouped readers,
+then repeats with an exporter. A trace measures the window from the
+first PAX write through manifest sync. A request can overlap that window
+without coinciding with a particular syscall. Use the independent
+[replay](../benchmarks/wide_interference.py) to check observed values,
+timing boundaries and overlap. Short cutovers exercise publication
+often and do not estimate the cost of a full 65,536-row generation.

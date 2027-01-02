@@ -17,7 +17,7 @@ on:
       profile:
         description: Select a workload. Endurance requires dev and the pinned compiler.
         type: choice
-        options: [chunk, full, scale-sim, realistic, integer, cold, sparse, choice, htap, realistic-business, sql-scale, macos-intel, endurance]
+        options: [chunk, full, scale-sim, realistic, integer, cold, sparse, choice, htap, realistic-business, sql-scale, wide-sql, macos-intel, endurance]
         default: chunk
       databases:
         description: Compare persisted CLI reads with DuckDB and ClickHouse on the chunk profile
@@ -618,8 +618,79 @@ jobs:
           path: ${{ runner.temp }}/sql-scale-proof/
           if-no-files-found: error
           retention-days: 14
+  wide-sql:
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'wide-sql'
+    name: Linux · live SQL during repeated PAX exports
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crankbase
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      ENGINE_REV: ${{ needs.check.outputs.engine }}
+      COMPILER_REV: ${{ needs.check.outputs.compiler }}
+      PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chunk' }}
+    steps:
+      - name: Check out the tested engine
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: crankbase
+          ref: ${{ env.ENGINE_REV }}
+          persist-credentials: false
+      - name: Check out the matching Crank compiler
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: CristianNichifor/crank-lang
+          path: crank-lang
+          ref: ${{ env.COMPILER_REV }}
+          persist-credentials: false
+      - name: Verify revisions
+        run: |
+          git log -1 --format=%H
+          git -C ../crank-lang log -1 --format=%H
+          test "$(git rev-parse HEAD)" = "$ENGINE_REV"
+          test "$(git -C ../crank-lang rev-parse HEAD)" = "$COMPILER_REV"
+      - name: Select Python 3.14
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.14.0'
+      - name: Install LLVM from the compiler's signed repository configuration
+        working-directory: crank-lang
+        run: |
+          bash scripts/ci_llvm_repository.sh
+          sudo apt-get -o Acquire::Retries=6 install --no-install-recommends -y clang-22 lld-22 libclang-rt-22-dev
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Build a wide SQL fixture with eight-record cutovers
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/fixture"
+          mkdir "$fixture"
+          cp -R engine/{column,hybrid} "$fixture/"
+          sed -i 's/pub const SPAN: usize = 65536/pub const SPAN: usize = 8/' "$fixture/hybrid/generations.crk"
+          grep -q 'pub const SPAN: usize = 8$' "$fixture/hybrid/generations.crk"
+          for entry in pg_wide export_generation; do
+            ../crank-lang/crank build "$fixture/hybrid/$entry.crk" --target native --release --memory-limit 8MiB -o "$fixture/$entry"
+          done
+      - name: Compare standalone and concurrent schedules and verify publication overlap
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/wide-sql-proof"
+          proof="$RUNNER_TEMP/wide-sql-proof/wide-sql.json"
+          args=(--revision "$ENGINE_REV" --compiler-sha "$COMPILER_REV")
+          python3 benchmarks/wide_interference.py "${args[@]}" --compiler ../crank-lang --build "$RUNNER_TEMP/fixture" --output "$proof"
+          python3 benchmarks/wide_interference.py "${args[@]}" --replay "$proof" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive the wide-sql control receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: crankbase-wide-sql-${{ env.ENGINE_REV }}-${{ env.COMPILER_REV }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wide-sql-proof/
+          if-no-files-found: error
+          retention-days: 14
   measure:
-    if: github.event_name != 'workflow_dispatch' || (inputs.profile != 'macos-intel' && inputs.profile != 'endurance' && inputs.profile != 'realistic' && inputs.profile != 'sparse' && inputs.profile != 'sql-scale' && inputs.profile != 'realistic-business' && inputs.profile != 'htap' && inputs.profile != 'choice' && inputs.profile != 'cold' && inputs.profile != 'integer')
+    if: github.event_name != 'workflow_dispatch' || (inputs.profile != 'macos-intel' && inputs.profile != 'endurance' && inputs.profile != 'realistic' && inputs.profile != 'sparse' && inputs.profile != 'wide-sql' && inputs.profile != 'sql-scale' && inputs.profile != 'realistic-business' && inputs.profile != 'htap' && inputs.profile != 'choice' && inputs.profile != 'cold' && inputs.profile != 'integer')
     name: ${{ format('Linux · {0} measurements', inputs.profile || 'chunk') }}
     needs: check
     runs-on: ubuntu-24.04
